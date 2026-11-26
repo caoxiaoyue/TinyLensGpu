@@ -22,6 +22,23 @@ class SamplingConfig:
     run_kwargs: dict = field(default_factory=dict)
     # Existing pipeline weights use exp(log_w); simple demos use shifted log_w.
     stabilize_weights: bool = False
+    # Dynamic parameter used to sort vectorized batches.
+    batch_sort_param: str | None = None
+
+
+def _sort_sampler_batches(loglike, column, chunk_size):
+    """Group similar physical proposals for chunked solves; return scores in sampler order."""
+    def scheduled(params):
+        theta = np.asarray(params)
+        if theta.ndim != 2 or len(theta) <= chunk_size or chunk_size == 1:
+            return loglike(params)
+        order = np.argsort(theta[:, column], kind="stable")
+        ordered_scores = np.asarray(loglike(theta[order]))
+        scores = np.empty_like(ordered_scores)
+        scores[order] = ordered_scores
+        return scores
+
+    return scheduled
 
 
 def run_sampling(
@@ -43,6 +60,14 @@ def run_sampling(
         likelihood, vectorized=config.vectorized,
         vectorized_chunk_size=config.vectorized_chunk_size,
     )
+    if config.batch_sort_param is not None:
+        name = config.batch_sort_param
+        if not config.vectorized or config.vectorized_chunk_size is None:
+            raise ValueError("batch_sort_param requires vectorized sampling with an explicit chunk size")
+        if param_names.count(name) != 1:
+            raise ValueError(f"batch_sort_param must name one unique dynamic parameter: {name!r}")
+        loglike = _sort_sampler_batches(loglike, param_names.index(name), config.vectorized_chunk_size)
+        print(f"[{tag}] Batch schedule: sort by {name}, chunk={config.vectorized_chunk_size}")
     if before_sample is not None:
         before_sample(prior, loglike, param_names)
     kwargs = dict(config.sampler_kwargs)

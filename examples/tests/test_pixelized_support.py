@@ -57,10 +57,24 @@ class _ControlledSampler:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("vectorized", [True, False])
-def test_run_sampling_controls_and_stage(vectorized):
+def test_run_sampling_controls_and_stage(vectorized, monkeypatch):
     import jax.numpy as jnp
 
     from TinyLensGpu.example_support import SamplingConfig, run_sampling
+    from TinyLensGpu.Inference.build_likelihood import make_likelihood
+
+    received_batches = []
+    if vectorized:
+        def recording_factory(*args, **kwargs):
+            evaluate = make_likelihood(*args, **kwargs)
+
+            def record_and_evaluate(params):
+                received_batches.append(np.asarray(params).copy())
+                return evaluate(params)
+
+            return record_and_evaluate
+
+        monkeypatch.setattr("TinyLensGpu.Inference.build_likelihood.make_likelihood", recording_factory)
 
     _ControlledSampler.instances.clear()
     likelihood = _small_likelihood()
@@ -69,6 +83,7 @@ def test_run_sampling_controls_and_stage(vectorized):
         SamplingConfig(n_live=7, n_eff=11, vectorized=vectorized,
                        n_batch=100 if vectorized else None,
                        vectorized_chunk_size=2 if vectorized else None,
+                       batch_sort_param="theta_E" if vectorized else None,
                        sampler_kwargs={"seed": 42, "filepath": "ckpt.h5",
                                        "resume": False},
                        run_kwargs={"f_live": 0.1}),
@@ -88,13 +103,15 @@ def test_run_sampling_controls_and_stage(vectorized):
     assert sampler.run_kwargs["f_live"] == 0.1
     # Expected values first: the vectorized wrapper is JIT-traced and its
     # tracers would escape into later direct calls on the same module.
-    thetas = np.asarray([[0.08], [0.12], [0.18]])
+    thetas = np.asarray([[0.18], [0.08], [0.12]])
     expected = np.asarray(
         [float(likelihood(jnp.asarray(t, dtype=jnp.float32))) for t in thetas]
     )
     if vectorized:
         out = np.asarray(sampler.loglike(thetas))
         assert out.shape == (3,)
+        assert len(received_batches) == 1
+        np.testing.assert_array_equal(received_batches[0], thetas[[1, 2, 0]])
     else:
         out = np.asarray([sampler.loglike(t) for t in thetas])
     np.testing.assert_allclose(out, expected, rtol=0, atol=1e-4)
@@ -109,6 +126,26 @@ def test_run_sampling_controls_and_stage(vectorized):
         rtol=1e-6,
     )
     assert list(stage.param_names) == ["theta_E"]
+
+
+@pytest.mark.unit
+def test_sorted_sampler_batches_restore_order():
+    from TinyLensGpu.example_support.sampling import _sort_sampler_batches
+
+    recorded = []
+
+    def physical_order_spy(params):
+        theta = np.asarray(params)
+        recorded.append(theta.copy())
+        return theta[:, 0]
+
+    params = np.asarray([[7, 3], [1, 1], [5, 2], [2, 1], [6, 2]])
+    original = params.copy()
+    scores = _sort_sampler_batches(physical_order_spy, column=1, chunk_size=2)(params)
+
+    np.testing.assert_array_equal(recorded[0][:, 0], [1, 2, 5, 6, 7])
+    np.testing.assert_array_equal(scores, [7, 1, 5, 2, 6])
+    np.testing.assert_array_equal(params, original)
 
 
 class _DeepLogWSampler(_ControlledSampler):
