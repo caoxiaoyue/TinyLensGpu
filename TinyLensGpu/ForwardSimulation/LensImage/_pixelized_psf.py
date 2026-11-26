@@ -65,11 +65,17 @@ def _subpixel_indices(native: np.ndarray, nsub: int) -> np.ndarray:
     return np.flatnonzero(np.repeat(np.repeat(native, nsub, axis=0), nsub, axis=1))
 
 
-def _subpixel_parents(subpixels, native, width, nsub):
+def _subpixel_parents_and_groups(subpixels, native, width, nsub):
+    """Build native-pixel parent ids and deterministic ``(n_native, nsub**2)`` gather groups."""
     if nsub == 1:
-        return None
+        return None, None
     y, x = np.divmod(subpixels, width * nsub)
-    return jnp.asarray(np.searchsorted(native, (y // nsub) * width + x // nsub), dtype=jnp.int32)
+    parents = np.searchsorted(native, (y // nsub) * width + x // nsub)
+    groups = np.argsort(parents, kind="stable").reshape(native.size, nsub * nsub)
+    return (
+        jnp.asarray(parents, dtype=jnp.int32),
+        jnp.asarray(groups, dtype=jnp.int32),
+    )
 
 
 class PixelizedPSFResponse:
@@ -108,8 +114,12 @@ class PixelizedPSFResponse:
         self.n_render = render_flat.size
         self.render_indices = jnp.asarray(render_flat, dtype=jnp.int32)
         self.render_subpixels = jnp.asarray(render_sub, dtype=jnp.int32)
-        self.render_parents = _subpixel_parents(render_sub, render_flat, fit.shape[1], nsub)
-        self._fit_parents = _subpixel_parents(fit_sub, fit_flat, fit.shape[1], nsub)
+        self.render_parents, self.render_subpixel_groups = _subpixel_parents_and_groups(
+            render_sub, render_flat, fit.shape[1], nsub,
+        )
+        self._fit_parents, self._fit_subpixel_groups = _subpixel_parents_and_groups(
+            fit_sub, fit_flat, fit.shape[1], nsub,
+        )
         self._fit_ray_indices = jnp.asarray(np.searchsorted(render_sub, fit_sub), dtype=jnp.int32)
 
         render_yx = np.array(np.unravel_index(render_flat, self.image_shape))
@@ -165,7 +175,13 @@ class PixelizedPSFResponse:
         values = jnp.asarray(values)
         if values.ndim < 1 or values.shape[0] != self.n_fit * self.nsub**2:
             raise ValueError("Values must cover the fitted subpixel rays in fitted order")
-        return average_subpixels(values, self._fit_parents, self.nsub, self.n_fit)
+        return average_subpixels(
+            values,
+            self._fit_parents,
+            self.nsub,
+            self.n_fit,
+            subpixel_groups=self._fit_subpixel_groups,
+        )
 
     def convolved_columns(self, weights, indices, n_columns: int):
         """Build selected source columns as a ``(n_columns, n_fit)`` array.
@@ -199,10 +215,12 @@ class PixelizedPSFResponse:
         return fftconvolve(image.reshape(self.image_shape), self.kernel, mode="same")
 
 
-def average_subpixels(values, parents, nsub, n_native):
+def average_subpixels(values, parents, nsub, n_native, *, subpixel_groups=None):
     """Integrate subpixel rows onto their native-pixel domain."""
     if nsub == 1:
         return values
+    if subpixel_groups is not None:
+        return jnp.mean(values[subpixel_groups], axis=1)
     return jax.ops.segment_sum(values, parents, num_segments=n_native) / nsub**2
 
 
@@ -220,8 +238,14 @@ def _native_source_columns(weights, indices, parents, nsub, n_render, n_columns)
 
 
 @partial(jax.jit, static_argnames=("nsub", "n_render"))
-def render_source(source, weights, indices, parents, nsub, n_render):
-    return average_subpixels(jnp.sum(weights * source[indices], axis=1), parents, nsub, n_render)
+def render_source(source, weights, indices, parents, nsub, n_render, subpixel_groups=None):
+    return average_subpixels(
+        jnp.sum(weights * source[indices], axis=1),
+        parents,
+        nsub,
+        n_render,
+        subpixel_groups=subpixel_groups,
+    )
 
 
 @partial(jax.jit, static_argnames=("nsub", "n_source"))

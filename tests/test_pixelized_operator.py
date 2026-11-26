@@ -2972,5 +2972,247 @@ def test_operator_likelihood_paths_do_no_diagnostic_work(monkeypatch):
     model.forward_model(theta, return_source=True)
 
 
+@pytest.mark.unit
+def test_pcg_solve_converges_small_block_under_scale_disparity():
+    """Equilibrated and preconditioned tolerances prevent premature PCG stops
+    when a high-curvature block (e.g. bright lens light) dominates ||b||_2.
+    """
+    from TinyLensGpu.utils.cg_solver import (
+        BlockSchurPreconditioner,
+        MaskedPreconditioner,
+        _equilibration_diagonal,
+        apply_preconditioner,
+        pcg_solve,
+    )
+    from TinyLensGpu.utils.curvature_operator import CurvatureOperator
+
+    rng = np.random.default_rng(7)
+    n_src = 32
+    # Build a coupled ill-conditioned source block (diagonals ~ 1e-4 .. 2)
+    # plus a single high-curvature lens-light coordinate (~ 2e4).
+    q = rng.standard_normal((n_src, n_src)).astype(np.float32)
+    a_src = (q @ q.T) / n_src
+    # Make a tridiagonal weak-regularization component coupled across two blocks
+    lap = np.diag(np.full(n_src, 2.0)) - np.diag(np.ones(n_src - 1), 1) - np.diag(np.ones(n_src - 1), -1)
+    a_src = (0.05 * a_src + 1e-3 * lap + 1e-4 * np.eye(n_src)).astype(np.float32)
+    cross = (rng.standard_normal((n_src, 1)) * 2.0).astype(np.float32)
+    lens_blk = np.array([[2.5e4]], dtype=np.float32)
+    A = np.block([[a_src, cross], [cross.T, lens_blk]]).astype(np.float32)
+
+    # Exact RHS where lens component dominates ||b|| by >300x
+    x_true = np.concatenate([rng.standard_normal(n_src) * 5.0, [30.0]]).astype(np.float32)
+    b = (A @ x_true).astype(np.float32)
+    assert np.linalg.norm(b[n_src:]) > 100.0 * np.linalg.norm(b[:n_src])
+
+    A_j = jnp.asarray(A)
+    b_j = jnp.asarray(b)
+    op = CurvatureOperator(
+        data=A_j,
+        kernel=lambda v, mat, _: mat @ v,
+        spec=None,
+        size=n_src + 1,
+    )
+
+    # 2x2 block-diagonal source preconditioner (drops cross-block coupling)
+    half = n_src // 2
+    m0 = jnp.arange(0, half, dtype=jnp.int32)
+    m1 = jnp.arange(half, n_src, dtype=jnp.int32)
+    c0 = jnp.linalg.cholesky(A_j[:half, :half])
+    c1 = jnp.linalg.cholesky(A_j[half:n_src, half:n_src])
+    src_chols = jnp.stack([c0, c1])
+    src_masks = jnp.stack([m0, m1])
+    inv_cross = jnp.concatenate([
+        jax.scipy.linalg.cho_solve((c0, True), jnp.asarray(cross[:half])),
+        jax.scipy.linalg.cho_solve((c1, True), jnp.asarray(cross[half:])),
+    ])
+    schur = jnp.asarray(lens_blk) - jnp.asarray(cross).T @ inv_cross
+    precond = BlockSchurPreconditioner(
+        source_chols=src_chols,
+        source_masks=src_masks,
+        cross=jnp.asarray(cross),
+        schur_chol=jnp.linalg.cholesky(schur),
+    )
+
+    x_sol, info = pcg_solve(op, b_j, precond, max_iter=400, rtol=1e-5)
+    assert bool(info.converged)
+    assert not bool(info.failed)
+
+    r = np.asarray(b_j - A_j @ x_sol)
+    assert np.linalg.norm(r[:n_src]) / np.linalg.norm(b[:n_src]) < 1e-4
+
+    # Compare quadratic energy error 0.5 * (x - x_ref)^T A (x - x_ref) in float64
+    # to avoid float32 catastrophic cancellation on O(1e7) objective values.
+    A64 = A.astype(np.float64)
+    b64 = b.astype(np.float64)
+    x_ref = np.linalg.solve(A64, b64)
+    err = np.asarray(x_sol, dtype=np.float64) - x_ref
+    energy_err = 0.5 * float(err @ (A64 @ err))
+    assert energy_err < 1e-2
+
+    # MaskedPreconditioner equilibration contract with nonzero off-diagonal coupling:
+    # P = [[2, 1], [1, 2]], mask = [1, 0] applies M P^{-1} M + (I - M) = diag(2/3, 1),
+    # whose exact inverse diagonal is [1.5, 1.0], whereas _equilibration_diagonal
+    # intentionally returns M diag(P) + (1 - M) = [2.0, 1.0] to match the masked
+    # operator M A M + (I - M).
+    P_small = jnp.asarray([[2.0, 1.0], [1.0, 2.0]], dtype=jnp.float32)
+    P_chol = jnp.linalg.cholesky(P_small)
+    mask_small = jnp.asarray([1.0, 0.0], dtype=jnp.float32)
+    masked_precond = MaskedPreconditioner(P_chol, mask_small)
+
+    applied_e0 = apply_preconditioner(masked_precond, jnp.asarray([1.0, 0.0], dtype=jnp.float32))
+    np.testing.assert_allclose(np.asarray(applied_e0), [2.0 / 3.0, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(_equilibration_diagonal(masked_precond, 2)),
+        [2.0, 1.0],
+        rtol=1e-6,
+    )
+
+    masked_op = CurvatureOperator(
+        data=(P_small, mask_small),
+        kernel=lambda v, d, _: d[1] * (d[0] @ (d[1] * v)) + (1.0 - d[1]) * v,
+        spec=None,
+        size=2,
+    )
+    x_masked, masked_info = pcg_solve(
+        masked_op, jnp.asarray([4.0, 0.0], dtype=jnp.float32), masked_precond, rtol=1e-6,
+    )
+    assert bool(masked_info.converged)
+    np.testing.assert_allclose(np.asarray(x_masked), [2.0, 0.0], atol=1e-5)
+
+
+@pytest.mark.unit
+def test_average_subpixels_with_groups_matches_segment_sum_and_is_repeatable():
+    """Precomputed subpixel gather groups match segment_sum and avoid GPU atomic jitter."""
+    from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import (
+        PixelizedPSFResponse,
+        average_subpixels,
+    )
+
+    mask = np.zeros((16, 16), dtype=bool)
+    mask[:3, :] = True
+    mask[:, -2:] = True
+    psf = np.zeros((5, 5), dtype=np.float32)
+    psf[2, 2] = 0.6
+    psf[1:4, 1:4] += 0.4 / 9.0
+
+    response = PixelizedPSFResponse(mask, psf, nsub=4)
+    rng = np.random.default_rng(11)
+    values = jnp.asarray(rng.standard_normal(response.n_render * 16), dtype=jnp.float32)
+
+    ref = average_subpixels(values, response.render_parents, 4, response.n_render)
+    fn = jax.jit(
+        lambda v: average_subpixels(
+            v,
+            response.render_parents,
+            4,
+            response.n_render,
+            subpixel_groups=response.render_subpixel_groups,
+        )
+    )
+    outs = [np.asarray(jax.block_until_ready(fn(values))).copy() for _ in range(6)]
+    np.testing.assert_allclose(outs[0], np.asarray(ref), rtol=1e-6, atol=1e-6)
+    for out in outs[1:]:
+        np.testing.assert_array_equal(out, outs[0])
+
+    vfn = jax.jit(jax.vmap(fn))
+    vvals = jnp.broadcast_to(values[None, :], (4, values.shape[0]))
+    vout = np.asarray(jax.block_until_ready(vfn(vvals)))
+    for i in range(4):
+        np.testing.assert_array_equal(vout[i], outs[0])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("evidence_logdet", ["block", "overlap"])
+def test_operator_joint_batch_likelihood_repeatable_under_weak_reg(evidence_logdet):
+    """Joint source/lens-light batched likelihood is repeatable across repeats and chunks
+    even when a bright unit lens-light basis is combined with weak source regularization.
+    """
+    from TinyLensGpu.Inference.build_likelihood import make_likelihood
+    from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import SersicEllipse
+
+    lens_light = SersicEllipse(
+        R_sersic=ParamU("R_sersic_rep", 0.9, limits=[0.2, 3.0]),
+        n_sersic=ParamU("n_sersic_rep", 3.5, limits=[1.0, 6.0]),
+        e1=0.05, e2=-0.03, center_x=0.0, center_y=0.0, Ie=1.0,
+    )
+    for p in (lens_light.e1, lens_light.e2, lens_light.center_x, lens_light.center_y, lens_light.Ie):
+        p.to_static()
+    lens_light.R_sersic.to_dynamic()
+    lens_light.n_sersic.to_dynamic()
+
+    sie = SIE(
+        theta_E=ParamU("theta_E_rep", 1.0, limits=[0.4, 2.0]),
+        e1=0.08, e2=-0.02, center_x=0.0, center_y=0.0,
+    )
+    for p in (sie.e1, sie.e2, sie.center_x, sie.center_y):
+        p.to_static()
+    sie.theta_E.to_dynamic()
+
+    source = PixelizedSourceModel(
+        n=20,
+        regularization_type="first-order",
+        interpolation="cubic_hermite",
+        log_lambda_reg=ParamU("log_lambda_reg_rep", -11.0, limits=[-14.0, 4.0]),
+    )
+    source.log_lambda_reg.to_dynamic()
+
+    phys = PhysicalModel(lens_mass=[sie], source_light=[source], lens_light=[lens_light])
+    yy, xx = np.mgrid[-10:10, -10:10]
+    psf = np.exp(-0.5 * ((xx[:5, :5] + 8) ** 2 + (yy[:5, :5] + 8) ** 2) / 1.0)
+    psf = (psf / psf.sum()).astype(np.float32)
+
+    sim_cfg = SimulatorConfig(dpix=0.1, npix=20, psf_kernel=psf, nsub=2)
+    sim = PixelizedLensSimulator(phys, sim_cfg)
+    bbox = (-0.6, 0.6, -0.6, 0.6)
+    gx, gy = np.meshgrid(np.linspace(-0.6, 0.6, 20), np.linspace(-0.6, 0.6, 20))
+    true_src = jnp.asarray(np.exp(-0.5 * ((gx - 0.05) ** 2 + (gy + 0.03) ** 2) / 0.12**2).ravel(), dtype=jnp.float32)
+    rng = np.random.default_rng(19)
+    # Bright lens light (amplitude 25) + faint source with realistic Poisson + sky noise
+    clean = sim.simulate(true_src, source_bbox=bbox, lens_light_amplitudes=jnp.asarray([25.0], dtype=jnp.float32))
+    noise = jnp.sqrt(0.05**2 + 0.02 * jnp.maximum(clean, 0.0)).astype(jnp.float32)
+    image = clean + noise * jnp.asarray(rng.standard_normal(clean.shape), dtype=jnp.float32)
+
+    model = PixelizedImageProbModelOperator(
+        image_data=image,
+        noise_map=noise,
+        psf_kernel=psf,
+        dpix=0.1,
+        phys_model=phys,
+        nsub=2,
+        fixed_source_bbox=bbox,
+        solver_type="pcg",
+        evidence_logdet=evidence_logdet,
+        evidence_block_size=10,
+        block_size=10,
+    )
+
+    # Batch of 4 proposals spanning weak regularization (-12.5 .. -9.5)
+    # Order of dynamic params: theta_E, log_lambda_reg, R_sersic, n_sersic
+    theta = jnp.asarray(
+        [
+            [1.00, -12.5, 0.90, 3.5],
+            [1.05, -11.5, 0.95, 3.2],
+            [0.95, -10.5, 0.85, 3.8],
+            [1.02, -9.5, 0.92, 3.4],
+        ],
+        dtype=jnp.float32,
+    )
+
+    ll_batch = make_likelihood(model, vectorized=True, vectorized_chunk_size=4)
+    ll_c1 = make_likelihood(model, vectorized=True, vectorized_chunk_size=1)
+    _ = jax.block_until_ready(ll_batch(theta))
+    _ = jax.block_until_ready(ll_c1(theta))
+
+    runs = np.stack([np.asarray(jax.block_until_ready(ll_batch(theta))).copy() for _ in range(5)])
+    c1 = np.asarray(jax.block_until_ready(ll_c1(theta)))
+
+    assert np.all(np.isfinite(runs))
+    assert np.all(runs > -1.0e9)
+    repeat_span = np.max(runs, axis=0) - np.min(runs, axis=0)
+    chunk_diff = np.abs(runs[0] - c1)
+    assert float(np.max(repeat_span)) < 0.05, f"repeat_span={repeat_span}"
+    assert float(np.max(chunk_diff)) < 0.05, f"chunk_diff={chunk_diff}"
+
+
 if __name__ == "__main__":
     pytest.main()

@@ -62,6 +62,7 @@ class LensOperatorData(NamedTuple):
     nsub: int
     render_parents: Array | None
     n_render: int
+    render_subpixel_groups: Array | None = None
 
 
 class SourceCurvatureData(NamedTuple):
@@ -74,6 +75,7 @@ class SourceCurvatureData(NamedTuple):
     noise_variance: Array
     regularization: RegData
     lambda_reg: Array
+    render_subpixel_groups: Array | None = None
 
 
 class SourceCurvatureSpec(NamedTuple):
@@ -143,6 +145,7 @@ def _source_data_forward(
 ) -> Array:
     brightness = render_source(
         source, data.weights, data.indices, data.render_parents, spec.nsub, spec.n_render,
+        data.render_subpixel_groups,
     )
     return psf_forward(brightness, data.psf, spec.psf_shape)
 
@@ -463,6 +466,7 @@ class PixelizedLensOperator:
             nsub=self.nsub,
             render_parents=self._psf_response.render_parents,
             n_render=self._psf_response.n_render,
+            render_subpixel_groups=self._psf_response.render_subpixel_groups,
         )
 
     # ------------------------------------------------------------------
@@ -479,6 +483,7 @@ class PixelizedLensOperator:
         brightness = render_source(
             jnp.asarray(s), op_data.weights, op_data.indices,
             op_data.render_parents, op_data.nsub, op_data.n_render,
+            op_data.render_subpixel_groups,
         )
         return self._psf_response.forward(brightness)
 
@@ -642,6 +647,7 @@ class PixelizedLensOperator:
             noise_variance=jnp.asarray(noise_1d) ** 2,
             regularization=reg_data,
             lambda_reg=jnp.asarray(lambda_reg),
+            render_subpixel_groups=op_data.render_subpixel_groups,
         )
         return CurvatureOperator(
             data=data,

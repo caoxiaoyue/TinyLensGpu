@@ -177,6 +177,21 @@ def preconditioner_diagonal(preconditioner, size: int) -> Array:
     return jnp.sum(preconditioner ** 2, axis=1)
 
 
+def _equilibration_diagonal(preconditioner, size: int) -> Array:
+    """Diagonal scaling weights for equilibrated PCG residual checks.
+
+    For :class:`MaskedPreconditioner`, ``apply_preconditioner`` applies
+    ``M P^{-1} M + (I - M)`` while the masked system solved by adjoint PCG is
+    ``M A M + (I - M)``. Returning ``mask * diag(base) + (1 - mask)`` matches
+    the diagonal scale of ``M A M + (I - M)`` without forming the dense Schur
+    complement ``((P^{-1})_{FF})^{-1}``.
+    """
+    if isinstance(preconditioner, MaskedPreconditioner):
+        base, mask = preconditioner
+        return mask * _equilibration_diagonal(base, size) + (1.0 - mask)
+    return preconditioner_diagonal(preconditioner, size)
+
+
 class PCGState(NamedTuple):
     """Carry state for the PCG while_loop."""
     x: Array
@@ -233,8 +248,9 @@ def pcg_solve(
     """
     b = jnp.asarray(b)
     N = b.shape[0]
+    dtype = b.dtype
 
-    x = jnp.zeros(N, dtype=b.dtype) if x0 is None else jnp.asarray(x0, dtype=b.dtype)
+    x = jnp.zeros(N, dtype=dtype) if x0 is None else jnp.asarray(x0, dtype=dtype)
 
     def _A_vec(s: Array) -> Array:
         return operator.matvec(s)
@@ -246,10 +262,39 @@ def pcg_solve(
 
     tol = rtol * jnp.linalg.norm(b) + atol
 
+    # Also check diagonally equilibrated (D^{-1/2}) and preconditioned (P^{-1})
+    # residual norms so high-curvature blocks (e.g. bright unit lens-light bases)
+    # cannot mask large source-plane residuals and halt PCG on a steep objective
+    # slope.
+    diag_p = _equilibration_diagonal(preconditioner, N).astype(dtype)
+    tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
+    inv_sqrt_diag = jnp.where(
+        jnp.isfinite(diag_p) & (diag_p > 0.0),
+        lax.rsqrt(jnp.maximum(diag_p, tiny)),
+        jnp.ones_like(diag_p),
+    )
+    scaled_tol = rtol * jnp.linalg.norm(inv_sqrt_diag * b) + atol
+
+    rz_b = (
+        rz_old
+        if x0 is None
+        else jnp.dot(b, apply_preconditioner(preconditioner, b))
+    )
+    precond_tol = (rtol * rtol) * jnp.maximum(rz_b, 0.0) + atol * atol
+
+    def _is_converged(r_vec: Array, r_norm: Array, rz_val: Array) -> Array:
+        scaled_r_norm = jnp.linalg.norm(inv_sqrt_diag * r_vec)
+        return (
+            (r_norm <= tol)
+            & (scaled_r_norm <= scaled_tol)
+            & (rz_val <= precond_tol)
+        )
+
+    init_r_norm = jnp.linalg.norm(r)
     init_state = PCGState(
         x=x, r=r, z=z, p=p, rz_old=rz_old,
         k=jnp.array(0, dtype=jnp.int32),
-        converged=jnp.linalg.norm(r) <= tol,
+        converged=_is_converged(r, init_r_norm, rz_old),
         failed=jnp.array(False, dtype=bool),
     )
 
@@ -278,7 +323,7 @@ def pcg_solve(
         p_new = z_new + beta * state.p
 
         r_norm = jnp.linalg.norm(r_new)
-        converged = r_norm <= tol
+        converged = _is_converged(r_new, r_norm, rz_new)
         failed = (
             broken
             | (~jnp.isfinite(r_norm))

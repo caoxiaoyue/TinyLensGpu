@@ -404,6 +404,7 @@ class PixelizedLensSimulator:
         brightness = render_source(
             jnp.asarray(source_pixels), weights, indices,
             response.render_parents, self.nsub, response.n_render,
+            response.render_subpixel_groups,
         )
         fitted = response.forward(brightness)
 

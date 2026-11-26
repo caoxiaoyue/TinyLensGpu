@@ -327,6 +327,7 @@ class PotentialCorrectionRenderer:
         return render_source(
             self._source_values(source_values), mapping.weights, mapping.indices,
             self.agg_segment_ids, self.nsub, self._psf_response.n_render,
+            self._psf_response.render_subpixel_groups,
         )
 
     def source_forward(self, source_values, mapping=None) -> Array:
@@ -362,6 +363,7 @@ class PotentialCorrectionRenderer:
                 raise ValueError("subpixel_values must match image query shape")
             brightness = average_subpixels(
                 values, self.agg_segment_ids, self.nsub, self._psf_response.n_render,
+                subpixel_groups=self._psf_response.render_subpixel_groups,
             )
             if full_image:
                 return self._psf_response.full_image(brightness)

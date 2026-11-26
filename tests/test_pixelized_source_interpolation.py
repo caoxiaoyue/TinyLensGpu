@@ -230,7 +230,8 @@ def test_source_light_interpolation_is_fixed_at_construction():
     )
 
 
-def test_dense_jitted_psf_override_can_expand_the_render_footprint():
+@pytest.mark.parametrize("nsub", [1, 2])
+def test_dense_jitted_psf_override_can_expand_the_render_footprint(nsub):
     from TinyLensGpu.ForwardSimulation import SimulatorConfig
     from TinyLensGpu.ForwardSimulation.LensImage.pixelized import PixelizedLensSimulator
     from TinyLensGpu.PhysicalModel import PhysicalModel, PixelizedSourceModel
@@ -239,7 +240,7 @@ def test_dense_jitted_psf_override_can_expand_the_render_footprint():
         size = 5
         mask = np.ones((size, size), dtype=bool)
         mask[2, 1] = False
-        config = SimulatorConfig(0.125, size, jnp.ones((1, 1)), mask=mask)
+        config = SimulatorConfig(0.125, size, jnp.ones((1, 1)), nsub=nsub, mask=mask)
         physical = PhysicalModel(lens_mass=[], source_light=[PixelizedSourceModel(size)])
         dense = PixelizedLensSimulator(physical, config)
         bbox = (-0.25, 0.25, -0.25, 0.25)
@@ -253,9 +254,15 @@ def test_dense_jitted_psf_override_can_expand_the_render_footprint():
         value, gradient = jax.jit(jax.value_and_grad(predict))(psf)
         image = dense.simulate(source, source_bbox=bbox, psf_kernel=psf)
 
-    np.testing.assert_allclose(value, 0.2, atol=2e-15)
-    np.testing.assert_allclose(image[2, 1], 0.2, atol=2e-15)
-    np.testing.assert_allclose(gradient, [[1, 0, 0]], atol=2e-15)
+    expected_gradient = (
+        np.array([[1.0, 0.0, 0.0]])
+        if nsub == 1
+        else np.array([[9.0 / 16.0, 3.0 / 32.0, 0.0]])
+    )
+    expected_value = float(np.sum(np.asarray(psf) * expected_gradient))
+    np.testing.assert_allclose(value, expected_value, atol=2e-15)
+    np.testing.assert_allclose(image[2, 1], expected_value, atol=2e-15)
+    np.testing.assert_allclose(gradient, expected_gradient, atol=2e-15)
 
 
 @pytest.mark.integration
