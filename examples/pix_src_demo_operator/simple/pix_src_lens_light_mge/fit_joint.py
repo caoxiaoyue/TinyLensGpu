@@ -209,10 +209,9 @@ prob_model = PixelizedImageProbModelOperator(
     nsub=4,
     source_bbox_padding=0.2,
     position_likelihood=position_likelihood,
-    solver_type="pnpg",
-    pnpg_max_iter=1000,
-    pnpg_rtol=2.0e-2,
-    pnpg_power_iter=20,
+    solver_type="schur_apg",
+    schur_apg_max_iter=600,
+    schur_apg_rtol=5.0e-3,
 )
 
 # ------------------------------------------------------------------ #

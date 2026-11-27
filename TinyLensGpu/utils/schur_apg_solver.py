@@ -495,7 +495,7 @@ def schur_apg_nnls_solve(
     preconditioner,
     x0: Array | None = None,
     max_iter: int = 600,
-    rtol: float = 2e-2,
+    rtol: float = 5e-3,
     stage1_max_iter: int = 160,
     stage1_rtol: float = 1e-4,
     lens_refresh_rounds: int = 8,

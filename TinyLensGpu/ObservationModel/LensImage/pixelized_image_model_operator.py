@@ -199,7 +199,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         evidence_logdet: str = "overlap",
         evidence_block_size: int = 10,
         schur_apg_max_iter: int = 600,
-        schur_apg_rtol: float = 2e-2,
+        schur_apg_rtol: float = 5e-3,
         schur_apg_polish: bool | None = None,
         schur_apg_comp_rel_tol: float = 1e-4,
         schur_apg_diag_gap_tol: float = 0.0,
