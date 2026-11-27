@@ -9,6 +9,7 @@ from jax import Array
 
 from TinyLensGpu.utils.cg_solver import PCGInfo
 from TinyLensGpu.utils.pnpg_solver import PNPGInfo
+from TinyLensGpu.utils.schur_apg_solver import SchurAPGInfo
 
 
 class InvalidReconstructionError(RuntimeError):
@@ -30,7 +31,7 @@ class InversionResult(NamedTuple):
     source_pixels: Array
     lens_amplitudes: Array | None
     source_bbox: tuple[Array, Array, Array, Array]
-    solver_info: PCGInfo | PNPGInfo | None
+    solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None
 
 
 @dataclass(frozen=True)

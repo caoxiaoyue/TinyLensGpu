@@ -37,6 +37,10 @@ from TinyLensGpu.ForwardSimulation.LensImage.pixelized import (
     validate_lens_light_regularization,
 )
 from TinyLensGpu.utils.pnpg_solver import pnpg_nnls_solve_with_implicit_grad, PNPGInfo
+from TinyLensGpu.utils.schur_apg_solver import (
+    schur_apg_nnls_solve_with_implicit_grad,
+    SchurAPGInfo,
+)
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
     RegData,
@@ -121,10 +125,12 @@ class PixelizedImageProbModelOperator(ck.Module):
         Subsampling factor (default: 1).
     position_likelihood : dict, optional
         Position likelihood constraint configuration.
-    solver_type : {"pcg", "pnpg"}, optional
-        Source solver. ``"pcg"`` is unconstrained. ``"pnpg"`` solves the
-        matrix-free non-negative quadratic with all joint linear parameters
-        constrained to be non-negative.
+    solver_type : {"pcg", "pnpg", "schur_apg"}, optional
+        Source solver. ``"pcg"`` is unconstrained. ``"pnpg"`` and ``"schur_apg"``
+        solve the matrix-free non-negative quadratic with all joint linear
+        parameters constrained to be non-negative; ``"schur_apg"`` combines
+        factor-form QR Schur-complement lens initialization, masked Block-Schur
+        PCG, flat adaptive projected Nesterov, and optional active-set polishing.
     evidence_logdet : {"block", "overlap"}, optional
         The default "overlap" uses exact principal-window determinant
         ratios and adds the lens-light Schur term for joint fits. Explicit
@@ -192,11 +198,17 @@ class PixelizedImageProbModelOperator(ck.Module):
         adapt_image: Union[np.ndarray, Array, None] = None,
         evidence_logdet: str = "overlap",
         evidence_block_size: int = 10,
+        schur_apg_max_iter: int = 600,
+        schur_apg_rtol: float = 2e-2,
+        schur_apg_polish: bool | None = None,
+        schur_apg_comp_rel_tol: float = 1e-4,
+        schur_apg_diag_gap_tol: float = 0.0,
     ) -> None:
         super().__init__("pixelized_image_prob_model_operator")
-        if solver_type not in ("pcg", "pnpg"):
+        if solver_type not in ("pcg", "pnpg", "schur_apg"):
             raise ValueError(
-                "solver_type must be 'pcg' or 'pnpg', " f"got {solver_type!r}"
+                "solver_type must be 'pcg', 'pnpg', or 'schur_apg', "
+                f"got {solver_type!r}"
             )
         if evidence_logdet not in ("block", "overlap"):
             raise ValueError("evidence_logdet must be 'block' or 'overlap'.")
@@ -271,6 +283,17 @@ class PixelizedImageProbModelOperator(ck.Module):
         if not np.isfinite(pnpg_comp_rel_tol) or pnpg_comp_rel_tol < 0.0:
             raise ValueError("pnpg_comp_rel_tol must be finite and non-negative")
         self.pnpg_comp_rel_tol = float(pnpg_comp_rel_tol)
+        self.schur_apg_max_iter = int(schur_apg_max_iter)
+        self.schur_apg_rtol = float(schur_apg_rtol)
+        if schur_apg_polish is not None and not isinstance(schur_apg_polish, bool):
+            raise ValueError("schur_apg_polish must be None or a bool")
+        self.schur_apg_polish = schur_apg_polish
+        if not np.isfinite(schur_apg_comp_rel_tol) or schur_apg_comp_rel_tol < 0.0:
+            raise ValueError("schur_apg_comp_rel_tol must be finite and non-negative")
+        self.schur_apg_comp_rel_tol = float(schur_apg_comp_rel_tol)
+        if not np.isfinite(schur_apg_diag_gap_tol) or schur_apg_diag_gap_tol < 0.0:
+            raise ValueError("schur_apg_diag_gap_tol must be finite and non-negative")
+        self.schur_apg_diag_gap_tol = float(schur_apg_diag_gap_tol)
 
         (
             self._pos_px,
@@ -619,7 +642,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         op_data=None,  # precomputed LensOperatorData
         source_rhs=None,
         lens_matrix=None,
-    ) -> tuple[Array, PCGInfo | PNPGInfo]:
+    ) -> tuple[Array, PCGInfo | PNPGInfo | SchurAPGInfo]:
         """Solve for joint MAP linear parameters with the configured solver.
 
         ``preconditioner`` may be a dense Cholesky factor (legacy) or a
@@ -695,6 +718,20 @@ class PixelizedImageProbModelOperator(ck.Module):
                 rtol=self.pnpg_rtol,
                 power_iter=self.pnpg_power_iter,
                 comp_rel_tol=self.pnpg_comp_rel_tol,
+                backward_pcg_max_iter=2 * self.pcg_max_iter,
+                backward_pcg_rtol=min(self.pcg_rtol, 1e-7),
+            )
+        elif self.solver_type == "schur_apg":
+            source_pixels, solver_info = schur_apg_nnls_solve_with_implicit_grad(
+                operator,
+                b,
+                preconditioner,
+                x0=self._initial_linear,
+                max_iter=self.schur_apg_max_iter,
+                rtol=self.schur_apg_rtol,
+                polish=self.schur_apg_polish,
+                diag_gap_tol=self.schur_apg_diag_gap_tol,
+                comp_rel_tol=self.schur_apg_comp_rel_tol,
                 backward_pcg_max_iter=2 * self.pcg_max_iter,
                 backward_pcg_rtol=min(self.pcg_rtol, 1e-7),
             )

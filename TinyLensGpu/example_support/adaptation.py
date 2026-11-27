@@ -289,6 +289,15 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
     if likelihood.solver_type == "pnpg":
         for name in ("pnpg_max_iter", "pnpg_rtol", "pnpg_power_iter", "pnpg_comp_rel_tol"):
             solver[name] = getattr(likelihood, name)
+    elif likelihood.solver_type == "schur_apg":
+        for name in (
+            "schur_apg_max_iter",
+            "schur_apg_rtol",
+            "schur_apg_polish",
+            "schur_apg_comp_rel_tol",
+            "schur_apg_diag_gap_tol",
+        ):
+            solver[name] = getattr(likelihood, name)
     initial = getattr(likelihood, "_initial_linear", None)
     if initial is not None:
         solver["initial_linear"] = array_fingerprint(initial)

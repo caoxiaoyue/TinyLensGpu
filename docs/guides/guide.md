@@ -166,15 +166,23 @@ Run the complete example from its own directory so its relative data paths resol
 
 - **Operator pixel-source solves**
   - `pcg`: fast unconstrained solve; linear intensities may be negative
-  - `pnpg`: preferred non-negative solve for ill-conditioned joint pixel-source
-    and MGE lens-light systems; uses matrix-free diagonal equilibration,
-    backtracking, and a componentwise KKT convergence gate
-  - `pcg` and `pnpg` are the only supported operator solvers. The former
+  - `pnpg`: matrix-free non-negative solve using fixed-budget diagonal
+    equilibration, backtracking, and a componentwise KKT convergence gate
+  - `schur_apg`: accelerated matrix-free non-negative solve combining
+    factor-form QR Schur-complement lens initialization, masked Block-Schur
+    PCG (with hysteresis lens refresh for multi-component lens light), flat
+    adaptive projected Nesterov, and optional active-set polishing. Supports
+    `schur_apg_max_iter`, `schur_apg_rtol`, `schur_apg_polish`,
+    `schur_apg_comp_rel_tol`, and `schur_apg_diag_gap_tol`. When
+    `schur_apg_polish=None` (default), Stage-3 active-set polishing is enabled
+    automatically whenever `schur_apg_rtol <= 1e-4` (tight KKT / `jax.grad`
+    regimes) and skipped for coarser sampling tolerances.
+  - `pcg`, `pnpg`, and `schur_apg` are the supported operator solvers. The former
     `fista` option and all `fista_*` constructor arguments have been removed.
-    Migrate non-negative workflows to `solver_type="pnpg"` and the
-    `pnpg_max_iter`, `pnpg_rtol`, `pnpg_power_iter` controls; retune convergence
-    instead of copying the old tolerance, because the metrics differ.
-  - Tune `pnpg_max_iter`, `pnpg_rtol`, and `pnpg_power_iter` on representative
+    Migrate non-negative workflows to `solver_type="schur_apg"` or
+    `solver_type="pnpg"`; retune convergence instead of copying the old
+    tolerance, because the metrics differ.
+  - Tune solver iteration budgets and tolerances on representative
     likelihood points before sampling. Failed convergence returns a finite
     evidence penalty.
   - Both pixelized models accept `adapt_image`, a finite PSF-convolved source

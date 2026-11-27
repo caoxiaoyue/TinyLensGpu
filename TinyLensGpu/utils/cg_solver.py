@@ -34,6 +34,73 @@ class MaskedPreconditioner(NamedTuple):
     mask: Array
 
 
+class MaskedBlockSchurPreconditioner(NamedTuple):
+    """SPD masked Block-Schur preconditioner with exact masked Schur complement.
+
+    For ``P = [[B, C], [C^T, L]]`` with Schur complement ``S = L - C^T B^{-1} C``,
+    restricting the lens block to ``free_l`` builds the exact submatrix factor
+    ``sub_schur_chol`` of ``S_{F_l, F_l}`` via column-equilibrated QR directly on
+    ``schur_chol`` without forming ``S = L_S L_S^T``. This avoids collinearity
+    distortion of ``(S^{-1})_{F_l, F_l}`` on multi-component MGE systems while
+    remaining guaranteed SPD on the free subspace by congruence.
+    """
+
+    source_chols: Array | list[Array]
+    source_masks: Array | list[Array]
+    cross: Array
+    sub_schur_chol: Array
+    free_s: Array
+    free_l: Array
+
+
+def build_masked_preconditioner(
+    preconditioner,
+    free: Array,
+    use_exact_schur: bool = True,
+):
+    """Build an SPD preconditioner restricted to the free mask ``free`` (0/1 float)."""
+    if use_exact_schur and isinstance(preconditioner, BlockSchurPreconditioner):
+        source_chols, source_masks, cross, schur_chol = preconditioner
+        n_source = cross.shape[0]
+        free_s = free[:n_source]
+        free_l = free[n_source:]
+        dtype = schur_chol.dtype
+        eps = jnp.finfo(dtype).eps
+
+        # Column-equilibrated QR of [L_S^T diag(free_l) diag(c)^{-1}; diag(1 - free_l)]
+        # yields R_tilde^T R_tilde with sub_chol = diag(c) R_tilde^T satisfying
+        # sub_chol @ sub_chol.T = diag(free_l) S diag(free_l) + diag(1 - free_l).
+        factor_t = schur_chol.T
+        col_norms = jnp.linalg.norm(factor_t, axis=0)
+        safe_scale = jnp.where(
+            (free_l > 0.5) & (col_norms > 0.0),
+            col_norms,
+            jnp.asarray(1.0, dtype=dtype),
+        )
+        scaled_top = factor_t * (free_l / safe_scale)[None, :]
+        stacked = jnp.concatenate([scaled_top, jnp.diag(1.0 - free_l)], axis=0)
+        _, r_tilde = jnp.linalg.qr(stacked, mode="reduced")
+        signs = jnp.where(
+            jnp.diag(r_tilde) >= 0.0,
+            jnp.asarray(1.0, dtype=dtype),
+            jnp.asarray(-1.0, dtype=dtype),
+        )
+        r_tilde = signs[:, None] * r_tilde
+        diag_r = jnp.diag(r_tilde)
+        floor = jnp.asarray(100.0 * eps, dtype=dtype)
+        r_tilde = r_tilde + jnp.diag(jnp.maximum(floor - diag_r, 0.0))
+        sub_chol = safe_scale[:, None] * r_tilde.T
+        return MaskedBlockSchurPreconditioner(
+            source_chols=source_chols,
+            source_masks=source_masks,
+            cross=cross,
+            sub_schur_chol=sub_chol,
+            free_s=free_s,
+            free_l=free_l,
+        )
+    return MaskedPreconditioner(preconditioner, free)
+
+
 class PrincipalBlockPreconditioner(NamedTuple):
     """Bounded padded principal blocks on disjoint global coordinates.
 
@@ -90,6 +157,23 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
             mask * apply_preconditioner(base, mask * rhs)
             + (1.0 - mask) * rhs
         )
+
+    if isinstance(preconditioner, MaskedBlockSchurPreconditioner):
+        source_chols, source_masks, cross, sub_chol, free_s, free_l = preconditioner
+        n_source = cross.shape[0]
+        rhs_source = rhs[:n_source]
+        rhs_lens = rhs[n_source:]
+        u_s = free_s * solve_source_blocks(
+            source_chols, source_masks, free_s * rhs_source,
+        )
+        schur_rhs = free_l * (rhs_lens - cross.T @ u_s)
+        z_l = free_l * _chol_solve(sub_chol, schur_rhs)
+        z_s = free_s * solve_source_blocks(
+            source_chols, source_masks, free_s * (rhs_source - cross @ z_l),
+        )
+        out_s = z_s + (1.0 - free_s) * rhs_source
+        out_l = z_l + (1.0 - free_l) * rhs_lens
+        return jnp.concatenate([out_s, out_l])
 
     if isinstance(preconditioner, PrincipalBlockPreconditioner):
         chols, indices, valid, inverses = preconditioner
@@ -189,6 +273,11 @@ def _equilibration_diagonal(preconditioner, size: int) -> Array:
     if isinstance(preconditioner, MaskedPreconditioner):
         base, mask = preconditioner
         return mask * _equilibration_diagonal(base, size) + (1.0 - mask)
+    if isinstance(preconditioner, MaskedBlockSchurPreconditioner):
+        source_chols, source_masks, cross, sub_chol, free_s, free_l = preconditioner
+        mask = jnp.concatenate([free_s, free_l])
+        base = BlockSchurPreconditioner(source_chols, source_masks, cross, sub_chol)
+        return mask * preconditioner_diagonal(base, size) + (1.0 - mask)
     return preconditioner_diagonal(preconditioner, size)
 
 
@@ -414,6 +503,7 @@ def pcg_solve_with_implicit_grad(
 
 __all__ = [
     "pcg_solve_with_implicit_grad", "MaskedPreconditioner",
+    "MaskedBlockSchurPreconditioner", "build_masked_preconditioner",
     "pcg_solve", "PCGInfo", "PCGState", "BlockSchurPreconditioner",
     "solve_source_blocks", "apply_preconditioner", "preconditioner_diagonal",
     "PrincipalBlockPreconditioner",
