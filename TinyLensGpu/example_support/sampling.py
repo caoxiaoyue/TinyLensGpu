@@ -24,6 +24,8 @@ class SamplingConfig:
     stabilize_weights: bool = False
     # Dynamic parameter used to sort vectorized batches.
     batch_sort_param: str | None = None
+    # Optional absolute evidence lower bound for source-only second-order SLQ.
+    evidence_floor: float | None = None
 
 
 def _sort_sampler_batches(loglike, column, chunk_size):
@@ -47,7 +49,10 @@ def run_sampling(
 ) -> StagePosterior:
     """Run nested sampling on ``likelihood`` and return a StagePosterior."""
     from TinyLensGpu.Inference import StagePosterior
-    from TinyLensGpu.Inference.build_likelihood import make_likelihood
+    from TinyLensGpu.Inference.build_likelihood import (
+        default_vectorized_chunk_size,
+        make_likelihood,
+    )
     from TinyLensGpu.Inference.build_prior import make_prior_transformation
 
     prior, prior_specs = make_prior_transformation(likelihood)
@@ -57,17 +62,26 @@ def run_sampling(
         print(f"    {spec.name:25s} {spec.describe()}")
 
     loglike = make_likelihood(
-        likelihood, vectorized=config.vectorized,
+        likelihood,
+        vectorized=config.vectorized,
         vectorized_chunk_size=config.vectorized_chunk_size,
+        evidence_floor=config.evidence_floor,
     )
     if config.batch_sort_param is not None:
         name = config.batch_sort_param
-        if not config.vectorized or config.vectorized_chunk_size is None:
-            raise ValueError("batch_sort_param requires vectorized sampling with an explicit chunk size")
+        effective_chunk_size = (
+            config.vectorized_chunk_size
+            if config.vectorized_chunk_size is not None
+            else default_vectorized_chunk_size(likelihood)
+        )
+        if not config.vectorized or effective_chunk_size is None:
+            raise ValueError(
+                "batch_sort_param requires vectorized sampling with an explicit or model-default chunk size"
+            )
         if param_names.count(name) != 1:
             raise ValueError(f"batch_sort_param must name one unique dynamic parameter: {name!r}")
-        loglike = _sort_sampler_batches(loglike, param_names.index(name), config.vectorized_chunk_size)
-        print(f"[{tag}] Batch schedule: sort by {name}, chunk={config.vectorized_chunk_size}")
+        loglike = _sort_sampler_batches(loglike, param_names.index(name), effective_chunk_size)
+        print(f"[{tag}] Batch schedule: sort by {name}, chunk={effective_chunk_size}")
     if before_sample is not None:
         before_sample(prior, loglike, param_names)
     kwargs = dict(config.sampler_kwargs)

@@ -741,7 +741,8 @@ def test_operator_wires_slq_prepare_prior_state_and_single_floor_dispatch(monkey
         source_light=[source],
     )
 
-    # 1. Verify prepare_prior_state hook is called and cached when available.
+    # 1. Verify prepare_prior_state hook is lazy (skipped in __init__ and forward_model)
+    #    and cached on first access/evidence evaluation when available.
     seen_prepare = []
     sentinel = ("prior_state_sentinel", jnp.ones(49, dtype=jnp.float32))
 
@@ -763,10 +764,16 @@ def test_operator_wires_slq_prepare_prior_state_and_single_floor_dispatch(monkey
             slq_probing_stride=2,
             slq_lanczos_steps=4,
         )
+        assert len(seen_prepare) == 0
+        wired.forward_model(jnp.asarray([-4.0], dtype=jnp.float32))
+        assert len(seen_prepare) == 0
+        assert wired._prepared.slq_prior_diagonal is sentinel
         assert len(seen_prepare) == 1
         assert seen_prepare[0][0] is None
         assert seen_prepare[0][1] == jnp.float32
+        # Cached on second access.
         assert wired._prepared.slq_prior_diagonal is sentinel
+        assert len(seen_prepare) == 1
 
     # 2. Verify single-dispatch evidence_floor value & gradient under vmap(value_and_grad).
     model = PixelizedImageProbModelOperator(
@@ -862,7 +869,9 @@ def test_operator_evidence_floor_nan_slq_and_ad_invariants(monkeypatch):
     np.testing.assert_allclose(float(res_ok.log_evidence), float(val_ref), rtol=1e-4, atol=1e-4)
 
     res_low, det_low = eval_details(model, theta_pruned, floor=floor)
-    assert bool(res_low.solver_info.converged)
+    assert int(res_low.solver_info.n_iter) == 0
+    assert not bool(res_low.solver_info.converged)
+    assert not bool(res_low.solver_info.failed)
     assert float(res_low.log_evidence) == -1.0e10
     assert bool(det_low.evidence_valid) is False
 
