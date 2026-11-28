@@ -9,12 +9,40 @@ from numbers import Integral
 from typing import Callable, Optional
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax import jit
 
 
 DEFAULT_OVERLAP_CHUNK_SIZE = 1
 DEFAULT_SLQ_CHUNK_SIZE = 16
+# Cap simultaneous zero-order Golub-Kahan Krylov basis vectors (chunk * n_probes * k_zero)
+# in VRAM: default stride=4 (16 probes), steps=12 (k_zero=48) -> 768 vectors/proposal,
+# giving chunk=4 (3,072 vectors instead of 12,288 at chunk=16).
+DEFAULT_SLQ_ZERO_ORDER_VECTOR_BUDGET = 3072
+
+
+def _zero_order_slq_chunk_size(likelihood_obj) -> int:
+    """Choose a VRAM-safe chunk size for zero-order Golub-Kahan SLQ."""
+    stride = getattr(likelihood_obj, "slq_probing_stride", None)
+    steps = getattr(likelihood_obj, "slq_lanczos_steps", None)
+    stride = 4 if stride is None else max(1, int(stride))
+    steps = 12 if steps is None else max(1, int(steps))
+    n_source = None
+    sim_obj = getattr(likelihood_obj, "sim_obj", None)
+    if sim_obj is not None and hasattr(sim_obj, "n_source_pixels"):
+        n_source = int(sim_obj.n_source_pixels)
+    n_probes = stride * stride
+    k_zero = 4 * steps
+    if n_source is not None and n_source > 0:
+        n_probes = min(n_source, n_probes)
+        k_zero = min(n_source, k_zero)
+    vectors_per_proposal = max(1, n_probes * k_zero)
+    return max(
+        1,
+        min(
+            DEFAULT_SLQ_CHUNK_SIZE,
+            DEFAULT_SLQ_ZERO_ORDER_VECTOR_BUDGET // vectors_per_proposal,
+        ),
+    )
 
 
 def default_vectorized_chunk_size(likelihood_obj) -> int | None:
@@ -27,8 +55,13 @@ def default_vectorized_chunk_size(likelihood_obj) -> int | None:
         if order == "first-order":
             return 4
         if order == "second-order":
-            # Limit live factors for the large row-paired source system.
+            # Keep 2nd-order chunking at 1 (at most 2 if explicitly overridden):
+            # larger chunks (e.g., c4) trigger a ~10x throughput cliff on GPUs
+            # such as RTX 5080 due to memory-bandwidth saturation and register
+            # spilling across the row-paired source factorization.
             return 1
+        if order == "zero-order":
+            return _zero_order_slq_chunk_size(likelihood_obj)
         return DEFAULT_SLQ_CHUNK_SIZE
     return None
 
@@ -62,9 +95,12 @@ def make_likelihood(
         Maximum number of samples evaluated by one internal ``vmap``. The
         sampler still submits and receives the original batch as a whole, but
         JAX executes it in chunks via ``lax.map`` to cap accelerator memory.
-        Overlap and second-order SLQ default to chunks of 1 proposal.
-        First-order SLQ defaults to 4 and zero-order SLQ to 16. Pass an integer
-        to override.
+        Overlap and second-order SLQ default to chunks of 1 proposal (avoid
+        overriding second-order SLQ to chunks ``>= 4``, which hits a ~10x
+        bandwidth/register-spilling throughput cliff on GPUs such as RTX 5080).
+        First-order SLQ defaults to 4 and zero-order SLQ scales its chunk size
+        by ``n_probes * k_zero`` (default 4 for ``stride=4, lanczos_steps=12``,
+        up to 16 for smaller budgets). Pass an integer to override.
     evidence_floor : float, optional
         Absolute lower limit from a calibrated reference for source-only
         second-order SLQ. A proposal can be pruned if its evidence upper
@@ -93,22 +129,13 @@ def make_likelihood(
 
     
     if evidence_floor is not None:
-        if isinstance(evidence_floor, (bool, np.bool_)):
-            raise ValueError("evidence_floor must be finite")
-        floor_arr = np.asarray(evidence_floor)
-        if floor_arr.ndim != 0 or floor_arr.dtype == np.bool_:
-            raise ValueError("evidence_floor must be finite")
-        try:
-            is_real = bool(
-                np.issubdtype(floor_arr.dtype, np.floating)
-                or np.issubdtype(floor_arr.dtype, np.integer)
-                or jnp.issubdtype(floor_arr.dtype, jnp.floating)
-            )
-        except TypeError:
-            is_real = False
-        if not is_real or not bool(np.isfinite(floor_arr)):
-            raise ValueError("evidence_floor must be finite")
-        evidence_floor = float(floor_arr.item())
+        from TinyLensGpu.ObservationModel.LensImage._evidence_floor import (
+            validate_evidence_floor_value,
+        )
+
+        evidence_floor = validate_evidence_floor_value(
+            evidence_floor, allow_tracer=False,
+        )
         validator = getattr(likelihood_obj, "_validate_evidence_floor", None)
         if validator is None:
             raise ValueError(
