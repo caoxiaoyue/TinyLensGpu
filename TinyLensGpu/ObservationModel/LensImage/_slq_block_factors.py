@@ -525,7 +525,7 @@ def _factor_cr(A_blocks: Array, B_blocks: Array, *, allow_jitter: bool = True):
         A, B = A_even_new, B_new
 
     L_last = (
-        _cholesky_with_f32_fallback(A, eye_m) if allow_jitter
+        _cholesky_with_f32_fallback(A, eye_m) if allow_jitter and dtype != jnp.float64
         else jnp.linalg.cholesky(A)
     )[0]
     L_last_inv = jsl.solve_triangular(L_last, eye_m, lower=True)

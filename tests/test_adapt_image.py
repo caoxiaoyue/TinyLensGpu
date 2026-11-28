@@ -567,19 +567,44 @@ def test_operator_evidence_floor_validation_eager_and_jit_safe():
         float("-inf"),
         jnp.asarray(jnp.nan, dtype=jnp.float32),
         True,
-        np.asarray([-10.0, -5.0], dtype=np.float32),
+        False,
+        np.bool_(True),
+        np.asarray(True),
+        jnp.asarray(True),
+        np.asarray([-100.0], dtype=np.float32),
+        jnp.asarray([-100.0], dtype=jnp.float32),
+        [-100.0],
+        np.asarray([-100.0, -200.0], dtype=np.float32),
+        jnp.asarray([-100.0, -200.0], dtype=jnp.float32),
+        1.0 + 2.0j,
+        "-100.0",
     ):
-        with pytest.raises(ValueError, match="finite"):
+        with pytest.raises(ValueError, match="evidence_floor must be finite"):
             valid_model.evaluate(theta, evidence_floor=bad)
+        with pytest.raises(ValueError, match="evidence_floor must be finite"):
+            make_likelihood(valid_model, evidence_floor=bad)
 
-    for bad_ll in (float("nan"), float("inf"), float("-inf"), True):
-        with pytest.raises(ValueError, match="finite"):
-            make_likelihood(valid_model, evidence_floor=bad_ll)
+    res_ref = valid_model.evaluate(theta)
+    for good_scalar in (
+        -1.0e5,
+        -100000,
+        np.asarray(-1.0e5, dtype=np.float32),
+        jnp.asarray(-1.0e5, dtype=jnp.float32),
+        np.asarray(-100000, dtype=np.int32),
+    ):
+        res_good = valid_model.evaluate(theta, evidence_floor=good_scalar)
+        assert bool(res_good.solver_info.converged)
+        np.testing.assert_allclose(
+            float(res_good.log_evidence), float(res_ref.log_evidence), atol=1e-4,
+        )
+        ll_good = make_likelihood(valid_model, evidence_floor=good_scalar)
+        np.testing.assert_allclose(
+            float(ll_good(theta)), float(res_ref.log_evidence), atol=1e-4,
+        )
 
     # Traced JAX Array evidence_floor remains JIT-safe.
     eval_traced = jax.jit(lambda th, fl: valid_model.evaluate(th, evidence_floor=fl))
     res_traced = eval_traced(theta, jnp.asarray(-1.0e5, dtype=jnp.float32))
-    res_ref = valid_model.evaluate(theta)
     assert bool(res_traced.solver_info.converged)
     np.testing.assert_allclose(
         float(res_traced.log_evidence), float(res_ref.log_evidence), atol=1e-4,
@@ -770,3 +795,327 @@ def test_operator_wires_slq_prepare_prior_state_and_single_floor_dispatch(monkey
     np.testing.assert_allclose(np.asarray(grads[0]), np.asarray(grad_ref), rtol=1e-3, atol=1e-3)
     assert float(vals[1]) == -1.0e10
     np.testing.assert_array_equal(np.asarray(grads[1]), 0.0)
+
+
+@pytest.mark.unit
+def test_operator_evidence_floor_nan_slq_and_ad_invariants(monkeypatch):
+    image, noise, _, mask, psf = _fixture()
+    bbox = (-0.49, 0.49, -0.49, 0.49)
+
+    def build_model(*, dynamic_mass=False, with_position=False):
+        log_lam = ParamU("log_lambda_reg", -4.0)
+        log_lam.to_dynamic()
+        source = PixelizedSourceModel(
+            n=7, log_lambda_reg=log_lam, regularization_type="second-order",
+        )
+        shift_x = ParamU("shift_x", 0.05)
+        if dynamic_mass:
+            shift_x.to_dynamic()
+        phys = PhysicalModel(
+            lens_mass=[_Translation(shift_x, -0.06)],
+            source_light=[source],
+        )
+        pos_cfg = (
+            dict(
+                positions=[[-0.2, 0.0], [0.2, 0.0]],
+                threshold_arcsec=0.05,
+                min_log_like=-1.0e7,
+            )
+            if with_position
+            else None
+        )
+        return PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            0.2,
+            phys,
+            mask=mask,
+            fixed_source_bbox=bbox,
+            evidence_logdet="slq",
+            slq_probing_stride=2,
+            slq_lanczos_steps=4,
+            position_likelihood=pos_cfg,
+        )
+
+    def eval_details(m, th, *, floor):
+        with ck.ActiveContext(m):
+            m.fill_params(th)
+            return m._evaluate(
+                compute_evidence=True,
+                include_position=True,
+                return_details=True,
+                evidence_floor=floor,
+            )
+
+    model = build_model()
+    theta_good = jnp.asarray([-4.0], dtype=jnp.float32)
+    theta_pruned = jnp.asarray([25.0], dtype=jnp.float32)
+    val_ref, grad_ref = jax.jit(jax.value_and_grad(model))(theta_good)
+    assert np.isfinite(float(val_ref)) and np.all(np.isfinite(np.asarray(grad_ref)))
+    floor = float(val_ref) - 5.0
+
+    # 1. Valid unpruned vs pruned details.evidence_valid with real SLQ.
+    res_ok, det_ok = eval_details(model, theta_good, floor=floor)
+    assert bool(res_ok.solver_info.converged)
+    assert bool(det_ok.evidence_valid) is True
+    np.testing.assert_allclose(float(res_ok.log_evidence), float(val_ref), rtol=1e-4, atol=1e-4)
+
+    res_low, det_low = eval_details(model, theta_pruned, floor=floor)
+    assert bool(res_low.solver_info.converged)
+    assert float(res_low.log_evidence) == -1.0e10
+    assert bool(det_low.evidence_valid) is False
+
+    # 2. Monkeypatch SLQ to return NaN and track calls.
+    slq_calls = []
+
+    def nan_slq(*args, **kwargs):
+        d_lfull = args[5]
+        out = jnp.asarray(jnp.nan, dtype=d_lfull.dtype)
+        jax.debug.callback(lambda _: slq_calls.append(1), d_lfull[0])
+        return out
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(model, "_slq_logdet", nan_slq)
+        slq_calls.clear()
+        res_nan, det_nan = eval_details(model, theta_good, floor=floor)
+        jax.effects_barrier()
+        assert bool(res_nan.solver_info.converged)
+        assert float(res_nan.log_evidence) == -1.0e10
+        assert bool(det_nan.evidence_valid) is False
+        assert len(slq_calls) == 1
+
+        slq_calls.clear()
+        res_pruned_nan, det_pruned_nan = eval_details(model, theta_pruned, floor=floor)
+        jax.effects_barrier()
+        assert float(res_pruned_nan.log_evidence) == -1.0e10
+        assert bool(det_pruned_nan.evidence_valid) is False
+        assert len(slq_calls) == 0
+
+        # Scalar grad and mixed-batch vmap(value_and_grad) under NaN SLQ.
+        val_nan_g, grad_nan_g = jax.jit(
+            jax.value_and_grad(lambda th: model(th, evidence_floor=floor))
+        )(theta_good)
+        assert float(val_nan_g) == -1.0e10
+        assert np.isnan(np.asarray(grad_nan_g)).all()
+
+        slq_calls.clear()
+        vg_nan = jax.jit(
+            jax.vmap(jax.value_and_grad(lambda th: model(th, evidence_floor=floor)))
+        )
+        vals_nan, grads_nan = vg_nan(jnp.stack([theta_good, theta_pruned]))
+        jax.effects_barrier()
+        assert float(vals_nan[0]) == -1.0e10
+        assert np.isnan(np.asarray(grads_nan[0])).all()
+        assert float(vals_nan[1]) == -1.0e10
+        np.testing.assert_array_equal(np.asarray(grads_nan[1]), 0.0)
+        assert len(slq_calls) == 1
+
+    # 3. Unconverged primary solve (pcg_max_iter=0):
+    #    - certified_low=True -> log_evidence == -1e10, grad == 0.0 (not NaN), SLQ uncalled.
+    #    - certified_low=False -> penalized value and NaN grad.
+    unconv_model = build_model()
+    unconv_model.pcg_max_iter = 0
+
+    unconv_slq_calls = []
+    orig_unconv_slq = unconv_model._slq_logdet
+
+    def spy_unconv_slq(*args, **kwargs):
+        out = orig_unconv_slq(*args, **kwargs)
+        jax.debug.callback(lambda _: unconv_slq_calls.append(1), out)
+        return out
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(unconv_model, "_slq_logdet", spy_unconv_slq)
+        res_uc_low, det_uc_low = eval_details(unconv_model, theta_pruned, floor=floor)
+        jax.effects_barrier()
+        assert not bool(res_uc_low.solver_info.converged)
+        assert float(res_uc_low.log_evidence) == -1.0e10
+        assert bool(det_uc_low.evidence_valid) is False
+        assert len(unconv_slq_calls) == 0
+
+        res_uc_unpruned, det_uc_unpruned = eval_details(unconv_model, theta_good, floor=floor)
+        jax.effects_barrier()
+        assert not bool(res_uc_unpruned.solver_info.converged)
+        assert float(res_uc_unpruned.log_evidence) == -1.0e10
+        assert bool(det_uc_unpruned.evidence_valid) is False
+        assert len(unconv_slq_calls) == 1
+
+        unconv_slq_calls.clear()
+        vg_uc = jax.jit(
+            jax.vmap(jax.value_and_grad(lambda th: unconv_model(th, evidence_floor=floor)))
+        )
+        vals_uc, grads_uc = vg_uc(jnp.stack([theta_good, theta_pruned]))
+        jax.effects_barrier()
+        assert float(vals_uc[0]) == -1.0e10
+        assert np.isnan(np.asarray(grads_uc[0])).all()
+        assert float(vals_uc[1]) == -1.0e10
+        np.testing.assert_array_equal(np.asarray(grads_uc[1]), 0.0)
+        assert len(unconv_slq_calls) == 1
+
+    # 4. Position penalty interaction:
+    #    - unpruned + ~converged includes finite position_penalty (matching floor=None).
+    #    - unpruned + converged + SLQ=NaN returns -1e10 (without position_penalty).
+    #    - pruned + ~converged returns -1e10 (without position_penalty) and 0.0 grad.
+    pos_model = build_model(with_position=True)
+    with ck.ActiveContext(pos_model):
+        pos_pen = float(pos_model._position_likelihood_penalty_jax())
+    assert pos_pen < -1.0e6
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(pos_model, "_slq_logdet", nan_slq)
+        res_pos_nan, det_pos_nan = eval_details(pos_model, theta_good, floor=floor)
+        res_pos_nan_ref, det_pos_nan_ref = eval_details(pos_model, theta_good, floor=None)
+        assert bool(res_pos_nan.solver_info.converged)
+        assert float(res_pos_nan.log_evidence) == float(res_pos_nan_ref.log_evidence) == -1.0e10
+        assert bool(det_pos_nan.evidence_valid) is False
+        assert bool(det_pos_nan_ref.evidence_valid) is False
+
+    pos_unconv = build_model(with_position=True)
+    pos_unconv.pcg_max_iter = 0
+    res_pu_ref, det_pu_ref = eval_details(pos_unconv, theta_good, floor=None)
+    res_pu_fl, det_pu_fl = eval_details(pos_unconv, theta_good, floor=floor)
+    assert not bool(res_pu_fl.solver_info.converged)
+    assert bool(det_pu_fl.evidence_valid) is False
+    assert bool(det_pu_ref.evidence_valid) is False
+    expected_primary_pen = float(
+        jnp.asarray(-1.0e10, dtype=res_pu_ref.log_evidence.dtype)
+        + jnp.asarray(pos_pen, dtype=res_pu_ref.log_evidence.dtype)
+    )
+    assert expected_primary_pen < -1.0e10
+    assert float(res_pu_fl.log_evidence) == float(res_pu_ref.log_evidence) == expected_primary_pen
+
+    vg_pu = jax.jit(
+        jax.vmap(jax.value_and_grad(lambda th: pos_unconv(th, evidence_floor=floor)))
+    )
+    vals_pu, grads_pu = vg_pu(jnp.stack([theta_good, theta_pruned]))
+    assert float(vals_pu[0]) == expected_primary_pen
+    assert np.isnan(np.asarray(grads_pu[0])).all()
+    assert float(vals_pu[1]) == -1.0e10
+    np.testing.assert_array_equal(np.asarray(grads_pu[1]), 0.0)
+
+    # 5. Dynamic mass + log_lambda mixed batch under vmap(value_and_grad).
+    dyn_model = build_model(dynamic_mass=True)
+    names = [p.name for p in dyn_model.get_dynamic_params()]
+    idx_shift = names.index("shift_x")
+    idx_lam = names.index("log_lambda_reg")
+    th_dyn_good = np.zeros(2, dtype=np.float32)
+    th_dyn_good[idx_shift] = 0.05
+    th_dyn_good[idx_lam] = -4.0
+    th_dyn_pruned = th_dyn_good.copy()
+    th_dyn_pruned[idx_lam] = 25.0
+    th_dyn_good = jnp.asarray(th_dyn_good)
+    th_dyn_pruned = jnp.asarray(th_dyn_pruned)
+
+    val_dyn_ref, grad_dyn_ref = jax.jit(jax.value_and_grad(dyn_model))(th_dyn_good)
+    vg_dyn = jax.jit(
+        jax.vmap(jax.value_and_grad(lambda th: dyn_model(th, evidence_floor=floor)))
+    )
+    vals_dyn, grads_dyn = vg_dyn(jnp.stack([th_dyn_good, th_dyn_pruned]))
+    np.testing.assert_allclose(float(vals_dyn[0]), float(val_dyn_ref), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(
+        np.asarray(grads_dyn[0]), np.asarray(grad_dyn_ref), rtol=1e-3, atol=1e-3,
+    )
+    assert float(vals_dyn[1]) == -1.0e10
+    np.testing.assert_array_equal(np.asarray(grads_dyn[1]), 0.0)
+
+
+@pytest.mark.unit
+def test_operator_fixed_mass_gmg_caches_d_diag_and_matches_dynamic_mass(monkeypatch):
+    image, noise, _, mask, psf = _fixture()
+    bbox = (-0.49, 0.49, -0.49, 0.49)
+
+    def build(*, mass_dynamic: bool, preconditioner_type: str = "gmg"):
+        log_lam = ParamU("log_lambda_reg", -2.0)
+        log_lam.to_dynamic()
+        source = PixelizedSourceModel(
+            n=8, log_lambda_reg=log_lam, regularization_type="first-order",
+        )
+        shift_x = ParamU("shift_x", 0.05)
+        if mass_dynamic:
+            shift_x.to_dynamic()
+        phys = PhysicalModel(
+            lens_mass=[_Translation(shift_x, -0.06)],
+            source_light=[source],
+        )
+        model = PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            0.2,
+            phys,
+            mask=mask,
+            nsub=2,
+            fixed_source_bbox=bbox,
+            preconditioner_type=preconditioner_type,
+            evidence_logdet="slq",
+            slq_probing_stride=2,
+            slq_lanczos_steps=4,
+        )
+        model.pcg_rtol = 1e-7
+        return model
+
+    fixed_gmg = build(mass_dynamic=False, preconditioner_type="gmg")
+    dynamic_gmg = build(mass_dynamic=True, preconditioner_type="gmg")
+    fixed_blk = build(mass_dynamic=False, preconditioner_type="block")
+
+    assert fixed_gmg._use_gmg is True
+    assert fixed_gmg._prepared.mapping is not None
+    assert len(fixed_gmg._prepared.mapping) == 5
+    assert fixed_gmg._prepared.mapping[4] is not None
+    assert fixed_gmg._prepared.mapping[4].shape == (8 * 8,)
+    assert len(fixed_gmg._mapping_terms()) == 6
+    assert dynamic_gmg._prepared.mapping is None
+    with ck.ActiveContext(dynamic_gmg):
+        assert len(dynamic_gmg._mapping_terms()) == 6
+    assert fixed_blk._use_gmg is False
+    assert fixed_blk._prepared.mapping is not None
+    assert fixed_blk._prepared.mapping[4] is None
+
+    # Verify compute_data_diagonal is called 0 times during evaluation when mass is fixed.
+    diag_calls = []
+
+    def forbid_compute_data_diagonal(*args, **kwargs):
+        diag_calls.append(1)
+        raise AssertionError("compute_data_diagonal must not be called when mass is fixed")
+
+    monkeypatch.setattr(fixed_gmg.sim_obj, "compute_data_diagonal", forbid_compute_data_diagonal)
+
+    lam_batch = jnp.asarray([[-3.0], [-1.0]], dtype=jnp.float32)
+    res_fixed = jax.jit(jax.vmap(fixed_gmg.evaluate))(lam_batch)
+    res_fixed_diag, diag_fixed = fixed_gmg.evaluate_with_diagnostics(lam_batch[0])
+    src_img, lens_img, _ = fixed_gmg.reconstruct_component_images(
+        res_fixed_diag.source_pixels, None,
+    )
+    assert len(diag_calls) == 0
+    assert bool(jnp.all(res_fixed.solver_info.converged))
+    assert diag_fixed.valid and diag_fixed.evidence_valid
+    assert src_img.shape == image.shape and lens_img.shape == image.shape
+
+    # Compare numerically against dynamic-mass GMG at the exact same mass parameter.
+    dyn_names = [p.name for p in dynamic_gmg.get_dynamic_params()]
+    idx_shift = dyn_names.index("shift_x")
+    idx_lam = dyn_names.index("log_lambda_reg")
+    dyn_batch = np.zeros((2, 2), dtype=np.float32)
+    dyn_batch[:, idx_shift] = 0.05
+    dyn_batch[:, idx_lam] = [-3.0, -1.0]
+    res_dynamic = jax.jit(jax.vmap(dynamic_gmg.evaluate))(jnp.asarray(dyn_batch))
+    assert bool(jnp.all(res_dynamic.solver_info.converged))
+    np.testing.assert_allclose(
+        np.asarray(res_fixed.log_evidence),
+        np.asarray(res_dynamic.log_evidence),
+        rtol=1e-5,
+        atol=1e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_fixed.source_pixels),
+        np.asarray(res_dynamic.source_pixels),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res_fixed.model_image),
+        np.asarray(res_dynamic.model_image),
+        rtol=1e-5,
+        atol=1e-5,
+    )

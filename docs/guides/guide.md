@@ -254,10 +254,15 @@ Run the complete example from its own directory so its relative data paths resol
     use Parallel Cyclic Reduction with `O(log n)` elimination levels.
     Second order pairs adjacent rows and tries Cholesky cyclic reduction without
     jitter plus an a-posteriori conditioning guard, paired with the exact
-    uniform or Square-Root Block-QR prior determinant (cached when adaptive
-    weights are fixed). It falls back to matched-pivot Square-Root Block-QR
-    whenever cyclic reduction fails, is ill-conditioned for the working dtype,
-    or the prior dominates.
+    float64 uniform prior lookup or a Square-Root Block-QR prior determinant.
+    Uniform second-order fits and fixed-mass adaptive second-order fits (which
+    cache `SecondOrderPriorState` when the adaptive weights are fixed) both
+    benefit from the fast CR path; moving-mass (or dynamic-`rho`) adaptive
+    second-order fits recompute the Square-Root Block-QR prior diagonal on each
+    proposal because the unshifted second-order prior (`D = 0`, condition
+    number `~ n^4`) requires square-root factoring in float32. It falls back to
+    matched-pivot Square-Root Block-QR whenever cyclic reduction fails, is
+    ill-conditioned for the working dtype, or the prior dominates.
     Both higher-order paths remove the common data and prior precision scale
     before applying the factors and probes. When a prior bound guarantees
     that the preconditioned residual `K` has norm at most one half, Lanczos

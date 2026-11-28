@@ -5,11 +5,11 @@ for efficient batch processing.
 
 # pyright: reportMissingImports=false
 
-from math import isfinite
 from numbers import Integral
 from typing import Callable, Optional
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import jit
 
 
@@ -93,11 +93,22 @@ def make_likelihood(
 
     
     if evidence_floor is not None:
-        if isinstance(evidence_floor, bool) or getattr(evidence_floor, "dtype", None) == jnp.bool_:
+        if isinstance(evidence_floor, (bool, np.bool_)):
             raise ValueError("evidence_floor must be finite")
-        evidence_floor = float(evidence_floor)
-        if not isfinite(evidence_floor):
+        floor_arr = np.asarray(evidence_floor)
+        if floor_arr.ndim != 0 or floor_arr.dtype == np.bool_:
             raise ValueError("evidence_floor must be finite")
+        try:
+            is_real = bool(
+                np.issubdtype(floor_arr.dtype, np.floating)
+                or np.issubdtype(floor_arr.dtype, np.integer)
+                or jnp.issubdtype(floor_arr.dtype, jnp.floating)
+            )
+        except TypeError:
+            is_real = False
+        if not is_real or not bool(np.isfinite(floor_arr)):
+            raise ValueError("evidence_floor must be finite")
+        evidence_floor = float(floor_arr.item())
         validator = getattr(likelihood_obj, "_validate_evidence_floor", None)
         if validator is None:
             raise ValueError(

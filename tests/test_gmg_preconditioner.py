@@ -894,3 +894,294 @@ def test_build_data_blocks_ragged_hermite_zero_weight_knot_matches_dense_referen
         for blk, pix in zip(blocks, pixels):
             expected_blk = G_ref[jnp.ix_(pix, pix)]
             np.testing.assert_allclose(np.asarray(blk), np.asarray(expected_blk), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("nsub", [1, 2, 3])
+@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+def test_compute_lumped_data_diagonal_consistent_across_paths_and_loewner_bound(
+    nsub, interpolation,
+):
+    """compute_lumped_data_diagonal matches across all stencil paths and bounds M^T C_n^{-1} M."""
+    with jax.experimental.enable_x64():
+        image, noise, psf, dpix, mask, phys, _ = _make_lens_scene(
+            n_src=8, interpolation=interpolation,
+        )
+        cfg = SimulatorConfig(
+            dpix=dpix,
+            npix=image.shape[0],
+            psf_kernel=psf.astype(np.float64),
+            nsub=nsub,
+            mask=mask,
+        )
+        sim = PixelizedLensOperator(phys, cfg)
+        # Tight bbox ensures partially-supported native pixels alongside interior pixels.
+        bbox64 = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.25, 0.25, -0.25, 0.25))
+        op_data = sim.precompute_operator_data(*bbox64)
+        noise_1d = jnp.asarray(noise[~mask], dtype=jnp.float64)
+        lumped_noise_weights = sim.prepare_lumped_weights(noise_1d)
+
+        if nsub > 1:
+            sub_nonzero = np.any(np.asarray(op_data.weights) != 0.0, axis=1)
+            grouped_nonzero = sub_nonzero[np.asarray(op_data.render_subpixel_groups)]
+            partially_supported = np.any(grouped_nonzero, axis=1) & ~np.all(
+                grouped_nonzero, axis=1
+            )
+            assert bool(np.any(partially_supported))
+
+        op_groups_only = op_data._replace(w_perm=None, i_perm=None)
+        op_parents_only = op_data._replace(
+            w_perm=None, i_perm=None, render_subpixel_groups=None,
+        )
+
+        d_perm = sim.compute_lumped_data_diagonal(op_data, lumped_noise_weights)
+        d_groups = sim.compute_lumped_data_diagonal(op_groups_only, lumped_noise_weights)
+        d_parents = sim.compute_lumped_data_diagonal(op_parents_only, lumped_noise_weights)
+
+        np.testing.assert_allclose(np.asarray(d_groups), np.asarray(d_perm), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_parents), np.asarray(d_perm), rtol=1e-12, atol=1e-12)
+
+        # Verify jit and vmap compatibility across permuted and fallback paths.
+        d_perm_jit = jax.jit(sim.compute_lumped_data_diagonal)(op_data, lumped_noise_weights)
+        d_groups_jit = jax.jit(sim.compute_lumped_data_diagonal)(
+            op_groups_only, lumped_noise_weights,
+        )
+        d_parents_jit = jax.jit(sim.compute_lumped_data_diagonal)(
+            op_parents_only, lumped_noise_weights,
+        )
+        np.testing.assert_allclose(np.asarray(d_perm_jit), np.asarray(d_perm), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_groups_jit), np.asarray(d_perm), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_parents_jit), np.asarray(d_perm), rtol=1e-12, atol=1e-12)
+
+        lw_batch = jnp.stack([lumped_noise_weights, 2.5 * lumped_noise_weights])
+        d_batch_perm = jax.jit(
+            jax.vmap(lambda lw: sim.compute_lumped_data_diagonal(op_data, lw))
+        )(lw_batch)
+        d_batch_parents = jax.jit(
+            jax.vmap(lambda lw: sim.compute_lumped_data_diagonal(op_parents_only, lw))
+        )(lw_batch)
+        np.testing.assert_allclose(np.asarray(d_batch_perm[0]), np.asarray(d_perm), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_batch_perm[1]), np.asarray(2.5 * d_perm), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_batch_parents[0]), np.asarray(d_perm), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_batch_parents[1]), np.asarray(2.5 * d_perm), rtol=1e-12, atol=1e-12)
+
+        # Verify reverse-mode gradients w.r.t. ray positions match across all paths.
+        probe = jnp.linspace(0.5, 1.5, sim.n_source_pixels, dtype=jnp.float64)
+        rx, ry = sim._render_coords
+        bx0, by0 = sim.phys_model.deflection(x=rx, y=ry)
+
+        def _lumped_from_shift(shift, mode):
+            od = sim.precompute_operator_data(
+                *bbox64, _betas_sub=(bx0 + shift, by0 - 0.5 * shift),
+            )
+            if mode == "groups":
+                od = od._replace(w_perm=None, i_perm=None)
+            elif mode == "parents":
+                od = od._replace(w_perm=None, i_perm=None, render_subpixel_groups=None)
+            return jnp.dot(probe, sim.compute_lumped_data_diagonal(od, lumped_noise_weights))
+
+        s0 = jnp.asarray(0.0, dtype=jnp.float64)
+        g_perm = jax.grad(lambda s: _lumped_from_shift(s, "perm"))(s0)
+        g_groups = jax.grad(lambda s: _lumped_from_shift(s, "groups"))(s0)
+        g_parents = jax.grad(lambda s: _lumped_from_shift(s, "parents"))(s0)
+        assert bool(jnp.isfinite(g_perm))
+        np.testing.assert_allclose(np.asarray(g_groups), np.asarray(g_perm), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(g_parents), np.asarray(g_perm), rtol=1e-12, atol=1e-12)
+
+        # Loewner dominance: diag(D_lfull) >= S^T diag(lumped_noise_weights) S >= M^T C_n^{-1} M.
+        eye = jnp.eye(sim.n_source_pixels, dtype=jnp.float64)
+        S = jax.vmap(
+            lambda col: render_source_permuted(col, op_data.w_perm, op_data.i_perm),
+            in_axes=1,
+            out_axes=1,
+        )(eye)
+        G_render = S.T @ (S * lumped_noise_weights[:, None])
+        diff_render = jnp.diag(d_perm) - G_render
+        diff_render = 0.5 * (diff_render + diff_render.T)
+        scale = max(1.0, float(jnp.max(jnp.abs(d_perm))))
+        assert float(jnp.min(jnp.linalg.eigvalsh(diff_render))) >= -1e-11 * scale
+
+        M = jax.vmap(
+            lambda col: sim.forward_model(col, *bbox64, op_data=op_data),
+            in_axes=1,
+            out_axes=1,
+        )(eye)
+        G_full = M.T @ (M / (noise_1d[:, None] ** 2))
+        diff_full = jnp.diag(d_perm) - G_full
+        diff_full = 0.5 * (diff_full + diff_full.T)
+        assert float(jnp.min(jnp.linalg.eigvalsh(diff_full))) >= -1e-11 * scale
+
+
+@pytest.mark.unit
+def test_compute_lumped_data_diagonal_drops_oob_indices_and_handles_empty():
+    """Out-of-bounds indices (-1, n_source) do not pollute row_sum or wrap around."""
+    with jax.experimental.enable_x64():
+        image, _, psf, dpix, mask, phys, _ = _make_lens_scene(n_src=4)
+        cfg = SimulatorConfig(
+            dpix=dpix, npix=image.shape[0], psf_kernel=psf.astype(np.float64),
+            nsub=2, mask=mask,
+        )
+        sim = PixelizedLensOperator(phys, cfg)
+        n_src = sim.n_source_pixels
+        # 1 native pixel with 4 subpixels; subpixels 1..3 have OOB indices with large weights.
+        weights = jnp.asarray(
+            [
+                [0.4, -0.6],
+                [5.0, 5.0],
+                [7.0, 0.0],
+                [0.0, 9.0],
+            ],
+            dtype=jnp.float64,
+        )
+        indices = jnp.asarray(
+            [
+                [1, 3],
+                [-1, n_src],
+                [n_src + 2, 0],
+                [0, -3],
+            ],
+            dtype=jnp.int32,
+        )
+        groups = jnp.asarray([[0, 1, 2, 3]], dtype=jnp.int32)
+        parents = jnp.asarray([0, 0, 0, 0], dtype=jnp.int32)
+        w_perm = (weights[groups] / 4.0).reshape(1, -1)
+        i_perm = indices[groups].reshape(1, -1)
+        lw = jnp.asarray([2.0], dtype=jnp.float64)
+
+        op_perm = pix_op_mod.LensOperatorData(
+            weights=weights, indices=indices, n_source=n_src, nsub=2,
+            render_parents=parents, n_render=1, render_subpixel_groups=groups,
+            w_perm=w_perm, i_perm=i_perm,
+        )
+        op_groups = op_perm._replace(w_perm=None, i_perm=None)
+        op_parents = op_perm._replace(w_perm=None, i_perm=None, render_subpixel_groups=None)
+
+        # Valid entries in native pixel 0: (idx=1, w=0.1), (idx=3, w=-0.15) -> row_sum = 0.25.
+        expected = np.zeros(n_src, dtype=np.float64)
+        expected[1] = 0.1 * 0.25 * 2.0
+        expected[3] = 0.15 * 0.25 * 2.0
+        for od in (op_perm, op_groups, op_parents):
+            got = sim.compute_lumped_data_diagonal(od, lw)
+            np.testing.assert_allclose(np.asarray(got), expected, rtol=1e-13, atol=1e-13)
+
+        # Empty stencil returns zeros with promoted dtype across all paths.
+        empty_w = jnp.zeros((0, 4), dtype=jnp.float32)
+        empty_i = jnp.zeros((0, 4), dtype=jnp.int32)
+        empty_p = jnp.zeros((0,), dtype=jnp.int32)
+        empty_g = jnp.zeros((0, 4), dtype=jnp.int32)
+        empty_lw = jnp.zeros((0,), dtype=jnp.float64)
+        op_empty_perm = pix_op_mod.LensOperatorData(
+            weights=empty_w, indices=empty_i, n_source=n_src, nsub=2,
+            render_parents=empty_p, n_render=0, render_subpixel_groups=empty_g,
+            w_perm=empty_w, i_perm=empty_i,
+        )
+        op_empty_groups = op_empty_perm._replace(w_perm=None, i_perm=None)
+        op_empty_parents = op_empty_perm._replace(
+            w_perm=None, i_perm=None, render_subpixel_groups=None,
+        )
+        for od in (op_empty_perm, op_empty_groups, op_empty_parents):
+            got_empty = sim.compute_lumped_data_diagonal(od, empty_lw)
+            assert got_empty.dtype == jnp.float64
+            assert got_empty.shape == (n_src,)
+            np.testing.assert_array_equal(np.asarray(got_empty), np.zeros(n_src, dtype=np.float64))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_src,block_size", [(8, 4), (7, 4)])
+@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+def test_build_data_blocks_mixed_dtype_promotion(
+    monkeypatch, n_src, block_size, interpolation,
+):
+    """build_data_blocks promotes float32 weights + float64 noise_weights to float64."""
+    with jax.experimental.enable_x64(False):
+        image, noise, psf, dpix, mask, phys, _ = _make_lens_scene(
+            n_src=n_src, interpolation=interpolation,
+        )
+        cfg = SimulatorConfig(
+            dpix=dpix, npix=image.shape[0], psf_kernel=psf, nsub=1, mask=mask,
+        )
+        sim = PixelizedLensOperator(phys, cfg)
+        bbox_f32 = tuple(jnp.asarray(v, dtype=jnp.float32) for v in (-0.3, 0.3, -0.3, 0.3))
+        noise_1d_f32 = jnp.asarray(noise[~mask], dtype=jnp.float32)
+
+    with jax.experimental.enable_x64(True):
+        orig_mapping = pix_op_mod.lens_mapping_operator_from
+        captured = {}
+
+        def _f32_weights_mapping(*args, **kwargs):
+            w_raw, idx_raw, sup_raw = orig_mapping(*args, **kwargs)
+            w_f32 = w_raw.astype(jnp.float32)
+            captured["stencil"] = (w_f32, idx_raw, sup_raw)
+            return w_f32, idx_raw, sup_raw
+
+        monkeypatch.setattr(pix_op_mod, "lens_mapping_operator_from", _f32_weights_mapping)
+
+        n_render = sim.psf_response.n_render
+        noise_weights_f64 = jnp.asarray(
+            1.0 + 1.23456789e-9 * np.arange(n_render, dtype=np.float64),
+            dtype=jnp.float64,
+        )
+
+        blocks, pixels = sim.build_data_blocks(
+            noise_1d_f32, *bbox_f32, block_size=block_size, noise_weights=noise_weights_f64,
+        )
+        w, idx, sup = captured["stencil"]
+        assert w.dtype == jnp.float32
+
+        n_pix = n_src * n_src
+        w64 = jnp.where(sup[:, None], w.astype(jnp.float64), jnp.asarray(0.0, dtype=jnp.float64))
+        rows_ar = jnp.repeat(jnp.arange(n_render, dtype=jnp.int32), w.shape[1])
+        S_native = jnp.zeros((n_render, n_pix), dtype=jnp.float64).at[
+            rows_ar, idx.ravel()
+        ].add(w64.ravel())
+        G_ref = S_native.T @ (S_native * noise_weights_f64[:, None])
+
+        if n_src % block_size == 0:
+            assert blocks.dtype == jnp.float64
+            for blk, pix in zip(blocks, pixels):
+                np.testing.assert_allclose(
+                    np.asarray(blk), np.asarray(G_ref[jnp.ix_(pix, pix)]),
+                    rtol=1e-12, atol=1e-12,
+                )
+        else:
+            assert isinstance(blocks, list) and isinstance(pixels, list)
+            assert all(blk.dtype == jnp.float64 for blk in blocks)
+            for blk, pix in zip(blocks, pixels):
+                np.testing.assert_allclose(
+                    np.asarray(blk), np.asarray(G_ref[jnp.ix_(pix, pix)]),
+                    rtol=1e-12, atol=1e-12,
+                )
+
+        # Weights exceeding float32 max (3.4e38) must remain finite and exact in float64.
+        huge_scale = jnp.asarray(2.0 ** 133, dtype=jnp.float64)
+        huge_blocks, huge_pixels = sim.build_data_blocks(
+            noise_1d_f32, *bbox_f32, block_size=block_size,
+            noise_weights=huge_scale * noise_weights_f64,
+        )
+        iter_blocks = huge_blocks if isinstance(huge_blocks, list) else list(huge_blocks)
+        for blk, pix in zip(iter_blocks, huge_pixels):
+            assert blk.dtype == jnp.float64
+            assert bool(jnp.all(jnp.isfinite(blk)))
+            expected_huge = np.asarray(huge_scale * G_ref[jnp.ix_(pix, pix)])
+            huge_atol = 1e-12 * max(1.0, float(np.max(np.abs(expected_huge))))
+            np.testing.assert_allclose(
+                np.asarray(blk), expected_huge, rtol=1e-12, atol=huge_atol,
+            )
+
+        # Implicit noise_weights from float64 noise_1d also promotes to float64.
+        noise_1d_f64 = jnp.asarray(noise[~mask], dtype=jnp.float64)
+        nw_implicit = sim._effective_noise_weights(noise_1d_f64)
+        assert nw_implicit.dtype == jnp.float64
+        G_ref_implicit = S_native.T @ (S_native * nw_implicit[:, None])
+        imp_blocks, imp_pixels = sim.build_data_blocks(
+            noise_1d_f64, *bbox_f32, block_size=block_size,
+        )
+        if n_src % block_size == 0:
+            assert imp_blocks.dtype == jnp.float64
+        else:
+            assert all(blk.dtype == jnp.float64 for blk in imp_blocks)
+        for blk, pix in zip(imp_blocks, imp_pixels):
+            np.testing.assert_allclose(
+                np.asarray(blk), np.asarray(G_ref_implicit[jnp.ix_(pix, pix)]),
+                rtol=1e-12, atol=1e-12,
+            )

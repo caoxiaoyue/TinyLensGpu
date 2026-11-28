@@ -309,6 +309,35 @@ def _exact_grouped_data_diagonal(
     )
 
 
+def _lumped_grouped_data_diagonal(
+    w_rows: Array,
+    i_rows: Array,
+    lumped_noise_weights: Array,
+    n_source: int,
+) -> Array:
+    """Compute Cauchy-Schwarz lumped ``D_lfull`` from per-render-pixel rows.
+
+    Each row of ``(w_rows, i_rows)`` stores one native render pixel's linear
+    stencil weights and source indices.
+    """
+    lumped_noise_weights = jnp.asarray(lumped_noise_weights)
+    dtype = jnp.result_type(w_rows, lumped_noise_weights)
+    if i_rows.shape[0] == 0 or i_rows.shape[1] == 0:
+        return jnp.zeros(n_source, dtype=dtype)
+    valid = (i_rows >= 0) & (i_rows < n_source)
+    w_safe = jnp.where(
+        valid, w_rows, jnp.asarray(0.0, dtype=w_rows.dtype),
+    ).astype(dtype)
+    abs_w = jnp.abs(w_safe)
+    i_safe = jnp.where(valid, i_rows, jnp.asarray(n_source, dtype=i_rows.dtype))
+    row_sum = jnp.sum(abs_w, axis=1)
+    pixel_factor = row_sum * lumped_noise_weights.astype(dtype)
+    contrib = (abs_w * pixel_factor[:, None]).ravel()
+    return jnp.zeros(n_source, dtype=dtype).at[i_safe.ravel()].add(
+        contrib, mode="drop",
+    )
+
+
 # ==================================================================
 # Main class
 # ==================================================================
@@ -649,35 +678,69 @@ class PixelizedLensOperator:
         """Compute the Cauchy-Schwarz lumped source data diagonal ``D_lfull``.
 
         Satisfies ``diag(D_lfull) >= M^T C_n^{-1} M`` in Loewner order by
-        bounding both the PSF Gram and the interpolation stencil via row-sum
-        absolute-weight lumping.
+        bounding both the PSF Gram and the interpolation stencil via per-native-
+        pixel row-sum absolute-weight lumping consistently across ``w_perm``,
+        ``render_subpixel_groups``, and ``render_parents`` paths.
         """
+        lumped_noise_weights = jnp.asarray(lumped_noise_weights)
         n_source = (
             self.n_source_pixels
             if isinstance(op_data.n_source, jax.core.Tracer)
             else int(op_data.n_source)
         )
         if op_data.w_perm is not None and op_data.i_perm is not None:
-            abs_w = jnp.abs(op_data.w_perm)
-            row_sum = jnp.sum(abs_w, axis=1, keepdims=True)
-            contrib = (abs_w * row_sum * lumped_noise_weights[:, None]).ravel()
-            return jnp.zeros(n_source, dtype=contrib.dtype).at[
-                op_data.i_perm.ravel()
-            ].add(contrib, mode="drop")
+            return _lumped_grouped_data_diagonal(
+                op_data.w_perm, op_data.i_perm, lumped_noise_weights, n_source,
+            )
         nsub = (
             self.nsub
             if isinstance(op_data.nsub, jax.core.Tracer)
             else int(op_data.nsub)
         )
         m = nsub * nsub
-        abs_w = jnp.abs(op_data.weights) / m
+        if nsub == 1:
+            return _lumped_grouped_data_diagonal(
+                op_data.weights, op_data.indices, lumped_noise_weights, n_source,
+            )
+        if op_data.render_subpixel_groups is not None:
+            n_render = lumped_noise_weights.shape[0]
+            row_width = op_data.render_subpixel_groups.shape[1] * op_data.weights.shape[1]
+            w_grouped = (op_data.weights[op_data.render_subpixel_groups] / m).reshape(
+                n_render, row_width
+            )
+            i_grouped = op_data.indices[op_data.render_subpixel_groups].reshape(
+                n_render, row_width
+            )
+            return _lumped_grouped_data_diagonal(
+                w_grouped, i_grouped, lumped_noise_weights, n_source,
+            )
+        if op_data.render_parents is None:
+            return _lumped_grouped_data_diagonal(
+                op_data.weights / m, op_data.indices, lumped_noise_weights, n_source,
+            )
+
+        dtype = jnp.result_type(op_data.weights, lumped_noise_weights)
+        if op_data.weights.shape[0] == 0 or op_data.weights.shape[1] == 0:
+            return jnp.zeros(n_source, dtype=dtype)
+        n_render = lumped_noise_weights.shape[0]
         parents = op_data.render_parents
-        w_sub = lumped_noise_weights if parents is None else lumped_noise_weights[parents]
-        row_sum = jnp.sum(abs_w, axis=1, keepdims=True) * m
-        contrib = (abs_w * row_sum * w_sub[:, None]).ravel()
-        return jnp.zeros(n_source, dtype=contrib.dtype).at[
-            op_data.indices.ravel()
-        ].add(contrib, mode="drop")
+        valid = (op_data.indices >= 0) & (op_data.indices < n_source)
+        w_safe = jnp.where(
+            valid, op_data.weights, jnp.asarray(0.0, dtype=op_data.weights.dtype),
+        )
+        abs_w = (jnp.abs(w_safe) / m).astype(dtype)
+        i_safe = jnp.where(
+            valid, op_data.indices, jnp.asarray(n_source, dtype=op_data.indices.dtype),
+        )
+        sub_row_sum = jnp.sum(abs_w, axis=1)
+        pixel_row_sum = jax.ops.segment_sum(
+            sub_row_sum, parents, num_segments=n_render,
+        )
+        pixel_factor = pixel_row_sum * lumped_noise_weights.astype(dtype)
+        contrib = (abs_w * pixel_factor[parents, None]).ravel()
+        return jnp.zeros(n_source, dtype=dtype).at[i_safe.ravel()].add(
+            contrib, mode="drop",
+        )
 
     def compute_data_diagonal(
         self,
@@ -871,6 +934,8 @@ class PixelizedLensOperator:
         """
         if noise_weights is None:
             noise_weights = self._effective_noise_weights(jnp.asarray(noise_1d))
+        else:
+            noise_weights = jnp.asarray(noise_weights)
         x, y = self._render_native_coords
         beta_x, beta_y = self.phys_model.deflection(x=x, y=y)
         weights, indices, support = lens_mapping_operator_from(
@@ -886,6 +951,10 @@ class PixelizedLensOperator:
         bs = int(block_size)
         if bs < 1:
             raise ValueError("block_size must be positive")
+        out_dtype = jnp.result_type(weights, noise_weights)
+        w = weights.astype(out_dtype)
+        nw = noise_weights.astype(out_dtype)
+        values = w[:, :, None] * w[:, None, :] * nw[:, None, None]
         if self.source_n % bs == 0:
             n = self.source_n
             nb = n // bs
@@ -899,12 +968,9 @@ class PixelizedLensOperator:
             target_bid = jnp.where(same, jnp.broadcast_to(bid[:, :, None], same.shape), n_blocks)
             rows = jnp.broadcast_to(lid[:, :, None], same.shape)
             cols = jnp.broadcast_to(lid[:, None, :], same.shape)
-            values = (
-                weights[:, :, None] * weights[:, None, :] * noise_weights[:, None, None]
-            )
-            blocks = jnp.zeros((n_blocks, bp, bp), dtype=weights.dtype).at[
+            blocks = jnp.zeros((n_blocks, bp, bp), dtype=out_dtype).at[
                 target_bid.ravel(), rows.ravel(), cols.ravel()
-            ].add(values.astype(weights.dtype).ravel(), mode="drop")
+            ].add(values.ravel(), mode="drop")
             axis = jnp.arange(bs, dtype=jnp.int32)
             by = jnp.arange(nb, dtype=jnp.int32) * bs
             bx = jnp.arange(nb, dtype=jnp.int32) * bs
@@ -925,15 +991,12 @@ class PixelizedLensOperator:
             )
             rows = jnp.broadcast_to(neighbors[:, :, None], valid.shape)
             cols = jnp.broadcast_to(neighbors[:, None, :], valid.shape)
-            values = (
-                weights[:, :, None] * weights[:, None, :] * noise_weights[:, None, None]
-            )
-            block = jnp.zeros((pixels.size, pixels.size), dtype=weights.dtype)
+            block = jnp.zeros((pixels.size, pixels.size), dtype=out_dtype)
             # Drop cross-block pairs to avoid concentrated zero updates at (0, 0).
             return block.at[
                 jnp.where(valid, rows, pixels.size).ravel(),
                 jnp.where(valid, cols, 0).ravel(),
-            ].add(values.astype(block.dtype).ravel(), mode="drop")
+            ].add(values.ravel(), mode="drop")
 
         return map_source_blocks(self.source_n, bs, build)
 

@@ -12,6 +12,7 @@ import pytest
 
 from TinyLensGpu.Inference.build_likelihood import make_likelihood
 from TinyLensGpu.Inference.param_u import ParamU
+from TinyLensGpu.ObservationModel.LensImage import _slq_block_factors as slq_block_factors
 from TinyLensGpu.ObservationModel.LensImage import _slq_logdet as slq_logdet
 from TinyLensGpu.ObservationModel.LensImage._slq_logdet import (
     ProbingSLQLogdet,
@@ -1786,3 +1787,407 @@ def test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad(monkeypatch,
     jax.effects_barrier()
     np.testing.assert_allclose(g_zero_ct, 1.0, rtol=1e-6, atol=1e-6)
     assert len(cr_calls) == 1  # 1 forward CR (ok=True), 0 backward CR VJP!
+
+
+@pytest.mark.integration
+def test_zero_order_vmap_skips_supported_logdet_and_handles_mixed_chunks(monkeypatch, request):
+    """Regression (P1-2): zero-order vmap skips unused branches and matches scalar val+grad."""
+    n_img = 10
+    image = np.zeros((n_img, n_img), dtype=np.float32)
+    noise = np.full((n_img, n_img), 0.05, dtype=np.float32)
+    psf = np.ones((1, 1), dtype=np.float32)
+    dpix = 0.1
+    sie = SIE(
+        theta_E=ParamU("theta_E", 0.05),
+        e1=0.0,
+        e2=0.0,
+        center_x=0.0,
+        center_y=0.0,
+    )
+    sie.theta_E.to_dynamic()
+    src = PixelizedSourceModel(
+        n=10,
+        log_lambda_reg=ParamU("log_lambda_reg", -2.0),
+        regularization_type="zero-order",
+        interpolation="bilinear",
+    )
+    src.log_lambda_reg.to_dynamic()
+    phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
+    bbox = (-0.5, 0.5, -0.5, 0.5)
+    model = PixelizedImageProbModelOperator(
+        image, noise, psf, dpix, phys, fixed_source_bbox=bbox,
+        preconditioner_type="gmg", evidence_logdet="slq",
+    )
+    assert model.data_1d.size == 100 > 36
+
+    supported_calls = []
+    gk_calls = []
+    orig_supported = model._slq_logdet._zero_order_supported_logdet
+    orig_gk = slq_logdet.probing_gk_slq_trace_log
+
+    def spy_supported(src_data, seen, scale, inv_sigma, log_strength):
+        out = orig_supported(src_data, seen, scale, inv_sigma, log_strength)
+        jax.debug.callback(lambda _: supported_calls.append(1), out)
+        return out
+
+    def spy_gk(g_fwd, g_adj, probes, steps, u_size, **kwargs):
+        out = orig_gk(g_fwd, g_adj, probes, steps, u_size, **kwargs)
+        jax.debug.callback(lambda _: gk_calls.append(1), out)
+        return out
+
+    monkeypatch.setattr(model._slq_logdet, "_zero_order_supported_logdet", spy_supported)
+    monkeypatch.setattr(slq_logdet, "probing_gk_slq_trace_log", spy_gk)
+    jax.clear_caches()
+    request.addfinalizer(jax.clear_caches)
+
+    # Proposal regimes:
+    # - big_support: theta_E=0.05 -> seen > 36, resolved -> iterative GK
+    # - small_support: theta_E=1.32 -> only 4 corner pixels map in bbox -> seen == 16 <= 36
+    # - unresolved: theta_E=0.05, ll=-65.0 -> seen > 36, sqrt_r_over_p <= resolution -> NaN
+    p_big_1 = jnp.asarray([0.05, -2.0], dtype=jnp.float32)
+    p_big_2 = jnp.asarray([0.08, -1.5], dtype=jnp.float32)
+    p_small = jnp.asarray([1.32, -2.0], dtype=jnp.float32)
+    p_invalid_1 = jnp.asarray([0.05, -65.0], dtype=jnp.float32)
+    p_invalid_2 = jnp.asarray([0.08, -66.0], dtype=jnp.float32)
+
+    # Verify each scalar regime independently before testing batched chunks.
+    assert [p.name for p in model.get_dynamic_params()] == ["theta_E", "log_lambda_reg"]
+    scalar_vg = jax.jit(jax.value_and_grad(model))
+    mixed_pts = jnp.stack([p_big_1, p_small, p_invalid_1])
+    scalar_vals_list = []
+    scalar_grads_list = []
+    for pt, expect_sup, expect_gk in (
+        (p_big_1, 0, 1),
+        (p_small, 1, 0),
+        (p_invalid_1, 0, 0),
+    ):
+        supported_calls.clear()
+        gk_calls.clear()
+        v_pt, g_pt = scalar_vg(pt)
+        jax.effects_barrier()
+        assert len(supported_calls) == expect_sup
+        assert len(gk_calls) == expect_gk
+        scalar_vals_list.append(float(v_pt))
+        scalar_grads_list.append(np.asarray(g_pt))
+    scalar_vals = np.asarray(scalar_vals_list, dtype=np.float32)
+    scalar_grads = np.asarray(scalar_grads_list, dtype=np.float32)
+    assert np.all(np.isfinite(scalar_grads[:2])) and np.any(scalar_grads[1] != 0.0)
+    assert float(scalar_vals[2]) == -1e10 and np.isnan(scalar_grads[2]).all()
+
+    # (a) Homogeneous seen > 36 chunk: _zero_order_supported_logdet called 0 times.
+    ll_vec = make_likelihood(model, vectorized=True, vectorized_chunk_size=2)
+    supported_calls.clear()
+    gk_calls.clear()
+    out_big = np.asarray(ll_vec(jnp.stack([p_big_1, p_big_2])))
+    jax.effects_barrier()
+    assert len(supported_calls) == 0
+    assert len(gk_calls) == 2
+    assert np.all(np.isfinite(out_big))
+
+    # Homogeneous invalid chunk: neither _zero_order_supported_logdet nor GK runs.
+    supported_calls.clear()
+    gk_calls.clear()
+    out_inv = np.asarray(ll_vec(jnp.stack([p_invalid_1, p_invalid_2])))
+    jax.effects_barrier()
+    assert len(supported_calls) == 0
+    assert len(gk_calls) == 0
+    np.testing.assert_array_equal(out_inv, -1e10)
+
+    # (b) Mixed chunk across all 3 regimes: exact values and vmap(value_and_grad) match scalar.
+    scalar_fwd = jax.jit(model)
+    scalar_fwd_vals = np.asarray([float(scalar_fwd(pt)) for pt in mixed_pts], dtype=np.float32)
+    supported_calls.clear()
+    gk_calls.clear()
+    ll_mixed = make_likelihood(model, vectorized=True, vectorized_chunk_size=3)
+    vec_vals = np.asarray(ll_mixed(mixed_pts))
+    jax.effects_barrier()
+    assert len(supported_calls) == 1
+    assert len(gk_calls) == 1
+    np.testing.assert_allclose(vec_vals, scalar_fwd_vals, rtol=1e-4, atol=1e-3)
+
+    supported_calls.clear()
+    gk_calls.clear()
+    vmap_vg = jax.jit(jax.vmap(jax.value_and_grad(model)))
+    vg_vals, vg_grads = vmap_vg(mixed_pts)
+    jax.effects_barrier()
+    assert len(supported_calls) == 1
+    assert len(gk_calls) == 1
+    np.testing.assert_allclose(np.asarray(vg_vals), scalar_vals, rtol=1e-4, atol=1e-3)
+    assert np.all(np.isfinite(np.asarray(vg_grads[:2])))
+    np.testing.assert_allclose(np.asarray(vg_grads[:2]), scalar_grads[:2], rtol=1e-4, atol=1e-3)
+    assert float(vg_vals[2]) == -1e10
+    assert np.isnan(np.asarray(vg_grads[2])).all()
+
+    # Weak-prior small-support check (log_lambda=-200 in f32 overflows exp(-0.5 * log_r)):
+    # _zero_order_logdet must not leak 0 * inf = NaN from unseen inv_sqrt_p into grad(log_lambda).
+    sie.theta_E.value = 1.32
+    op_small = model.sim_obj.precompute_operator_data(*model._fixed_source_bbox)
+    d_small = model.sim_obj.compute_lumped_data_diagonal(
+        op_small, model._prepared.lumped_noise_weights,
+    )
+    reg_small = model._regularization_data(*model._fixed_source_bbox, scale=None)
+    sie.theta_E.value = 0.05
+
+    def slq_at_ll(ll):
+        lam = jnp.exp(ll)
+        src_op = model.sim_obj.build_source_curvature_operator(
+            model.noise_1d, *model._fixed_source_bbox, lam, reg_small, op_data=op_small,
+        )
+        return model._slq_logdet(
+            src_op, op_small, model._fixed_source_bbox, reg_small, lam, d_small, log_lambda=ll,
+        )
+
+    ll_extreme = jnp.asarray(-200.0, dtype=jnp.float32)
+    v_ext, g_ext = jax.jit(jax.value_and_grad(slq_at_ll))(ll_extreme)
+    assert bool(jnp.isfinite(v_ext)) and bool(jnp.isfinite(g_ext))
+    np.testing.assert_allclose(float(g_ext), -4.0, rtol=1e-4, atol=1e-4)
+
+    lls_ext = jnp.asarray([-2.0, -200.0], dtype=jnp.float32)
+    vs_ext, gs_ext = jax.jit(jax.vmap(jax.value_and_grad(slq_at_ll)))(lls_ext)
+    assert bool(jnp.all(jnp.isfinite(vs_ext))) and bool(jnp.all(jnp.isfinite(gs_ext)))
+    np.testing.assert_allclose(float(vs_ext[1]), float(v_ext), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(float(gs_ext[1]), -4.0, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.integration
+def test_second_order_vmap_skips_cr_when_near_identity_and_handles_mixed_chunks(
+    monkeypatch, request,
+):
+    """Regression (P2-4): _run_checked_second_order_cr skips CR under vmap when can_run=False."""
+    model = _make_one_observed_pixel(8, "second-order", 1.0, np.float32)
+    cr_calls = []
+    orig_cr = slq_logdet._try_second_order_cr
+
+    def spy_cr(d_hat, scale_2d):
+        out = orig_cr(d_hat, scale_2d)
+        jax.debug.callback(lambda _: cr_calls.append(1), jnp.max(out[2]))
+        return out
+
+    monkeypatch.setattr(slq_logdet, "_try_second_order_cr", spy_cr)
+    jax.clear_caches()
+    request.addfinalizer(jax.clear_caches)
+
+    p_near_1 = jnp.asarray([15.0], dtype=jnp.float32)
+    p_near_2 = jnp.asarray([16.0], dtype=jnp.float32)
+    p_data = jnp.asarray([-10.0], dtype=jnp.float32)
+
+    scalar_vg = jax.jit(jax.value_and_grad(model))
+    v_n1, g_n1 = scalar_vg(p_near_1)
+    v_n2, g_n2 = scalar_vg(p_near_2)
+    v_d, g_d = scalar_vg(p_data)
+    jax.effects_barrier()
+
+    # Homogeneous near_identity batch: _try_second_order_cr called 0 times (forward and vmap val+grad).
+    near_batch = jnp.stack([p_near_1, p_near_2])
+    ll_vec = make_likelihood(model, vectorized=True, vectorized_chunk_size=2)
+    cr_calls.clear()
+    out_near = np.asarray(ll_vec(near_batch))
+    jax.effects_barrier()
+    assert len(cr_calls) == 0
+    np.testing.assert_allclose(out_near, [float(v_n1), float(v_n2)], rtol=1e-5, atol=1e-5)
+
+    vmap_vg = jax.jit(jax.vmap(jax.value_and_grad(model)))
+    cr_calls.clear()
+    vals_near, grads_near = vmap_vg(near_batch)
+    jax.effects_barrier()
+    assert len(cr_calls) == 0
+    np.testing.assert_allclose(np.asarray(vals_near), [float(v_n1), float(v_n2)], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(grads_near), np.stack([np.asarray(g_n1), np.asarray(g_n2)]),
+        rtol=1e-4, atol=1e-4,
+    )
+
+    # Mixed chunk (one data-dominated CR proposal + one near_identity proposal).
+    mixed_batch = jnp.stack([p_data, p_near_1])
+    cr_calls.clear()
+    out_mixed = np.asarray(ll_vec(mixed_batch))
+    jax.effects_barrier()
+    assert len(cr_calls) == 1
+    np.testing.assert_allclose(out_mixed, [float(v_d), float(v_n1)], rtol=1e-5, atol=1e-5)
+
+    cr_calls.clear()
+    vals_mixed, grads_mixed = vmap_vg(mixed_batch)
+    jax.effects_barrier()
+    # 1 forward CR + 1 backward CR VJP for p_data only; 0 for p_near_1.
+    assert len(cr_calls) == 2
+    np.testing.assert_allclose(np.asarray(vals_mixed), [float(v_d), float(v_n1)], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(grads_mixed), np.stack([np.asarray(g_d), np.asarray(g_n1)]),
+        rtol=1e-4, atol=1e-4,
+    )
+
+
+@pytest.mark.unit
+def test_batched_switch_mixed_does_not_broadcast_unbatched_leaves_and_preserves_grad():
+    """Regression (P2-6): _batched_switch mixed path closes over unbatched leaves without broadcasting."""
+    def _walk_jaxpr(jaxpr):
+        shapes = []
+        primitives = []
+        for eqn in jaxpr.eqns:
+            primitives.append(eqn.primitive.name)
+            for v in eqn.outvars:
+                if hasattr(v.aval, "shape"):
+                    shapes.append(v.aval.shape)
+            for param in eqn.params.values():
+                items = param if isinstance(param, (tuple, list)) else (param,)
+                for item in items:
+                    if hasattr(item, "jaxpr"):
+                        s, p = _walk_jaxpr(item.jaxpr)
+                        shapes.extend(s)
+                        primitives.extend(p)
+                    elif hasattr(item, "eqns"):
+                        s, p = _walk_jaxpr(item)
+                        shapes.extend(s)
+                        primitives.extend(p)
+        return shapes, primitives
+
+    branches = (
+        lambda op: op[0] * jnp.sum(op[1] * op[1]),
+        lambda op: (op[0] ** 2) * jnp.sum(op[1]) + 1.0,
+    )
+
+    def run_switch(idx, x, shared, unused):
+        return slq_logdet._batched_switch(idx, branches, (x, shared, unused))
+
+    size = 4
+    indices = jnp.asarray([0, 1, 0, 1], dtype=jnp.int32)
+    xs = jnp.asarray([1.5, -2.0, 0.5, 3.0], dtype=jnp.float32)
+    shared = jnp.arange(17 * 19, dtype=jnp.float32).reshape(17, 19) * 0.01
+
+    closed = jax.make_jaxpr(
+        jax.vmap(run_switch, in_axes=(0, 0, None, None))
+    )(indices, xs, shared, None)
+    all_shapes, all_prims = _walk_jaxpr(closed.jaxpr)
+    assert "scan" in all_prims
+    assert (size, 17, 19) not in all_shapes, "unbatched leaf was broadcast to (size, *shape)"
+
+    # Exact values and gradients through _proposal_switch on mixed chunks (with unbatched & None leaves).
+    def run_proposal(idx, x, shared):
+        return slq_logdet._proposal_switch(idx, branches, (x, shared, None))
+
+    vg_scalar = jax.jit(jax.value_and_grad(run_proposal, argnums=(1, 2)))
+    vg_vmap = jax.jit(jax.vmap(jax.value_and_grad(run_proposal, argnums=(1, 2)), in_axes=(0, 0, None)))
+
+    vals, (g_x, g_shared) = vg_vmap(indices, xs, shared)
+    for i in range(size):
+        v_i, (gx_i, gs_i) = vg_scalar(indices[i], xs[i], shared)
+        np.testing.assert_allclose(float(vals[i]), float(v_i), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(float(g_x[i]), float(gx_i), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(g_shared[i]), np.asarray(gs_i), rtol=1e-5, atol=1e-5)
+
+    # Edge cases: all-unbatched operand (only indices batched) and size == 1.
+    def run_all_unbatched(idx, shared):
+        return slq_logdet._proposal_switch(
+            idx,
+            (lambda s: jnp.sum(s), lambda s: 2.0 * jnp.sum(s)),
+            shared,
+        )
+
+    vals_u, g_u = jax.jit(
+        jax.vmap(jax.value_and_grad(run_all_unbatched, argnums=1), in_axes=(0, None))
+    )(indices, shared)
+    expected_mult = np.where(np.asarray(indices) == 0, 1.0, 2.0).astype(np.float32)
+    np.testing.assert_allclose(
+        np.asarray(vals_u), expected_mult * float(jnp.sum(shared)), rtol=1e-5, atol=1e-5,
+    )
+    for i in range(size):
+        np.testing.assert_allclose(np.asarray(g_u[i]), expected_mult[i], rtol=1e-6, atol=1e-6)
+
+    # Concrete non-tracer leaves in _proposal_switch stay closed over (never broadcast or differentiated).
+    def run_with_const(idx, x):
+        return slq_logdet._proposal_switch(idx, branches, (x, shared, None))
+
+    closed_const = jax.make_jaxpr(
+        jax.vmap(jax.value_and_grad(run_with_const, argnums=1))
+    )(indices, xs)
+    const_shapes, _ = _walk_jaxpr(closed_const.jaxpr)
+    assert (size, 17, 19) not in const_shapes
+    vals_c, gx_c = jax.jit(
+        jax.vmap(jax.value_and_grad(run_with_const, argnums=1))
+    )(indices, xs)
+    np.testing.assert_allclose(np.asarray(vals_c), np.asarray(vals), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(gx_c), np.asarray(g_x), rtol=1e-6, atol=1e-6)
+
+    # Reverse-mode AD outside vmap (grad(sum(vmap(...)))) for both traced and concrete unbatched leaves.
+    gx_outer, gs_outer = jax.jit(
+        jax.grad(
+            lambda x, s: jnp.sum(jax.vmap(run_proposal, in_axes=(0, 0, None))(indices, x, s)),
+            argnums=(0, 1),
+        )
+    )(xs, shared)
+    np.testing.assert_allclose(np.asarray(gx_outer), np.asarray(g_x), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(gs_outer), np.sum(np.asarray(g_shared), axis=0), rtol=1e-5, atol=1e-5,
+    )
+    gx_outer_const = jax.jit(
+        jax.grad(lambda x: jnp.sum(jax.vmap(run_with_const)(indices, x)))
+    )(xs)
+    np.testing.assert_allclose(np.asarray(gx_outer_const), np.asarray(g_x), rtol=1e-6, atol=1e-6)
+
+    # size == 1 fast path skips compiling lax.map / mixed branch.
+    closed_one = jax.make_jaxpr(
+        jax.vmap(run_switch, in_axes=(0, 0, None, None))
+    )(indices[:1], xs[:1], shared, None)
+    _, one_prims = _walk_jaxpr(closed_one.jaxpr)
+    assert "scan" not in one_prims
+    val_1, (gx_1, gs_1) = vg_vmap(indices[:1], xs[:1], shared)
+    v0, (gx0, gs0) = vg_scalar(indices[0], xs[0], shared)
+    np.testing.assert_allclose(float(val_1[0]), float(v0), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(float(gx_1[0]), float(gx0), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(gs_1[0]), np.asarray(gs0), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_blocks", [1, 6])
+def test_factor_cr_float64_never_calls_f32_fallback_in_loop_or_final_block(monkeypatch, n_blocks):
+    """Regression (P2-7a): float64 _factor_cr skips _cholesky_with_f32_fallback on all blocks."""
+    def unexpected(*args, **kwargs):
+        raise AssertionError("_cholesky_with_f32_fallback must not be called in float64")
+
+    monkeypatch.setattr(slq_block_factors, "_cholesky_with_f32_fallback", unexpected)
+
+    with jax.experimental.enable_x64():
+        m = 4
+        rng = np.random.default_rng(19 + n_blocks)
+        A_list = []
+        for _ in range(n_blocks):
+            M = rng.standard_normal((m, m))
+            A_list.append(M @ M.T + 6.0 * np.eye(m))
+        A_blocks = jnp.asarray(np.stack(A_list), dtype=jnp.float64)
+        if n_blocks > 1:
+            B_blocks = jnp.asarray(
+                0.2 * rng.standard_normal((n_blocks - 1, m, m)), dtype=jnp.float64,
+            )
+        else:
+            B_blocks = jnp.zeros((0, m, m), dtype=jnp.float64)
+
+        def cr_logdet(A, B):
+            _, _, diag = _factor_cr(A, B, allow_jitter=True)
+            return 2.0 * jnp.sum(jnp.log(diag))
+
+        def dense_logdet(A, B):
+            P = np.zeros((n_blocks * m, n_blocks * m), dtype=np.float64)
+            A_np, B_np = np.asarray(A), np.asarray(B)
+            for i in range(n_blocks):
+                P[i * m : (i + 1) * m, i * m : (i + 1) * m] = A_np[i]
+            for i in range(n_blocks - 1):
+                P[i * m : (i + 1) * m, (i + 1) * m : (i + 2) * m] = B_np[i].T
+                P[(i + 1) * m : (i + 2) * m, i * m : (i + 1) * m] = B_np[i]
+            L = np.linalg.cholesky(0.5 * (P + P.T))
+            return float(2.0 * np.sum(np.log(np.diag(L))))
+
+        val, (g_A, g_B) = jax.jit(jax.value_and_grad(cr_logdet, argnums=(0, 1)))(A_blocks, B_blocks)
+        assert bool(jnp.isfinite(val))
+        assert bool(jnp.all(jnp.isfinite(g_A)))
+        assert bool(jnp.all(jnp.isfinite(g_B)))
+        np.testing.assert_allclose(float(val), dense_logdet(A_blocks, B_blocks), rtol=1e-11, atol=1e-10)
+
+        eps = 1e-6
+        dA = jnp.asarray(rng.standard_normal(A_blocks.shape), dtype=jnp.float64)
+        dA = 0.5 * (dA + jnp.swapaxes(dA, -1, -2))
+        fd_A = float((cr_logdet(A_blocks + eps * dA, B_blocks) - cr_logdet(A_blocks - eps * dA, B_blocks)) / (2.0 * eps))
+        np.testing.assert_allclose(float(jnp.sum(g_A * dA)), fd_A, rtol=1e-6, atol=1e-6)
+        if n_blocks > 1:
+            dB = jnp.asarray(rng.standard_normal(B_blocks.shape), dtype=jnp.float64)
+            fd_B = float((cr_logdet(A_blocks, B_blocks + eps * dB) - cr_logdet(A_blocks, B_blocks - eps * dB)) / (2.0 * eps))
+            np.testing.assert_allclose(float(jnp.sum(g_B * dB)), fd_B, rtol=1e-6, atol=1e-6)

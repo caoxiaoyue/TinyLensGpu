@@ -124,18 +124,29 @@ def _batched_switch(index, branches, operand):
         idx_batched, values_batched = in_batched
         axes = jax.tree.map(lambda batched: 0 if batched else None, values_batched)
         vmapped = tuple(jax.vmap(fn, in_axes=(axes,), axis_size=size) for fn in branches)
+        batched_flags, treedef = jax.tree.flatten(values_batched)
+        batched_flags = tuple(bool(b) for b in batched_flags)
 
         def mixed(chunk):
-            chunk = jax.tree.map(
-                lambda x, batched: x if batched else jnp.broadcast_to(x, (size, *x.shape)),
-                chunk, values_batched,
-            )
-            return lax.map(lambda pair: lax.switch(pair[0], branches, pair[1]), (indices, chunk))
+            leaves = jax.tree.leaves(chunk)
+            batched_leaves = [x for x, b in zip(leaves, batched_flags) if b]
+            unbatched_leaves = [x for x, b in zip(leaves, batched_flags) if not b]
+
+            def body(pair):
+                idx_i, batched_i = pair
+                it_b = iter(batched_i)
+                it_u = iter(unbatched_leaves)
+                full_leaves = [next(it_b) if b else next(it_u) for b in batched_flags]
+                return lax.switch(idx_i, branches, jax.tree.unflatten(treedef, full_leaves))
+
+            return lax.map(body, (indices, batched_leaves))
 
         if not idx_batched:
             result = lax.switch(indices, vmapped, values)
         elif size == 0:
             result = vmapped[0](values)
+        elif size == 1:
+            result = lax.switch(indices[0], vmapped, values)
         else:
             all_same = jnp.all(indices == indices[0])
             result = lax.cond(
@@ -155,26 +166,71 @@ def _batched_cond(pred, on_true, on_false, operand):
     return _batched_switch(index, (on_false, on_true), operand)
 
 
+def _split_proposal_leaves(tree):
+    leaves, treedef = jax.tree.flatten(tree)
+    kinds = []
+    diff = []
+    nondiff = []
+    const = []
+    for x in leaves:
+        if not isinstance(x, jax.core.Tracer):
+            kinds.append(0)
+            const.append(x)
+        elif _is_inexact_leaf(x):
+            kinds.append(1)
+            diff.append(x)
+        else:
+            kinds.append(2)
+            nondiff.append(x)
+    return diff, nondiff, const, tuple(kinds), treedef
+
+
+def _merge_proposal_leaves(diff, nondiff, const, kinds, treedef):
+    it_const = iter(const)
+    it_diff = iter(diff)
+    it_nondiff = iter(nondiff)
+    leaves = [
+        next(it_const) if k == 0 else (next(it_diff) if k == 1 else next(it_nondiff))
+        for k in kinds
+    ]
+    return jax.tree.unflatten(treedef, leaves)
+
+
 def _proposal_switch(index, branches, operand):
     """Preserve per-proposal multi-way dispatch for scalar scores and their VJP.
 
     Evaluates ``(value, grad_operand)`` in a single pass inside ``forward`` so
     reverse-mode AD executes the active branch once (without forward
-    rematerialization) and keeps ``vmap(grad)`` compilation flat.
+    rematerialization) and keeps ``vmap(grad)`` compilation flat. Concrete
+    non-tracer leaves stay closed over so reverse-mode AD never differentiates
+    static arrays such as PSF spectra or noise variances.
     """
     branches = tuple(branches)
-    _, nondiff_init, is_inexact, treedef = _split_inexact_leaves(operand)
+    diff_init, nondiff_init, const_leaves, kinds, treedef = _split_proposal_leaves(operand)
     nondiff_shapes = tuple(getattr(x, "shape", ()) for x in nondiff_init)
+
+    def make_primal(branch):
+        def wrapped(pair):
+            diff_l, nondiff_l = pair
+            return branch(
+                _merge_proposal_leaves(diff_l, nondiff_l, const_leaves, kinds, treedef)
+            )
+
+        return wrapped
 
     def make_val_and_grad(branch):
         def wrapped(pair):
             diff_l, nondiff_l = pair
             if not diff_l:
-                val = branch(_merge_inexact_leaves(diff_l, nondiff_l, is_inexact, treedef))
+                val = branch(
+                    _merge_proposal_leaves(diff_l, nondiff_l, const_leaves, kinds, treedef)
+                )
                 return val, []
 
             def fn_diff(dl):
-                return branch(_merge_inexact_leaves(dl, nondiff_l, is_inexact, treedef))
+                return branch(
+                    _merge_proposal_leaves(dl, nondiff_l, const_leaves, kinds, treedef)
+                )
 
             val, pullback = jax.vjp(fn_diff, diff_l)
             (grad_diff,) = pullback(jnp.ones_like(val))
@@ -182,14 +238,14 @@ def _proposal_switch(index, branches, operand):
 
         return wrapped
 
+    primal_branches = tuple(make_primal(branch) for branch in branches)
     grad_branches = tuple(make_val_and_grad(branch) for branch in branches)
 
     @jax.custom_vjp
-    def select(idx, value):
-        return _batched_switch(idx, branches, value)
+    def select(idx, diff_l, nondiff_l):
+        return _batched_switch(idx, primal_branches, (diff_l, nondiff_l))
 
-    def forward(idx, value):
-        diff_l, nondiff_l, _, _ = _split_inexact_leaves(value)
+    def forward(idx, diff_l, nondiff_l):
         val, grad_diff = _batched_switch(idx, grad_branches, (diff_l, nondiff_l))
         return val, grad_diff
 
@@ -202,12 +258,10 @@ def _proposal_switch(index, branches, operand):
         nondiff_tangents = [
             np.zeros(shape, dtype=jax.dtypes.float0) for shape in nondiff_shapes
         ]
-        return None, _merge_inexact_leaves(
-            scaled_diff, nondiff_tangents, is_inexact, treedef,
-        )
+        return None, scaled_diff, nondiff_tangents
 
     select.defvjp(forward, backward)
-    return select(index, operand)
+    return select(index, diff_init, nondiff_init)
 
 
 def _proposal_cond(pred, on_true, on_false, operand):
@@ -330,19 +384,46 @@ _checked_second_order_cr.defvjp(
 )
 
 
+@jax.custom_vjp
 def _run_checked_second_order_cr(can_run: Array, d_hat: Array, scale_2d: Array | None):
+    can_run = jnp.asarray(can_run, dtype=jnp.bool_)
     safe_d = jnp.where(can_run, d_hat, jnp.zeros_like(d_hat))
     safe_scale = (
         None if scale_2d is None
         else jnp.where(can_run, scale_2d, jnp.ones_like(scale_2d))
     )
-    empty = _cr_factor_zeros(d_hat.shape[0], d_hat.dtype)
-    return lax.cond(
+    return _batched_cond(
         can_run,
         lambda xs: _checked_second_order_cr(xs[0], xs[1]),
-        lambda _: (jnp.asarray(False), empty),
+        lambda _: (jnp.asarray(False), _cr_factor_zeros(d_hat.shape[0], d_hat.dtype)),
         (safe_d, safe_scale),
     )
+
+
+def _run_checked_second_order_cr_fwd(can_run: Array, d_hat: Array, scale_2d: Array | None):
+    can_run = jnp.asarray(can_run, dtype=jnp.bool_)
+    safe_d = jnp.where(can_run, d_hat, jnp.zeros_like(d_hat))
+    safe_scale = (
+        None if scale_2d is None
+        else jnp.where(can_run, scale_2d, jnp.ones_like(scale_2d))
+    )
+    result = _batched_cond(
+        can_run,
+        lambda xs: _checked_second_order_cr(xs[0], xs[1]),
+        lambda _: (jnp.asarray(False), _cr_factor_zeros(d_hat.shape[0], d_hat.dtype)),
+        (safe_d, safe_scale),
+    )
+    return result, (safe_d, safe_scale, result[0])
+
+
+def _run_checked_second_order_cr_bwd(saved, cotangents):
+    g_d, g_scale = _checked_second_order_cr_bwd(saved, cotangents)
+    return None, g_d, g_scale
+
+
+_run_checked_second_order_cr.defvjp(
+    _run_checked_second_order_cr_fwd, _run_checked_second_order_cr_bwd,
+)
 
 
 @jax.jit
@@ -543,89 +624,132 @@ class ProbingSLQLogdet:
         self, source_operator, src_data, scale, lam, d_flat, *, log_lambda, has_data_factors,
     ) -> Array:
         dtype = d_flat.dtype
-        probes = jnp.asarray(self._probes_f64, dtype=dtype)
         log_strength = jnp.log(lam) if log_lambda is None else jnp.asarray(log_lambda, dtype=dtype)
-        log_r = log_strength
-        if scale is not None:
-            log_r = log_r + jnp.log(scale.astype(dtype))
         seen = d_flat > 0
-        log_d = jnp.where(seen, jnp.log(jnp.where(seen, d_flat, 1.0)), -jnp.inf)
-        log_p_over_r = jax.nn.softplus(log_d - log_r)
-        # Stay in log precision so both the ratio and its reverse-mode
-        # derivative are representable for a very weak prior.
-        logdet_p_minus_r = jnp.sum(log_p_over_r)
-        inv_sqrt_p = jnp.exp(-0.5 * jnp.logaddexp(log_d, log_r))
         # Diagonal P has no spatial coupling so PSF nullspace modes sit near
         # lambda / D_lfull; extra steps stay fast with no linear solves.
         k_zero = min(self._n_source, 4 * self._lanczos_steps)
+
+        def diag_terms(d_vals, seen_mask, scl, log_str):
+            log_r = log_str if scl is None else log_str + jnp.log(scl.astype(dtype))
+            log_d = jnp.where(seen_mask, jnp.log(jnp.where(seen_mask, d_vals, 1.0)), -jnp.inf)
+            log_p_over_r = jax.nn.softplus(log_d - log_r)
+            # Stay in log precision so both the ratio and its reverse-mode
+            # derivative are representable for a very weak prior.
+            logdet_p_minus_r = jnp.sum(log_p_over_r)
+            inv_sqrt_p = jnp.exp(-0.5 * jnp.logaddexp(log_d, log_r))
+            return log_p_over_r, logdet_p_minus_r, inv_sqrt_p
+
         if has_data_factors:
             n_data = int(src_data.noise_variance.shape[0])
             if n_data == 0:
                 return jnp.zeros((), dtype=dtype)
             inv_sigma = lax.rsqrt(src_data.noise_variance.astype(dtype))
+            has_native_support = (
+                hasattr(self._simulator, "apply_source_native_render")
+                and hasattr(self._simulator, "apply_source_native_psf")
+            )
 
-            def exact_on_observations(_):
+            def run_supported(vals):
+                s_data, seen_l, scl, inv_sig, log_str = vals[:5]
+                return self._zero_order_supported_logdet(
+                    s_data, seen_l, scl, inv_sig, log_str,
+                )
+
+            def run_exact_obs(vals):
                 # The zero-order prior is diagonal, so factor the small
                 # observation-space determinant at any source-grid size.
+                s_data, _, scl, inv_sig, log_str = vals[:5]
+
                 def row(idx):
-                    basis = jax.nn.one_hot(idx, n_data, dtype=dtype) * inv_sigma[idx]
-                    return self._simulator.apply_source_data_adjoint(basis, src_data).astype(dtype)
+                    basis = jax.nn.one_hot(idx, n_data, dtype=dtype) * inv_sig[idx]
+                    return self._simulator.apply_source_data_adjoint(basis, s_data).astype(dtype)
 
                 design = lax.map(row, jnp.arange(n_data), batch_size=min(16, n_data))
-                inv_sqrt_scale = 1.0 if scale is None else lax.rsqrt(scale.astype(dtype))
-                return _exact_design_logdet(design, lambda rows: rows * inv_sqrt_scale, log_strength)
+                inv_sqrt_scale = 1.0 if scl is None else lax.rsqrt(scl.astype(dtype))
+                return _exact_design_logdet(design, lambda rows: rows * inv_sqrt_scale, log_str)
 
-            sqrt_r_over_p = jnp.exp(-0.5 * log_p_over_r)
+            if n_data <= _EXACT_ZERO_ORDER_MAX_DIM:
+                exact_operand = (src_data, seen, scale, inv_sigma, log_strength)
+                if has_native_support:
+                    # The data bound dominates the Gram, so a zero diagonal
+                    # excludes that source direction from the determinant ratio.
+                    return _proposal_cond(
+                        jnp.count_nonzero(seen) <= _EXACT_ZERO_ORDER_MAX_DIM,
+                        run_supported,
+                        run_exact_obs,
+                        exact_operand,
+                    )
+                return run_exact_obs(exact_operand)
 
-            def g_fwd(v: Array) -> Array:
-                x = inv_sqrt_p * v
-                u1 = self._simulator.apply_source_data_forward(x, src_data).astype(dtype) * inv_sigma
-                u2 = sqrt_r_over_p * v
-                return jnp.concatenate([u1, u2], axis=0)
+            def run_scored(vals):
+                s_data, seen_l, scl, inv_sig, log_str, d_vals = vals
+                log_p_over_r, logdet_p_minus_r, inv_sqrt_p = diag_terms(
+                    d_vals, seen_l, scl, log_str,
+                )
+                sqrt_r_over_p = jnp.exp(-0.5 * log_p_over_r)
+                probes = jnp.asarray(self._probes_f64, dtype=dtype)
 
-            def g_adj(u: Array) -> Array:
-                u1 = u[:n_data]
-                u2 = u[n_data:]
-                v1 = inv_sqrt_p * self._simulator.apply_source_data_adjoint(
-                    u1 * inv_sigma, src_data,
-                ).astype(dtype)
-                v2 = sqrt_r_over_p * u2
-                return v1 + v2
+                def g_fwd(v: Array) -> Array:
+                    x = inv_sqrt_p * v
+                    u1 = self._simulator.apply_source_data_forward(x, s_data).astype(dtype) * inv_sig
+                    u2 = sqrt_r_over_p * v
+                    return jnp.concatenate([u1, u2], axis=0)
 
-            def scored(_):
+                def g_adj(u: Array) -> Array:
+                    u1 = u[:n_data]
+                    u2 = u[n_data:]
+                    v1 = inv_sqrt_p * self._simulator.apply_source_data_adjoint(
+                        u1 * inv_sig, s_data,
+                    ).astype(dtype)
+                    v2 = sqrt_r_over_p * u2
+                    return v1 + v2
+
                 corr = probing_gk_slq_trace_log(
                     g_fwd, g_adj, probes, k_zero, n_data + self._n_source,
                 )
                 return logdet_p_minus_r + corr
 
-            def iterative_or_invalid(_):
-                # The augmented operator is a contraction. The recurrence
-                # scale sqrt(||Gv||^2 + beta^2) is at most sqrt(2) for
-                # orthonormal bases. Require the prior lower bound to
-                # exceed both the absolute and relative breakdown scales.
-                resolution = max(
-                    _GK_BREAKDOWN_TOL, np.sqrt(2.0) * _GK_RELATIVE_TOL_FACTOR * jnp.finfo(dtype).eps,
-                )
-                return lax.cond(
-                    jnp.all(sqrt_r_over_p > resolution),
-                    scored, lambda _: jnp.asarray(jnp.nan, dtype=dtype), operand=None,
-                )
-
-            score_full_support = (
-                exact_on_observations if n_data <= _EXACT_ZERO_ORDER_MAX_DIM else iterative_or_invalid
+            # The augmented operator is a contraction. The recurrence
+            # scale sqrt(||Gv||^2 + beta^2) is at most sqrt(2) for
+            # orthonormal bases. Require the prior lower bound to
+            # exceed both the absolute and relative breakdown scales.
+            log_r = log_strength if scale is None else log_strength + jnp.log(scale.astype(dtype))
+            log_d = jnp.where(seen, jnp.log(jnp.where(seen, d_flat, 1.0)), -jnp.inf)
+            sqrt_r_over_p = jnp.exp(-0.5 * jax.nn.softplus(log_d - log_r))
+            resolution = max(
+                _GK_BREAKDOWN_TOL,
+                np.sqrt(2.0) * _GK_RELATIVE_TOL_FACTOR * jnp.finfo(dtype).eps,
             )
-            if (
-                hasattr(self._simulator, "apply_source_native_render")
-                and hasattr(self._simulator, "apply_source_native_psf")
-            ):
+            resolved = jnp.all(sqrt_r_over_p > resolution)
+            operand = (src_data, seen, scale, inv_sigma, log_strength, d_flat)
+            if has_native_support:
                 # The data bound dominates the Gram, so a zero diagonal
                 # excludes that source direction from the determinant ratio.
-                return lax.cond(
-                    jnp.count_nonzero(seen) <= _EXACT_ZERO_ORDER_MAX_DIM,
-                    lambda _: self._zero_order_supported_logdet(src_data, seen, scale, inv_sigma, log_strength),
-                    score_full_support, operand=None,
+                small_support = jnp.count_nonzero(seen) <= _EXACT_ZERO_ORDER_MAX_DIM
+                branch_idx = jnp.where(
+                    small_support,
+                    jnp.int32(0),
+                    jnp.where(resolved, jnp.int32(1), jnp.int32(2)),
                 )
-            return score_full_support(None)
+                return _proposal_switch(
+                    branch_idx,
+                    (
+                        run_supported,
+                        run_scored,
+                        lambda _: jnp.asarray(jnp.nan, dtype=dtype),
+                    ),
+                    operand,
+                )
+            return _proposal_cond(
+                resolved,
+                run_scored,
+                lambda _: jnp.asarray(jnp.nan, dtype=dtype),
+                operand,
+            )
+
+        _, logdet_p_minus_r, inv_sqrt_p = diag_terms(d_flat, seen, scale, log_strength)
+        probes = jnp.asarray(self._probes_f64, dtype=dtype)
 
         def mv_zero(y: Array) -> Array:
             return inv_sqrt_p * source_operator.matvec(inv_sqrt_p * y)
@@ -815,6 +939,9 @@ class ProbingSLQLogdet:
                 prior_logdet = jnp.asarray(self._unit_logdet_r_f64, dtype=dtype)
             else:
                 if bqr_prior is None:
+                    # Moving-mass or dynamic-rho adaptive fits cannot reuse a
+                    # cached SecondOrderPriorState, and the unshifted 2nd-order
+                    # prior (D = 0, cond ~ n^4) requires square-root BQR in f32.
                     bqr_prior = _prior_bqr_diagonal(jnp.zeros_like(norm), s2d)
                 prior_logdet = 2.0 * jnp.sum(jnp.log(bqr_prior))
             physical = jnp.asarray(self._cr_physical_nodes)
