@@ -32,6 +32,7 @@ from TinyLensGpu.utils.cg_solver import (
     MaskedPreconditioner,
     SourceBlockDiagPreconditioner,
     apply_preconditioner,
+    build_dirichlet_masked_gmg,
     build_masked_preconditioner,
     pcg_solve,
     preconditioner_diagonal,
@@ -43,11 +44,20 @@ from TinyLensGpu.utils.gmg_preconditioner import (
     StaticGMGHierarchy,
     build_gmg_preconditioner,
 )
+from TinyLensGpu.utils.inversion.regularization import FiniteDifferenceRegularization
 from TinyLensGpu.utils.schur_apg_solver import (
     SchurAPGInfo,
     _diag_energy_gap,
+    _exact_monotone_step,
+    _kkt_comp_metric,
     _masked_pcg_solve,
+    _projected_gradient_safeguard_step,
+    _run_stage1_initial_solve,
+    _run_stage2_active_set_newton,
+    _run_stage3_polish,
+    _safe_diag_scale,
     _schur_initial_lens_free_qr,
+    _update_active_set_guarded,
     schur_apg_nnls_solve,
     schur_apg_nnls_solve_with_implicit_grad,
 )
@@ -1158,3 +1168,665 @@ def test_operator_schur_apg_failure_contract_and_validation():
             solver_type="schur_apg",
             schur_apg_diag_gap_tol=-1.0,
         )
+
+
+# ------------------------------------------------------------------
+# P1.1 & P2.4a: 2nd-order convergence, Stage 3 anti-oscillation,
+# 1x-GMG fast paths, and direct stage-helper unit tests
+# ------------------------------------------------------------------
+
+
+def _make_second_order_gmg_system(
+    *,
+    n_grid: int = 16,
+    lens_mode: str = "sersic",  # "none", "sersic", "mge"
+    n_mge: int = 8,
+    lam_val: float = 2e-3,
+    span_val: float = 1.2,
+    dtype=jnp.float32,
+):
+    """Build a real 2nd-order biharmonic system with GMG (+ BlockSchur for lens)."""
+    ns = n_grid * n_grid
+    ax = np.linspace(-0.5 * span_val, 0.5 * span_val, n_grid)
+    xx, yy = np.meshgrid(ax, ax, indexing="xy")
+    rr = np.sqrt(xx**2 + yy**2)
+
+    # Spatially varying data curvature (strong on Einstein ring, weaker in corners)
+    d_2d_np = 1.0 + 18.0 * np.exp(-0.5 * ((rr - 0.25) / 0.14) ** 2)
+    d_2d = jnp.asarray(d_2d_np, dtype=dtype)
+    lam = jnp.asarray(lam_val, dtype=dtype)
+    span = jnp.asarray(span_val, dtype=dtype)
+
+    reg = FiniteDifferenceRegularization(n_grid, "second-order")
+    half = 0.5 * span_val
+    R_dense = jax.vmap(
+        lambda e: reg.matvec_free(e, -half, half, -half, half)
+    )(jnp.eye(ns, dtype=dtype))
+    R_dense = 0.5 * (R_dense + R_dense.T)
+    # Add small local off-diagonal data coupling (mimicking PSF) bounded by d_2d
+    off = 0.08 * jnp.minimum(d_2d.ravel()[:-1], d_2d.ravel()[1:])
+    A_ss = jnp.diag(d_2d.ravel()) + jnp.diag(off, k=1) + jnp.diag(off, k=-1) + lam * R_dense
+    A_ss = 0.5 * (A_ss + A_ss.T)
+
+    # Lumped data upper bound for GMG
+    d_lump_np = d_2d_np.ravel().copy()
+    off_np = np.asarray(off, dtype=np.float64)
+    d_lump_np[:-1] += off_np
+    d_lump_np[1:] += off_np
+    d_lump_2d = jnp.asarray(d_lump_np.reshape(n_grid, n_grid), dtype=dtype)
+
+    hier = StaticGMGHierarchy(n_grid, "second-order")
+    gmg = build_gmg_preconditioner(hier, d_lump_2d, lam, span, diag_data_2d=d_2d)
+
+    if lens_mode == "none":
+        return A_ss, gmg, ns, 0
+
+    n_lens = 1 if lens_mode == "sersic" else n_mge
+    if lens_mode == "sersic":
+        basis = np.exp(-2.0 * rr.ravel() / 0.4)[:, None]
+        G_l = 4.0 * basis
+    else:
+        sigmas = np.geomspace(0.06, 0.9, n_lens)
+        basis = np.exp(-0.5 * (rr.ravel()[:, None] / sigmas[None, :]) ** 2)
+        scales = np.geomspace(1.0, 25.0, n_lens)
+        G_l = basis * scales[None, :]
+
+    # Physical cross coupling between source ring and lens light profiles
+    C_np = 0.25 * (np.sqrt(d_2d_np.ravel())[:, None] * G_l)
+    C = jnp.asarray(C_np, dtype=dtype)
+    inv_cross = jax.vmap(
+        lambda col: cg_solver_mod.apply_gmg(gmg, col), in_axes=1, out_axes=1
+    )(C)
+    cross_curv = C.T @ inv_cross
+
+    L_raw = jnp.asarray(G_l.T @ G_l + 1e-2 * np.eye(n_lens), dtype=dtype)
+    L = L_raw + 1.35 * cross_curv + 0.5 * jnp.eye(n_lens, dtype=dtype)
+    L = 0.5 * (L + L.T)
+    A = jnp.block([[A_ss, C], [C.T, L]])
+    A = 0.5 * (A + A.T)
+
+    S = 0.5 * ((L - cross_curv) + (L - cross_curv).T)
+    S = S + jnp.asarray(1e-5, dtype=dtype) * jnp.maximum(jnp.mean(jnp.diag(S)), 1.0) * jnp.eye(n_lens, dtype=dtype)
+    schur_chol = jnp.linalg.cholesky(S)
+    precond = BlockSchurPreconditioner(
+        source_chols=gmg,
+        source_masks=None,
+        cross=C,
+        schur_chol=schur_chol,
+        inv_cross=inv_cross,
+        schur_linv=prepare_schur_factor_inverse(schur_chol),
+    )
+    return A, precond, ns, n_lens
+
+
+@pytest.mark.unit
+def test_masked_block_schur_skips_second_gmg_when_no_free_lens(monkeypatch):
+    """When free_l == 0, MaskedBlockSchur skips the 2nd GMG call even with partial free_s."""
+    A, precond_cached, precond_nocache, ns = _make_gmg_block_schur_system(
+        n_grid=6, n_lens=4, dtype=jnp.float32,
+    )
+    n = A.shape[0]
+    free_no_lens = jnp.concatenate([
+        jnp.ones(ns, dtype=jnp.float32).at[0].set(0.0).at[5].set(0.0),
+        jnp.zeros(n - ns, dtype=jnp.float32),
+    ])
+    rhs = jnp.linspace(-1.0, 2.0, n, dtype=jnp.float32)
+
+    m_cached = build_masked_preconditioner(precond_cached, free_no_lens, use_exact_schur=True)
+    m_nocache = build_masked_preconditioner(precond_nocache, free_no_lens, use_exact_schur=True)
+
+    # Expected: source gets free_s * B^{-1} (free_s * rhs_s), lens gets identity rhs_l
+    expected_s = free_no_lens[:ns] * cg_solver_mod.apply_gmg(
+        precond_cached.source_chols, free_no_lens[:ns] * rhs[:ns]
+    ) + (1.0 - free_no_lens[:ns]) * rhs[:ns]
+    expected = jnp.concatenate([expected_s, rhs[ns:]])
+
+    calls = [0]
+    orig_apply_gmg = cg_solver_mod.apply_gmg
+
+    def counted_apply_gmg(gmg, r):
+        def _count(val):
+            calls[0] += int(np.asarray(val).size)
+
+        jax.debug.callback(_count, r[0])
+        return orig_apply_gmg(gmg, r)
+
+    monkeypatch.setattr(cg_solver_mod, "apply_gmg", counted_apply_gmg)
+    apply_jit = jax.jit(lambda m, r: apply_preconditioner(m, r))
+
+    for masked in (m_cached, m_nocache):
+        calls[0] = 0
+        out = apply_jit(masked, rhs)
+        out.block_until_ready()
+        if hasattr(jax, "effects_barrier"):
+            jax.effects_barrier()
+        assert calls[0] == 1
+        np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-5)
+
+        weights = jnp.linspace(0.5, 1.5, n, dtype=jnp.float32)
+        g_out = jax.jit(jax.grad(lambda r: jnp.dot(weights, apply_preconditioner(masked, r))))(rhs)
+        assert bool(jnp.all(jnp.isfinite(g_out)))
+        np.testing.assert_allclose(g_out[ns:], weights[ns:], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.unit
+def test_schur_apg_refactored_stage_helpers_direct():
+    """Directly unit-test refactored top-level helpers and Stage 1/2/3 chaining."""
+    A, precond, ns = _make_block_schur_system(
+        collinear_lens=True, cross_scale=0.8, dtype=jnp.float32,
+    )
+    n = A.shape[0]
+    op = _dense_operator(A)
+    _, inv_sqrt = _safe_diag_scale(precond, n, jnp.float32)
+
+    # 1. _exact_monotone_step guarantees f(x_next) <= f(x) when y has negative entries
+    x_cur = jnp.ones(n, dtype=jnp.float32)
+    b_vec = A @ jnp.concatenate([
+        jnp.array([0.8, 0.0, 1.1, 0.0, 0.6, 0.3, 0.0, 0.9, 0.4, 0.0, 0.7, 0.5], dtype=jnp.float32),
+        jnp.array([0.0, 1.8, 0.0, 1.2, 0.0, 0.6], dtype=jnp.float32),
+    ]) - jnp.concatenate([
+        jnp.array([0.0, 0.6, 0.0, 0.4, 0.0, 0.0, 0.5, 0.0, 0.0, 0.3, 0.0, 0.0], dtype=jnp.float32),
+        jnp.array([0.8, 0.0, 0.7, 0.0, 0.5, 0.0], dtype=jnp.float32),
+    ])
+    Ax_cur = A @ x_cur
+    y_infeas = jnp.linalg.solve(A, b_vec)
+    assert float(jnp.min(y_infeas)) < 0.0
+    y_pos = jnp.maximum(y_infeas, 0.0)
+    x_step, Ax_step, improved = _exact_monotone_step(
+        x_cur, Ax_cur, y_infeas, A @ y_infeas, y_pos, A @ y_pos, b_vec, jnp.asarray(False),
+    )
+    assert bool(improved) and bool(jnp.all(x_step >= 0.0))
+    f_cur = float(0.5 * jnp.dot(x_cur, Ax_cur - 2.0 * b_vec))
+    f_step = float(0.5 * jnp.dot(x_step, Ax_step - 2.0 * b_vec))
+    assert f_step < f_cur
+
+    # 2. _projected_gradient_safeguard_step strictly reduces objective
+    x_pg, Ax_pg, mv_pg = _projected_gradient_safeguard_step(op, b_vec, inv_sqrt, x_cur, Ax_cur)
+    assert int(mv_pg) in (1, 2)
+    assert bool(jnp.all(x_pg >= 0.0))
+    assert float(0.5 * jnp.dot(x_pg, Ax_pg - 2.0 * b_vec)) < f_cur
+
+    # 3. _update_active_set_guarded: Float32 noise deadband, no false clamping, damping, cycle break
+    fc = jnp.array([1.0, 0.0, 1.0, 0.0, 1.0, 0.0] + [1.0] * (n - 6), dtype=jnp.float32)
+    # Positive free coords stay free even when Axp - b > 0; tiny -1e-7 noise on clamped stays clamped
+    xs_test = jnp.where(fc > 0.5, 1.0, 0.0)
+    b_noise = jnp.ones(n, dtype=jnp.float32)
+    Axp_noise = b_noise.at[0].set(b_noise[0] + 0.5).at[1].set(b_noise[1] - 1e-7)
+    fn_db, _, cyc_db = _update_active_set_guarded(
+        fc,
+        xs_test,
+        Axp_noise,
+        b_noise,
+        inv_sqrt,
+        -jnp.ones(n, dtype=jnp.float32),
+        -jnp.ones(n, dtype=jnp.float32),
+        jnp.zeros(n, dtype=jnp.int32),
+        ns,
+        True,
+        jnp.asarray(1e-4, dtype=jnp.float32),
+        False,
+        jnp.asarray(0.0, dtype=jnp.float32),
+        jnp.asarray(0.0, dtype=jnp.float32),
+        damp_flips=True,
+    )
+    assert not bool(cyc_db)
+    assert float(fn_db[0]) == 1.0  # positive free pixel not falsely clamped by positive residual
+    assert float(fn_db[1]) == 0.0  # tiny -1e-7 dual noise suppressed by deadband
+
+    # Period-2 cycle detection triggers single-coordinate break
+    xs_cyc = jnp.where(jnp.arange(n) < 4, -jnp.array([0.4, 0.2, 0.1, 0.05] + [0.0] * (n - 4), dtype=jnp.float32), 1.0)
+    fc_cyc = jnp.ones(n, dtype=jnp.float32)
+    prev_cyc = fc_cyc.at[:4].set(0.0)  # would repeat prev_cyc if all 4 dropped simultaneously
+    fn_brk, _, cyc_flag = _update_active_set_guarded(
+        fc_cyc,
+        xs_cyc,
+        b_noise,
+        b_noise,
+        inv_sqrt,
+        prev_cyc,
+        -jnp.ones(n, dtype=jnp.float32),
+        jnp.zeros(n, dtype=jnp.int32),
+        ns,
+        True,
+        jnp.asarray(1e-4, dtype=jnp.float32),
+        False,
+        jnp.asarray(0.0, dtype=jnp.float32),
+        jnp.asarray(0.0, dtype=jnp.float32),
+        damp_flips=False,
+    )
+    assert bool(cyc_flag)
+    assert int(jnp.sum(jnp.abs(fn_brk - fc_cyc) > 0.5)) == 1
+
+    # 4. Direct Stage 1 -> Stage 2 -> Stage 3 chaining converges to tight KKT
+    gap_zero = jnp.asarray(0.0, dtype=jnp.float32)
+    x1, x1_pos, Ax1, free1, _, _, _, _, _, done1, fail1 = _run_stage1_initial_solve(
+        op,
+        b_vec,
+        precond,
+        None,
+        inv_sqrt,
+        ns=ns,
+        has_l=True,
+        rtol=1e-4,
+        stage1_max_iter=100,
+        stage1_rtol=1e-4,
+        use_polish=True,
+        lens_refresh_rounds=6,
+        lens_entry_tol=5e-3,
+        lens_exit_tol=2e-4,
+        use_gap=False,
+        gap_tol_arr=gap_zero,
+    )
+    assert not bool(fail1) and not bool(done1)
+    x2, Ax2, free2, k2, _, pr2, m2, g2, conv2, fail2 = _run_stage2_active_set_newton(
+        op,
+        b_vec,
+        precond,
+        inv_sqrt,
+        x1,
+        x1_pos,
+        Ax1,
+        free1,
+        ns=ns,
+        has_l=True,
+        max_iter=200,
+        rtol=jnp.asarray(2e-3, dtype=jnp.float32),
+        diag_gap_tol=0.0,
+    )
+    assert bool(conv2) and not bool(fail2) and int(pr2) > 0 and int(k2) < 100
+    assert float(m2) <= 2e-3
+
+    xf, mf, _, pkf, _, _ = _run_stage3_polish(
+        op,
+        b_vec,
+        precond,
+        inv_sqrt,
+        x2,
+        Ax2,
+        free2,
+        m2,
+        g2,
+        ns=ns,
+        has_l=True,
+        rtol=1e-4,
+        diag_gap_tol=0.0,
+        polish_max_rounds=10,
+        polish_pcg_max_iter=150,
+        polish_rtol=1e-6,
+    )
+    assert bool(jnp.all(xf >= 0.0))
+    assert float(mf) <= 1e-4
+    assert float(_kkt_comp_metric(xf, A @ xf, b_vec)) <= 1e-4
+    assert int(pkf) <= 10
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lens_mode", ["none", "sersic", "mge"])
+def test_schur_apg_second_order_gmg_convergence_and_vjp(lens_mode):
+    """2nd-order biharmonic GMG systems with negative sidelobes converge fast + exact VJP."""
+    n_grid = 16
+    A, precond, ns, n_l = _make_second_order_gmg_system(
+        n_grid=n_grid, lens_mode=lens_mode, n_mge=8, lam_val=2e-3, dtype=jnp.float32,
+    )
+    n = A.shape[0]
+    op = _dense_operator(A)
+
+    # Sharp positive source ring + positive/zero lens amplitudes so unconstrained
+    # 2nd-order biharmonic MAP solution naturally produces negative ringing sidelobes.
+    ax = np.linspace(-0.6, 0.6, n_grid)
+    xx, yy = np.meshgrid(ax, ax, indexing="xy")
+    rr = np.sqrt(xx**2 + yy**2)
+    src_peak = np.where((rr > 0.14) & (rr < 0.30), 2.5 * np.exp(-0.5 * ((rr - 0.22) / 0.04) ** 2), 0.0)
+    b_src = jnp.asarray(20.0 * src_peak.ravel(), dtype=jnp.float32)
+    if n_l == 0:
+        b = b_src
+    elif n_l == 1:
+        b = jnp.concatenate([b_src, jnp.array([80.0], dtype=jnp.float32)])
+    else:
+        true_l = jnp.array([0.0, 1.5, 0.0, 2.2, 0.0, 0.8, 0.0, 0.4], dtype=jnp.float32)
+        b_l = (A[ns:, ns:] @ true_l) + (A[ns:, :ns] @ jnp.asarray(src_peak.ravel(), dtype=jnp.float32))
+        b = jnp.concatenate([b_src, b_l])
+
+    # Non-vacuous check: unconstrained PCG produces genuine negative 2nd-order sidelobes
+    x_unc, unc_info = pcg_solve(op, b, precond, max_iter=300, rtol=1e-5)
+    assert bool(unc_info.converged)
+    assert float(jnp.min(x_unc[:ns])) < -0.05
+
+    # Default rtol=5e-3 AND tight rtol=1e-4 auto-polish must converge fast (no 600-iter stall!)
+    for rtol in (5e-3, 1e-4):
+        x_sol, info = schur_apg_nnls_solve(op, b, precond, max_iter=250, rtol=rtol)
+        assert bool(info.converged) and not bool(info.failed)
+        assert bool(jnp.all(x_sol >= 0.0))
+        assert int(info.n_iter) < 160
+        assert float(_kkt_comp_metric(x_sol, A @ x_sol, b)) <= rtol
+
+    # Float64 implicit gradient finite-difference check on a strictly complementary 2nd-order system
+    with jax.experimental.enable_x64(True):
+        A64, precond64, ns64, nl64 = _make_second_order_gmg_system(
+            n_grid=8, lens_mode=lens_mode, n_mge=4, lam_val=2e-3, dtype=jnp.float64,
+        )
+        n64 = A64.shape[0]
+        ax8 = np.linspace(-0.6, 0.6, 8)
+        xx8, yy8 = np.meshgrid(ax8, ax8, indexing="xy")
+        rr8 = np.sqrt(xx8**2 + yy8**2)
+        x_true_s = jnp.asarray(np.where(rr8.ravel() < 0.35, 1.2 - rr8.ravel(), 0.0), dtype=jnp.float64)
+        if nl64 == 0:
+            x_true64 = x_true_s
+        elif nl64 == 1:
+            x_true64 = jnp.concatenate([x_true_s, jnp.array([1.5], dtype=jnp.float64)])
+        else:
+            x_true64 = jnp.concatenate([x_true_s, jnp.array([0.0, 1.8, 0.0, 0.9], dtype=jnp.float64)])
+        dual64 = jnp.where(x_true64 == 0.0, 1.5, 0.0)
+        b64 = A64 @ x_true64 - dual64
+        cot64 = jnp.linspace(-0.8, 1.2, n64, dtype=jnp.float64)
+
+        def obj64(theta):
+            a_t = A64 + theta[0] * jnp.eye(n64, dtype=jnp.float64)
+            b_t = b64 + theta[1] * jnp.linspace(0.1, 0.4, n64, dtype=jnp.float64)
+            x_out, _ = schur_apg_nnls_solve_with_implicit_grad(
+                _dense_operator(a_t),
+                b_t,
+                precond64,
+                max_iter=300,
+                rtol=1e-9,
+                comp_rel_tol=1e-7,
+                backward_pcg_rtol=1e-9,
+            )
+            return jnp.dot(cot64, x_out)
+
+        th0 = jnp.zeros(2, dtype=jnp.float64)
+        g_ad = jax.jit(jax.grad(obj64))(th0)
+        eps_fd = 1e-6
+        g_fd = jnp.array([
+            (obj64(th0.at[0].add(eps_fd)) - obj64(th0.at[0].add(-eps_fd))) / (2.0 * eps_fd),
+            (obj64(th0.at[1].add(eps_fd)) - obj64(th0.at[1].add(-eps_fd))) / (2.0 * eps_fd),
+        ], dtype=jnp.float64)
+        assert bool(jnp.all(jnp.isfinite(g_ad)))
+        np.testing.assert_allclose(g_ad, g_fd, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.unit
+def test_schur_apg_stage3_mge20_tight_polish_anti_oscillation(monkeypatch):
+    """Collinear MGE-20 under rtol=1e-4 auto-polish converges without active-set cycling."""
+    n_grid = 12
+    A, precond, ns, n_l = _make_second_order_gmg_system(
+        n_grid=n_grid, lens_mode="mge", n_mge=20, lam_val=5e-4, dtype=jnp.float32,
+    )
+    assert n_l == 20
+    n = A.shape[0]
+    op = _dense_operator(A)
+
+    rng = np.random.default_rng(77)
+    ax = np.linspace(-0.6, 0.6, n_grid)
+    xx, yy = np.meshgrid(ax, ax, indexing="xy")
+    rr = np.sqrt(xx**2 + yy**2)
+    x_src_true = jnp.asarray(np.where((rr > 0.12) & (rr < 0.34), 1.5, 0.0).ravel(), dtype=jnp.float32)
+    x_lens_true = jnp.asarray(
+        [0.0 if (i % 2 == 0) else float(0.4 + 0.15 * i) for i in range(n_l)],
+        dtype=jnp.float32,
+    )
+    x_true = jnp.concatenate([x_src_true, x_lens_true])
+    dual = jnp.where(x_true == 0.0, 0.4, 0.0)
+    b_base = A @ x_true - dual
+
+    # Repeated solves with small Float32 perturbations (mimicking GPU non-determinism)
+    for seed in range(4):
+        pert = jnp.asarray(1e-5 * rng.normal(size=n), dtype=jnp.float32) * jnp.maximum(jnp.abs(b_base), 1.0)
+        b_try = b_base + pert
+        x_sol, info = schur_apg_nnls_solve(
+            op, b_try, precond, max_iter=400, rtol=1e-4, polish=True,
+        )
+        assert bool(info.converged) and not bool(info.failed)
+        assert bool(jnp.all(x_sol >= 0.0))
+        assert float(_kkt_comp_metric(x_sol, A @ x_sol, b_try)) <= 1e-4
+
+    # Verify Stage 3 polish takes ONLY the 1x-GMG branch when all source pixels are free
+    _, inv_sqrt = _safe_diag_scale(precond, n, jnp.float32)
+    x_all_src_pos = jnp.concatenate([
+        jnp.linspace(0.5, 2.0, ns, dtype=jnp.float32),
+        x_lens_true,
+    ])
+    b_pos = A @ x_all_src_pos - jnp.where(x_all_src_pos == 0.0, 0.8, 0.0)
+    # Start Stage 3 from an all-free source mask with one wrong clamped lens basis
+    free_start = jnp.concatenate([
+        jnp.ones(ns, dtype=jnp.float32),
+        (x_lens_true > 0.0).astype(jnp.float32).at[1].set(0.0),
+    ])
+    x2_start = free_start * x_all_src_pos
+    Ax2_start = A @ x2_start
+    m2_start = _kkt_comp_metric(x2_start, Ax2_start, b_pos)
+
+    calls = [0]
+    orig_apply_gmg = cg_solver_mod.apply_gmg
+
+    def counted_apply_gmg(gmg, r):
+        def _count(val):
+            calls[0] += int(np.asarray(val).size)
+
+        jax.debug.callback(_count, r[0])
+        return orig_apply_gmg(gmg, r)
+
+    monkeypatch.setattr(cg_solver_mod, "apply_gmg", counted_apply_gmg)
+    polish_jit = jax.jit(
+        lambda x_in, Ax_in, f_in, m_in: _run_stage3_polish(
+            op,
+            b_pos,
+            precond,
+            inv_sqrt,
+            x_in,
+            Ax_in,
+            f_in,
+            m_in,
+            jnp.asarray(0.0, dtype=jnp.float32),
+            ns=ns,
+            has_l=True,
+            rtol=1e-4,
+            diag_gap_tol=0.0,
+            polish_max_rounds=6,
+            polish_pcg_max_iter=150,
+            polish_rtol=1e-6,
+        )
+    )
+    calls[0] = 0
+    xf, mf, _, _, _, prp = polish_jit(x2_start, Ax2_start, free_start, m2_start)
+    xf.block_until_ready()
+    if hasattr(jax, "effects_barrier"):
+        jax.effects_barrier()
+    assert float(mf) <= 1e-4
+    # Exactly 1 GMG invocation per preconditioner application (no 2x-GMG branch!)
+    assert calls[0] == int(prp)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mge", [False, True])
+def test_operator_schur_apg_second_order_convergence_and_vmap(mge):
+    """End-to-end 2nd-order PixelizedImageProbModelOperator convergence + vmap + Float64 FD grad."""
+    sie = SIE(theta_E=0.22, e1=0.08, e2=0.0, center_x=0.0, center_y=0.0)
+    sie.theta_E.to_dynamic()
+    lam = ParamU("log_lambda_reg", -3.0)
+    lam.to_dynamic()
+    # n=8 > _SMALL_GRID_BLOCK_MAX_N (6) so real GMG 2nd-order preconditioner is used
+    source = PixelizedSourceModel(
+        n=8,
+        log_lambda_reg=lam,
+        regularization_type="second-order",
+        interpolation="bilinear",
+    )
+    if mge:
+        lens_light = []
+        for i, sigma in enumerate((0.10, 0.22, 0.45, 0.85)):
+            g = GaussianEllipse(
+                sigma=ParamU(f"sigma2_{i}", sigma),
+                center_x=ParamU(f"cx2_{i}", 0.01),
+                center_y=ParamU(f"cy2_{i}", 0.0),
+                e1=ParamU(f"e12_{i}", 0.04),
+                e2=ParamU(f"e22_{i}", 0.0),
+                flux=ParamU(f"flux2_{i}", 1.0),
+            )
+            for p in (g.sigma, g.center_x, g.center_y, g.e1, g.e2, g.flux):
+                p.to_static()
+            lens_light.append(g)
+        true_lens = jnp.array([0.0, 0.5, 0.0, 0.7])
+    else:
+        lens = SersicEllipse(
+            R_sersic=0.45, n_sersic=1.5, Ie=1.0,
+            e1=0.0, e2=0.0, center_x=0.01, center_y=0.0,
+        )
+        lens.Ie.to_static(1.0)
+        lens.center_x.to_dynamic()
+        lens_light = [lens]
+        true_lens = jnp.array([0.6])
+
+    phys = PhysicalModel(lens_mass=[sie], source_light=[source], lens_light=lens_light)
+    psf = jnp.array([[0.0, 0.05, 0.0], [0.05, 0.8, 0.05], [0.0, 0.05, 0.0]])
+    config = SimulatorConfig(dpix=0.08, npix=12, nsub=1, psf_kernel=psf)
+    sim = PixelizedLensSimulator(phys, config)
+    ax = np.linspace(-0.3, 0.3, 8)
+    xx, yy = np.meshgrid(ax, ax, indexing="xy")
+    src_img = np.where((xx**2 + yy**2) < 0.025, 2.0, 0.0).ravel()
+    mock = sim.simulate(jnp.asarray(src_img, dtype=jnp.float32), lens_light_amplitudes=true_lens)
+    noise = jnp.full_like(mock, 0.04)
+    bbox = (-0.35, 0.35, -0.35, 0.35)
+
+    op_model = PixelizedImageProbModelOperator(
+        mock,
+        noise,
+        psf,
+        0.08,
+        phys,
+        solver_type="schur_apg",
+        fixed_source_bbox=bbox,
+        evidence_logdet="block",
+        schur_apg_rtol=1e-4,
+    )
+    assert op_model._use_gmg
+    theta = op_model.get_values()
+    res = op_model.evaluate(theta)
+    assert isinstance(res.solver_info, SchurAPGInfo)
+    assert bool(res.solver_info.converged) and not bool(res.solver_info.failed)
+    assert float(res.solver_info.kkt_violation) < 1e-4
+    assert bool(jnp.all(res.source_pixels >= 0.0))
+    assert bool(jnp.all(res.lens_amplitudes >= 0.0))
+
+    # Batched vmap parity
+    delta = jnp.zeros_like(theta).at[0].set(1e-2)
+    pts = jnp.stack([theta, theta + delta])
+    batched = jax.jit(jax.vmap(op_model.evaluate))(pts)
+    assert bool(jnp.all(batched.solver_info.converged))
+    np.testing.assert_allclose(batched.log_evidence[0], res.log_evidence, rtol=1e-4)
+
+    # Float64 finite-difference Jacobian verification on sersic 2nd-order operator
+    if not mge:
+        with jax.experimental.enable_x64(True):
+            op64 = PixelizedImageProbModelOperator(
+                jnp.asarray(mock, dtype=jnp.float64),
+                jnp.asarray(noise, dtype=jnp.float64),
+                jnp.asarray(psf, dtype=jnp.float64),
+                0.08,
+                phys,
+                solver_type="schur_apg",
+                fixed_source_bbox=bbox,
+                evidence_logdet="block",
+                schur_apg_rtol=1e-10,
+                schur_apg_comp_rel_tol=1e-8,
+            )
+            op64.pcg_rtol = 1e-12
+            th64 = jnp.asarray(op64.get_values(), dtype=jnp.float64)
+            w64 = jnp.linspace(0.5, 1.5, 64, dtype=jnp.float64)
+
+            def outputs(p):
+                r = op64.evaluate(p)
+                return jnp.stack([w64 @ r.source_pixels, r.log_evidence, r.lens_amplitudes[0]])
+
+            c64 = op64.evaluate(th64)
+            assert bool(c64.solver_info.converged)
+            assert float(c64.solver_info.kkt_violation) < 1e-8
+            actual = jax.jit(jax.jacrev(outputs))(th64)
+            step = 1e-5
+            cols = []
+            for i in range(th64.size):
+                d = jnp.zeros_like(th64).at[i].set(step)
+                cols.append((outputs(th64 + d) - outputs(th64 - d)) / (2.0 * step))
+            expected = jnp.stack(cols, axis=1)
+            assert bool(jnp.all(jnp.isfinite(actual)))
+            np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=1e-4)
+
+
+@pytest.mark.unit
+def test_dirichlet_masked_gmg_cached_cross_and_kkt_cancellation_guard(monkeypatch):
+    """Verify Dirichlet-penalized GMG (uniform & adaptive), 1x-GMG cached cross, and 8*eps KKT floor."""
+    n_grid = 12
+    A, precond, ns, n_l = _make_second_order_gmg_system(
+        n_grid=n_grid, lens_mode="mge", n_mge=4, lam_val=2e-3, dtype=jnp.float32,
+    )
+    n = A.shape[0]
+    free_s = jnp.ones(ns, dtype=jnp.float32).at[:40].set(0.0)
+    free_l = jnp.array([1.0, 0.0, 1.0, 1.0], dtype=jnp.float32)
+    free = jnp.concatenate([free_s, free_l])
+    rhs = jnp.linspace(-1.0, 2.0, n, dtype=jnp.float32)
+
+    # 1. Dirichlet-penalized GMG is symmetric SPD (both uniform and adaptive)
+    gmg_pen = build_dirichlet_masked_gmg(precond.source_chols, free_s, penalty_mult=2.0)
+    M_inv = jax.vmap(lambda e: cg_solver_mod.apply_gmg(gmg_pen, e))(jnp.eye(ns, dtype=jnp.float32))
+    np.testing.assert_allclose(M_inv, M_inv.T, rtol=1e-4, atol=1e-5)
+    assert float(jnp.min(jnp.linalg.eigvalsh(0.5 * (M_inv + M_inv.T)))) > 0.0
+
+    # Adaptive GMG rebuild also stays symmetric SPD
+    scale_2d = jnp.linspace(0.5, 2.5, ns, dtype=jnp.float32).reshape(n_grid, n_grid)
+    gmg_adapt = build_gmg_preconditioner(
+        precond.source_chols.hierarchy,
+        precond.source_chols.Ds[0],
+        jnp.asarray(2e-3, dtype=jnp.float32),
+        jnp.asarray(1.2, dtype=jnp.float32),
+        scale_2d,
+    )
+    gmg_adapt_pen = build_dirichlet_masked_gmg(gmg_adapt, free_s, penalty_mult=2.0)
+    M_adapt = jax.vmap(lambda e: cg_solver_mod.apply_gmg(gmg_adapt_pen, e))(jnp.eye(ns, dtype=jnp.float32))
+    np.testing.assert_allclose(M_adapt, M_adapt.T, rtol=1e-4, atol=1e-5)
+    assert float(jnp.min(jnp.linalg.eigvalsh(0.5 * (M_adapt + M_adapt.T)))) > 0.0
+
+    # 2. cache_masked_cross=True matches 2-solve path exactly while using 1x GMG per apply
+    m_2solve = build_masked_preconditioner(
+        precond, free, use_exact_schur=True, gmg_clamp_penalty=2.0, cache_masked_cross=False,
+    )
+    m_1solve = build_masked_preconditioner(
+        precond, free, use_exact_schur=True, gmg_clamp_penalty=2.0, cache_masked_cross=True,
+    )
+    assert m_1solve.masked_inv_cross is not None
+    out_2 = apply_preconditioner(m_2solve, rhs)
+    out_1 = apply_preconditioner(m_1solve, rhs)
+    np.testing.assert_allclose(out_1, out_2, rtol=2e-4, atol=2e-4)
+
+    calls = [0]
+    orig_apply_gmg = cg_solver_mod.apply_gmg
+
+    def counted_apply_gmg(gmg, r):
+        def _count(val):
+            calls[0] += int(np.asarray(val).size)
+
+        jax.debug.callback(_count, r[0])
+        return orig_apply_gmg(gmg, r)
+
+    monkeypatch.setattr(cg_solver_mod, "apply_gmg", counted_apply_gmg)
+    apply_jit = jax.jit(lambda m, r: apply_preconditioner(m, r))
+    calls[0] = 0
+    out_1j = apply_jit(m_1solve, rhs)
+    out_1j.block_until_ready()
+    if hasattr(jax, "effects_barrier"):
+        jax.effects_barrier()
+    assert calls[0] == 1
+
+    # 3. _kkt_comp_metric 8*eps*diag*|x| floor removes sub-ULP Float32 cancellation
+    # while still rejecting genuine KKT errors far smaller than rtol*diag*|x|!
+    x_v = jnp.array([2.0, 0.0], dtype=jnp.float32)
+    b_v = jnp.array([19.0, 10.0], dtype=jnp.float32)
+    diag_v = jnp.array([8.0e6, 1.0e5], dtype=jnp.float32)
+    # Sub-ULP cancellation error |g| = 1.4 <= 8 * eps_f32 * 1.6e7 (~15.3) -> 0.0
+    Ax_subulp = jnp.array([17.6, 10.0], dtype=jnp.float32)
+    assert float(_kkt_comp_metric(x_v, Ax_subulp, b_v, diag_v)) == 0.0
+    # Genuine KKT violation |g| = 100 >> 15.3 (even though 100 << 5e-3 * diag*|x|) -> strictly > 1.0!
+    Ax_bad = jnp.array([119.0, 10.0], dtype=jnp.float32)
+    assert float(_kkt_comp_metric(x_v, Ax_bad, b_v, diag_v)) > 0.5
+    # Clamped coordinate x=0 has 0 cancellation floor -> negative dual strictly detected
+    Ax_clamped_bad = jnp.array([19.0, 9.0], dtype=jnp.float32)
+    assert float(_kkt_comp_metric(x_v, Ax_clamped_bad, b_v, diag_v)) == pytest.approx(0.1, rel=1e-5)

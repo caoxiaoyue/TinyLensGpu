@@ -94,11 +94,101 @@ class MaskedBlockSchurPreconditioner(NamedTuple):
     free_l: Array
     sub_schur_linv: Array | None = None
     inv_cross: Array | None = None
+    masked_inv_cross: Array | None = None
 
     @property
     def source_preconditioner(self):
         """Return the standalone source preconditioner for the ``B`` block."""
         return _resolve_source_preconditioner(self.source_chols, self.source_masks)
+
+
+def build_dirichlet_masked_gmg(
+    gmg: GMGPreconditioner,
+    free_s: Array,
+    penalty_mult: float = 2.0,
+) -> GMGPreconditioner:
+    """Rebuild a GMG V-cycle with Dirichlet diagonal damping on clamped source pixels.
+
+    On stiff second-order (biharmonic) operators, applying an unmasked GMG
+    inverse to a masked subspace retains smooth Neumann modes across clamped
+    pixels, causing ``(M_s B^{-1} M_s) A_{FF}`` to lose spectral equivalence.
+    Adding ``penalty_mult * diag(B)`` on clamped pixels suppresses that leakage
+    while keeping the V-cycle strictly symmetric SPD and avoiding coarse-grid
+    over-damping.
+    """
+    hier = gmg.hierarchy
+    if hier.reg_type == "zero-order" or penalty_mult <= 0.0:
+        return gmg
+
+    all_free_s = jnp.all(free_s > 0.5)
+
+    def _rebuild(_):
+        dtype = gmg.Ds[0].dtype
+        n = hier.n
+        n_levels = len(hier.sizes)
+        mats = hier.arrays_for_dtype(dtype)
+        P1ds = mats["P1ds"]
+        r_diags_unit = mats["r_diags_unit"]
+        eye_c = mats["eye_c"]
+        eps_floor = jnp.asarray(1e-30, dtype=dtype)
+        pen = jnp.asarray(penalty_mult, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        zero = jnp.asarray(0.0, dtype=dtype)
+
+        f2d = free_s.reshape(n, n)
+        diag0_2d = gmg.diag_flat.reshape(n, n).astype(dtype)
+        D_cur = jnp.where(f2d > 0.5, gmg.Ds[0], gmg.Ds[0] + pen * diag0_2d)
+
+        Ds_new = []
+        inv_diags_new = []
+        for idx in range(n_levels):
+            if gmg.adapt_weights is None:
+                r_diag_l = gmg.lam_sfs[idx] * r_diags_unit[idx]
+            else:
+                r_diag_l = jnp.maximum(
+                    one / jnp.maximum(gmg.inv_diags[idx], eps_floor) - gmg.Ds[idx],
+                    zero,
+                )
+            Ds_new.append(D_cur)
+            inv_diags_new.append(one / jnp.maximum(D_cur + r_diag_l, eps_floor))
+            if idx < n_levels - 1:
+                P = P1ds[idx]
+                if hier.prolong_order > 1:
+                    Q = jnp.abs(P) * jnp.sum(jnp.abs(P), axis=1, keepdims=True)
+                else:
+                    Q = P
+                D_cur = jnp.matmul(
+                    jnp.matmul(Q.T, D_cur, precision="highest"),
+                    Q,
+                    precision="highest",
+                )
+
+        if gmg.adapt_weights is None:
+            A_c = jnp.diag(Ds_new[-1].ravel()) + gmg.lam_sfs[-1] * mats["Rc_unit"]
+        else:
+            L_c_old = jsl.solve_triangular(gmg.coarse_linv, eye_c, lower=True)
+            A_c_old = jnp.matmul(L_c_old, L_c_old.T, precision="highest")
+            delta_d = jnp.maximum((Ds_new[-1] - gmg.Ds[-1]).ravel(), zero)
+            A_c = A_c_old + jnp.diag(delta_d)
+
+        A_c = jnp.asarray(0.5, dtype=dtype) * (A_c + A_c.T)
+        jitter = jnp.asarray(1e-6, dtype=dtype) * jnp.maximum(
+            jnp.mean(jnp.abs(jnp.diag(A_c))), jnp.asarray(1e-8, dtype=dtype)
+        )
+        L_c = jnp.linalg.cholesky(A_c + jitter * eye_c)
+        L_c_inv = jsl.solve_triangular(L_c, eye_c, lower=True)
+        return GMGPreconditioner(
+            Ds=tuple(Ds_new),
+            inv_diags=tuple(inv_diags_new),
+            lam_sfs=gmg.lam_sfs,
+            coarse_linv=L_c_inv,
+            adapt_weights=gmg.adapt_weights,
+            diag_flat=gmg.diag_flat,
+            hierarchy=hier,
+            nu=gmg.nu,
+        )
+
+    return lax.cond(all_free_s, lambda _: gmg, _rebuild, operand=None)
 
 
 def prepare_schur_factor_inverse(chol: Array) -> Array | None:
@@ -117,6 +207,8 @@ def build_masked_preconditioner(
     use_exact_schur: bool = True,
     *,
     source_all_free: bool = False,
+    gmg_clamp_penalty: float = 0.0,
+    cache_masked_cross: bool = False,
 ):
     """Build an SPD preconditioner restricted to the free mask ``free`` (0/1 float)."""
     if use_exact_schur and isinstance(preconditioner, BlockSchurPreconditioner):
@@ -129,6 +221,16 @@ def build_masked_preconditioner(
         free_l = free[n_source:]
         dtype = schur_chol.dtype
         eps = jnp.finfo(dtype).eps
+
+        if (
+            gmg_clamp_penalty > 0.0
+            and free_s is not None
+            and source_masks is None
+            and isinstance(source_chols, GMGPreconditioner)
+        ):
+            source_chols = build_dirichlet_masked_gmg(
+                source_chols, free_s, penalty_mult=gmg_clamp_penalty,
+            )
 
         # Column-equilibrated QR of [L_S^T diag(free_l) diag(c)^{-1}; diag(1 - free_l)]
         # yields R_tilde^T R_tilde with sub_chol = diag(c) R_tilde^T satisfying
@@ -153,6 +255,44 @@ def build_masked_preconditioner(
         floor = jnp.asarray(100.0 * eps, dtype=dtype)
         r_tilde = r_tilde + jnp.diag(jnp.maximum(floor - diag_r, 0.0))
         sub_chol = safe_scale[:, None] * r_tilde.T
+
+        masked_inv_cross = None
+        if cache_masked_cross and free_s is not None:
+            all_free_s = jnp.all(free_s > 0.5)
+            has_free_l = jnp.any(free_l > 0.5)
+
+            def _compute_masked_cross(_):
+                return (
+                    free_s[:, None]
+                    * jax.vmap(
+                        lambda col: apply_source_preconditioner(
+                            source_chols, source_masks, free_s * col,
+                        ),
+                        in_axes=1,
+                        out_axes=1,
+                    )(cross)
+                ).astype(cross.dtype)
+
+            if preconditioner.inv_cross is not None:
+                masked_inv_cross = lax.cond(
+                    all_free_s,
+                    lambda _: preconditioner.inv_cross,
+                    lambda _: lax.cond(
+                        has_free_l,
+                        _compute_masked_cross,
+                        lambda _: jnp.zeros_like(cross),
+                        operand=None,
+                    ),
+                    operand=None,
+                )
+            else:
+                masked_inv_cross = lax.cond(
+                    has_free_l,
+                    _compute_masked_cross,
+                    lambda _: jnp.zeros_like(cross),
+                    operand=None,
+                )
+
         return MaskedBlockSchurPreconditioner(
             source_chols=source_chols,
             source_masks=source_masks,
@@ -162,6 +302,11 @@ def build_masked_preconditioner(
             free_l=free_l,
             sub_schur_linv=prepare_schur_factor_inverse(sub_chol),
             inv_cross=preconditioner.inv_cross,
+            masked_inv_cross=masked_inv_cross,
+        )
+    if gmg_clamp_penalty > 0.0 and isinstance(preconditioner, GMGPreconditioner):
+        preconditioner = build_dirichlet_masked_gmg(
+            preconditioner, free, penalty_mult=gmg_clamp_penalty,
         )
     return MaskedPreconditioner(preconditioner, free)
 
@@ -273,6 +418,7 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
         free_l = preconditioner.free_l
         sub_linv = preconditioner.sub_schur_linv
         inv_cross = preconditioner.inv_cross
+        masked_inv_cross = preconditioner.masked_inv_cross
         n_source = cross.shape[0]
         rhs_source = rhs[:n_source]
         rhs_lens = rhs[n_source:]
@@ -294,27 +440,40 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
         u_s = free_s * apply_source_preconditioner(
             source_chols, source_masks, free_s * rhs_source,
         )
-        if inv_cross is not None:
-            all_free_s = jnp.all(free_s > 0.5)
-            cross_term = jnp.where(
-                all_free_s, inv_cross.T @ rhs_source, cross.T @ u_s,
-            )
-            schur_rhs = free_l * (rhs_lens - cross_term)
+        if masked_inv_cross is not None:
+            schur_rhs = free_l * (rhs_lens - masked_inv_cross.T @ rhs_source)
             z_l = free_l * _chol_solve(sub_chol, schur_rhs, inverse_chol=sub_linv)
-            z_s = lax.cond(
-                all_free_s,
-                lambda args: args[0] - inv_cross @ args[1],
-                lambda args: free_s * apply_source_preconditioner(
-                    source_chols, source_masks, free_s * (args[2] - cross @ args[1]),
-                ),
-                (u_s, z_l, rhs_source),
-            )
+            z_s = u_s - masked_inv_cross @ z_l
         else:
-            schur_rhs = free_l * (rhs_lens - cross.T @ u_s)
-            z_l = free_l * _chol_solve(sub_chol, schur_rhs, inverse_chol=sub_linv)
-            z_s = free_s * apply_source_preconditioner(
-                source_chols, source_masks, free_s * (rhs_source - cross @ z_l),
-            )
+            has_free_l = jnp.any(free_l > 0.5)
+            if inv_cross is not None:
+                all_free_s = jnp.all(free_s > 0.5)
+                cross_term = jnp.where(
+                    all_free_s, inv_cross.T @ rhs_source, cross.T @ u_s,
+                )
+                schur_rhs = free_l * (rhs_lens - cross_term)
+                z_l = free_l * _chol_solve(sub_chol, schur_rhs, inverse_chol=sub_linv)
+                # Only take the 2x source-preconditioner branch when source pixels
+                # are actually clamped (non-free) and at least one lens basis is free.
+                z_s = lax.cond(
+                    all_free_s | (~has_free_l),
+                    lambda args: args[0] - inv_cross @ args[1],
+                    lambda args: free_s * apply_source_preconditioner(
+                        source_chols, source_masks, free_s * (args[2] - cross @ args[1]),
+                    ),
+                    (u_s, z_l, rhs_source),
+                )
+            else:
+                schur_rhs = free_l * (rhs_lens - cross.T @ u_s)
+                z_l = free_l * _chol_solve(sub_chol, schur_rhs, inverse_chol=sub_linv)
+                z_s = lax.cond(
+                    ~has_free_l,
+                    lambda args: args[0],
+                    lambda args: free_s * apply_source_preconditioner(
+                        source_chols, source_masks, free_s * (args[2] - cross @ args[1]),
+                    ),
+                    (u_s, z_l, rhs_source),
+                )
         out_s = z_s + (1.0 - free_s) * rhs_source
         out_l = z_l + (1.0 - free_l) * rhs_lens
         return jnp.concatenate([out_s, out_l])
@@ -701,6 +860,7 @@ def pcg_solve_with_implicit_grad(
 __all__ = [
     "pcg_solve_with_implicit_grad", "MaskedPreconditioner",
     "MaskedBlockSchurPreconditioner", "build_masked_preconditioner",
+    "build_dirichlet_masked_gmg",
     "prepare_schur_factor_inverse", "SourceBlockDiagPreconditioner",
     "pcg_solve", "PCGInfo", "PCGState", "BlockSchurPreconditioner",
     "FastBlockDiagPreconditioner", "GMGPreconditioner",
