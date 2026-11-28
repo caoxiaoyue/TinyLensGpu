@@ -3214,5 +3214,76 @@ def test_operator_joint_batch_likelihood_repeatable_under_weak_reg(evidence_logd
     assert float(np.max(chunk_diff)) < 0.05, f"chunk_diff={chunk_diff}"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+def test_compute_data_diagonal_subpixel_groups_without_render_parents(interpolation):
+    """compute_data_diagonal uses render_subpixel_groups even when render_parents is None."""
+    from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import render_source_permuted
+    from TinyLensGpu.ForwardSimulation.LensImage.pixelized_operator import LensOperatorData
+
+    with jax.experimental.enable_x64():
+        src = PixelizedSourceModel(
+            n=6,
+            log_lambda_reg=ParamU("log_lambda_reg", -2.0),
+            regularization_type="first-order",
+            interpolation=interpolation,
+        )
+        phys = _phys_model(src)
+        psf = _blur_psf().astype(jnp.float64)
+        mask = np.zeros((10, 10), dtype=bool)
+        mask[0, :] = True
+        cfg = SimulatorConfig(dpix=0.08, npix=10, nsub=2, psf_kernel=psf, mask=mask)
+        sim = PixelizedLensOperator(phys, cfg)
+        bbox64 = tuple(jnp.asarray(v, dtype=jnp.float64) for v in _fixed_bbox())
+        op_data = sim.precompute_operator_data(*bbox64)
+        noise_1d = jnp.full((sim.n_active,), 0.05, dtype=jnp.float64)
+        noise_weights = sim._effective_noise_weights(noise_1d)
+
+        eye = jnp.eye(sim.n_source_pixels, dtype=jnp.float64)
+        S = jax.vmap(
+            lambda col: render_source_permuted(col, op_data.w_perm, op_data.i_perm),
+            in_axes=1,
+            out_axes=1,
+        )(eye)
+        expected = jnp.sum((S ** 2) * noise_weights[:, None], axis=0)
+
+        op_groups_no_parents = op_data._replace(
+            w_perm=None, i_perm=None, render_parents=None,
+        )
+        assert op_groups_no_parents.nsub == 2
+        assert op_groups_no_parents.w_perm is None
+        assert op_groups_no_parents.render_parents is None
+        assert op_groups_no_parents.render_subpixel_groups is not None
+
+        d_got = sim.compute_data_diagonal(op_groups_no_parents, noise_weights)
+        d_jit = jax.jit(sim.compute_data_diagonal)(op_groups_no_parents, noise_weights)
+        nw_batch = jnp.stack([noise_weights, 3.0 * noise_weights])
+        d_vmap = jax.jit(
+            jax.vmap(lambda nw: sim.compute_data_diagonal(op_groups_no_parents, nw))
+        )(nw_batch)
+
+        np.testing.assert_allclose(np.asarray(d_got), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_jit), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_vmap[0]), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_vmap[1]), np.asarray(3.0 * expected), rtol=1e-12, atol=1e-12)
+
+        # Empty render_subpixel_groups with render_parents=None and nsub=2 also succeeds cleanly.
+        empty_op = LensOperatorData(
+            weights=jnp.zeros((0, op_data.weights.shape[1]), dtype=jnp.float32),
+            indices=jnp.zeros((0, op_data.indices.shape[1]), dtype=jnp.int32),
+            n_source=sim.n_source_pixels,
+            nsub=2,
+            render_parents=None,
+            n_render=0,
+            render_subpixel_groups=jnp.zeros((0, 4), dtype=jnp.int32),
+            w_perm=None,
+            i_perm=None,
+        )
+        d_empty = sim.compute_data_diagonal(empty_op, jnp.zeros((0,), dtype=jnp.float64))
+        assert d_empty.dtype == jnp.float64
+        assert d_empty.shape == (sim.n_source_pixels,)
+        np.testing.assert_array_equal(np.asarray(d_empty), np.zeros(sim.n_source_pixels, dtype=np.float64))
+
+
 if __name__ == "__main__":
     pytest.main()

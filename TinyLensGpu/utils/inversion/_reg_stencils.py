@@ -1,9 +1,10 @@
-"""Shared pure-JAX finite-difference regularization stencils and edge weights.
+"""Shared finite-difference regularization stencils, factors, and edge weights.
 
 Single source of truth for overflow-safe log-space geometric means, adaptive
-edge-weight precomputation, matrix-free 1st/2nd-order regularization matvecs,
-and exact stencil diagonals shared across ``regularization.py``,
-``pixelized_operator.py``, and ``gmg_preconditioner.py``.
+edge-weight precomputation, 1D float64 square-root factors, 2D dense stencil
+assembly, matrix-free 1st/2nd-order regularization matvecs, and exact stencil
+diagonals shared across ``regularization.py``, ``pixelized_operator.py``,
+``gmg_preconditioner.py``, and Probing-SLQ block factorizations.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 
@@ -292,11 +294,158 @@ def reg_diag_2d(
     raise ValueError(f"Unsupported regularization type: {reg_type!r}")
 
 
+def make_1d_reg_factor_f64(n: int, reg_type: str) -> np.ndarray:
+    """Exact 1D finite-difference square-root factor ``L`` of shape ``(n, n)`` in float64.
+
+    Satisfies ``kron(I, L.T @ L) + kron(L.T @ L, I) == R_unit`` for all
+    ``n >= 0``, including ``n <= 1`` where first- and second-order stencils
+    vanish identically (matching :func:`first_order_matvec`,
+    :func:`second_order_matvec`, and :func:`build_dense_reg_2d`).
+    """
+    n = int(n)
+    if n < 0:
+        raise ValueError(f"n must be non-negative, got {n}")
+    if reg_type not in ("zero-order", "first-order", "second-order"):
+        raise ValueError(f"Unsupported regularization type: {reg_type!r}")
+    L = np.zeros((n, n), dtype=np.float64)
+    if reg_type == "zero-order":
+        np.fill_diagonal(L, np.sqrt(0.5))
+    elif reg_type == "first-order":
+        if n >= 2:
+            for i in range(n - 1):
+                L[i, i] = -1.0
+                L[i, i + 1] = 1.0
+            L[n - 1, n - 1] = 1.0
+    else:  # second-order
+        if n >= 2:
+            for i in range(n - 2):
+                L[i, i] = 1.0
+                L[i, i + 1] = -2.0
+                L[i, i + 2] = 1.0
+            L[n - 2, n - 2] = -1.0
+            L[n - 2, n - 1] = 1.0
+            L[n - 1, n - 1] = 1.0
+    return L
+
+
+def build_dense_reg_2d(
+    n: int,
+    reg_type: str,
+    weights: AdaptiveEdgeWeights | None,
+    scale_factor: Array,
+    *,
+    dtype=None,
+) -> Array:
+    """Directly assemble symmetric PSD ``scale_factor * R`` of shape ``(n^2, n^2)``.
+
+    Avoids ``vmap(reg_matvec_2d)(eye)`` so XLA constant folding cannot alter
+    coarse-grid assembly between eager and JIT execution.
+    """
+    if reg_type not in ("zero-order", "first-order", "second-order"):
+        raise ValueError(f"Unsupported regularization type: {reg_type!r}")
+    ew = _UNIFORM_EDGE_WEIGHTS if weights is None else weights
+    if reg_type == "zero-order":
+        weight_arrays = [ew.w_x] if ew.w_x is not None else []
+    elif reg_type == "first-order":
+        weight_arrays = [w for w in (ew.w_x, ew.w_y) if w is not None]
+    else:
+        weight_arrays = [w for w in (ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n) if w is not None]
+    if dtype is None:
+        work_dtype = (
+            jnp.result_type(*weight_arrays)
+            if weight_arrays
+            else jnp.asarray(scale_factor).dtype
+        )
+    else:
+        work_dtype = jnp.result_type(dtype, *weight_arrays) if weight_arrays else dtype
+
+    n2 = n * n
+    if reg_type == "zero-order":
+        d = ew.w_x.ravel().astype(work_dtype) if ew.w_x is not None else jnp.ones((n2,), dtype=work_dtype)
+        return scale_factor * jnp.diag(d)
+    if n <= 1:
+        return jnp.zeros((n2, n2), dtype=work_dtype) * scale_factor
+
+    A = jnp.zeros((n, n, n, n), dtype=work_dtype)
+    idx_all = jnp.arange(n)
+
+    if reg_type == "first-order":
+        wx = jnp.ones((n, n - 1), dtype=work_dtype) if ew.w_x is None else ew.w_x.astype(work_dtype)
+        wy = jnp.ones((n - 1, n), dtype=work_dtype) if ew.w_y is None else ew.w_y.astype(work_dtype)
+        iy = idx_all[:, None]
+        ix = jnp.arange(n - 1)[None, :]
+        A = (
+            A.at[iy, ix, iy, ix].add(wx)
+            .at[iy, ix + 1, iy, ix + 1].add(wx)
+            .at[iy, ix, iy, ix + 1].add(-wx)
+            .at[iy, ix + 1, iy, ix].add(-wx)
+            .at[idx_all, n - 1, idx_all, n - 1].add(1.0)
+        )
+        iy2 = jnp.arange(n - 1)[:, None]
+        ix2 = idx_all[None, :]
+        A = (
+            A.at[iy2, ix2, iy2, ix2].add(wy)
+            .at[iy2 + 1, ix2, iy2 + 1, ix2].add(wy)
+            .at[iy2, ix2, iy2 + 1, ix2].add(-wy)
+            .at[iy2 + 1, ix2, iy2, ix2].add(-wy)
+            .at[n - 1, idx_all, n - 1, idx_all].add(1.0)
+        )
+        return scale_factor * A.reshape(n2, n2)
+
+    # second-order
+    wxn = jnp.ones((n,), dtype=work_dtype) if ew.w_x2n is None else ew.w_x2n.astype(work_dtype)
+    wyn = jnp.ones((n,), dtype=work_dtype) if ew.w_y2n is None else ew.w_y2n.astype(work_dtype)
+    A = (
+        A.at[idx_all, n - 2, idx_all, n - 2].add(wxn)
+        .at[idx_all, n - 1, idx_all, n - 1].add(wxn + 1.0)
+        .at[idx_all, n - 2, idx_all, n - 1].add(-wxn)
+        .at[idx_all, n - 1, idx_all, n - 2].add(-wxn)
+    )
+    A = (
+        A.at[n - 2, idx_all, n - 2, idx_all].add(wyn)
+        .at[n - 1, idx_all, n - 1, idx_all].add(wyn + 1.0)
+        .at[n - 2, idx_all, n - 1, idx_all].add(-wyn)
+        .at[n - 1, idx_all, n - 2, idx_all].add(-wyn)
+    )
+    if n > 2:
+        wx2 = jnp.ones((n, n - 2), dtype=work_dtype) if ew.w_x2 is None else ew.w_x2.astype(work_dtype)
+        wy2 = jnp.ones((n - 2, n), dtype=work_dtype) if ew.w_y2 is None else ew.w_y2.astype(work_dtype)
+        iy = idx_all[:, None]
+        ix = jnp.arange(n - 2)[None, :]
+        A = (
+            A.at[iy, ix, iy, ix].add(wx2)
+            .at[iy, ix + 1, iy, ix + 1].add(4.0 * wx2)
+            .at[iy, ix + 2, iy, ix + 2].add(wx2)
+            .at[iy, ix, iy, ix + 1].add(-2.0 * wx2)
+            .at[iy, ix + 1, iy, ix].add(-2.0 * wx2)
+            .at[iy, ix + 1, iy, ix + 2].add(-2.0 * wx2)
+            .at[iy, ix + 2, iy, ix + 1].add(-2.0 * wx2)
+            .at[iy, ix, iy, ix + 2].add(wx2)
+            .at[iy, ix + 2, iy, ix].add(wx2)
+        )
+        iy2 = jnp.arange(n - 2)[:, None]
+        ix2 = idx_all[None, :]
+        A = (
+            A.at[iy2, ix2, iy2, ix2].add(wy2)
+            .at[iy2 + 1, ix2, iy2 + 1, ix2].add(4.0 * wy2)
+            .at[iy2 + 2, ix2, iy2 + 2, ix2].add(wy2)
+            .at[iy2, ix2, iy2 + 1, ix2].add(-2.0 * wy2)
+            .at[iy2 + 1, ix2, iy2, ix2].add(-2.0 * wy2)
+            .at[iy2 + 1, ix2, iy2 + 2, ix2].add(-2.0 * wy2)
+            .at[iy2 + 2, ix2, iy2 + 1, ix2].add(-2.0 * wy2)
+            .at[iy2, ix2, iy2 + 2, ix2].add(wy2)
+            .at[iy2 + 2, ix2, iy2, ix2].add(wy2)
+        )
+    return scale_factor * A.reshape(n2, n2)
+
+
 __all__ = [
     "AdaptiveEdgeWeights",
     "geom_mean2",
     "geom_mean3",
     "compute_adaptive_edge_weights",
+    "make_1d_reg_factor_f64",
+    "build_dense_reg_2d",
     "first_order_matvec",
     "second_order_matvec",
     "first_order_diag",

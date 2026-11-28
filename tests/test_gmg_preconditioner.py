@@ -33,6 +33,7 @@ from TinyLensGpu.PhysicalModel import (
     SersicEllipse,
     Shear,
 )
+from TinyLensGpu.utils import generate_radial_basis_knots
 from TinyLensGpu.utils.cg_solver import (
     BlockSchurPreconditioner,
     FastBlockDiagPreconditioner,
@@ -40,16 +41,21 @@ from TinyLensGpu.utils.cg_solver import (
     preconditioner_diagonal,
 )
 from TinyLensGpu.utils.gmg_preconditioner import (
+    GMGPreconditioner,
     StaticGMGHierarchy,
     apply_gmg,
     build_gmg_preconditioner,
 )
 from TinyLensGpu.utils.inversion._reg_stencils import (
     AdaptiveEdgeWeights,
+    build_dense_reg_2d,
     compute_adaptive_edge_weights,
     first_order_diag,
     geom_mean2,
     geom_mean3,
+    make_1d_reg_factor_f64,
+    reg_diag_2d,
+    reg_matvec_2d,
     second_order_diag,
 )
 from TinyLensGpu.utils.inversion.regularization import (
@@ -1185,3 +1191,257 @@ def test_build_data_blocks_mixed_dtype_promotion(
                 np.asarray(blk), np.asarray(G_ref_implicit[jnp.ix_(pix, pix)]),
                 rtol=1e-12, atol=1e-12,
             )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n", [16, 25, 32])
+def test_gmg_keys_cubic_cauchy_schwarz_loewner_bound_1d_and_2d(n):
+    """Cauchy-Schwarz restriction Q satisfies P^T diag(d) P <= diag(Q^T d) in 1D & 2D."""
+    rng = np.random.default_rng(2026 + n)
+    hier = StaticGMGHierarchy(n, "second-order")
+    assert hier.prolong_order == 3
+    assert len(hier._P1ds_f64) == len(hier._Q1ds_f64) >= 1
+
+    for lvl, (P, Q) in enumerate(zip(hier._P1ds_f64, hier._Q1ds_f64)):
+        expected_Q = np.abs(P) * np.sum(np.abs(P), axis=1, keepdims=True)
+        np.testing.assert_allclose(Q, expected_Q, rtol=0.0, atol=1e-15)
+
+        nf, nc = P.shape
+        d1_cases = [
+            ("ones", np.ones(nf, dtype=np.float64), True),
+            ("uniform", rng.uniform(0.1, 50.0, size=nf), True),
+            ("high_contrast", np.exp(rng.uniform(-5.0, 5.0, size=nf)), True),
+            (
+                "sparse_nonneg",
+                np.where(rng.random(nf) < 0.35, rng.uniform(1.0, 20.0, size=nf), 0.0),
+                False,
+            ),
+        ]
+        for label, d1, strictly_pos in d1_cases:
+            q_diag = Q.T @ d1
+            G1 = P.T @ (d1[:, None] * P)
+            diff1 = np.diag(q_diag) - G1
+            diff1 = 0.5 * (diff1 + diff1.T)
+            scale1 = max(1.0, float(np.max(np.abs(q_diag))))
+            min_eig1 = float(np.min(np.linalg.eigvalsh(diff1)))
+            assert min_eig1 >= -1e-12 * scale1, f"1D Loewner fail lvl={lvl} {label}: {min_eig1}"
+            if strictly_pos:
+                inv_s = 1.0 / np.sqrt(q_diag)
+                M1 = (inv_s[:, None] * G1) * inv_s[None, :]
+                max_eig1 = float(np.max(np.linalg.eigvalsh(0.5 * (M1 + M1.T))))
+                assert max_eig1 <= 1.0 + 1e-12, f"1D generalized eig fail lvl={lvl} {label}: {max_eig1}"
+
+        # 2D check: P_2d = kron(P, P), D_c = Q^T D_f Q.
+        P2 = np.kron(P, P)
+        yy, xx = np.indices((nf, nf))
+        rr = np.hypot(xx - 0.5 * (nf - 1), yy - 0.5 * (nf - 1))
+        ring_d = np.where(np.abs(rr - 0.28 * nf) < 0.12 * nf, 15.0, 0.0).astype(np.float64)
+        d2_cases = [
+            ("ones", np.ones((nf, nf), dtype=np.float64), True),
+            ("uniform", rng.uniform(0.1, 50.0, size=(nf, nf)), True),
+            ("high_contrast", np.exp(rng.uniform(-4.0, 4.0, size=(nf, nf))), True),
+            ("sparse_ring", ring_d, False),
+        ]
+        for label, D_f, strictly_pos in d2_cases:
+            D_c = Q.T @ D_f @ Q
+            dc_flat = D_c.ravel()
+            G2 = P2.T @ (D_f.ravel()[:, None] * P2)
+            diff2 = np.diag(dc_flat) - G2
+            diff2 = 0.5 * (diff2 + diff2.T)
+            scale2 = max(1.0, float(np.max(np.abs(dc_flat))))
+            min_eig2 = float(np.min(np.linalg.eigvalsh(diff2)))
+            assert min_eig2 >= -1e-12 * scale2, f"2D Loewner fail lvl={lvl} {label}: {min_eig2}"
+            if strictly_pos:
+                inv_s2 = 1.0 / np.sqrt(dc_flat)
+                M2 = (inv_s2[:, None] * G2) * inv_s2[None, :]
+                max_eig2 = float(np.max(np.linalg.eigvalsh(0.5 * (M2 + M2.T))))
+                assert max_eig2 <= 1.0 + 1e-12, f"2D generalized eig fail lvl={lvl} {label}: {max_eig2}"
+
+        # Confirm the old P**2 formula genuinely violated Loewner order on Keys cubic.
+        if lvl == 0:
+            Q_old = P ** 2
+            D_old = (Q_old.T @ np.ones((nf, nf), dtype=np.float64) @ Q_old).ravel()
+            G_ones = P2.T @ P2
+            inv_s_old = 1.0 / np.sqrt(D_old)
+            M_old = (inv_s_old[:, None] * G_ones) * inv_s_old[None, :]
+            assert float(np.max(np.linalg.eigvalsh(0.5 * (M_old + M_old.T)))) > 1.4
+
+    # Linear prolongation (1st-order) also satisfies the Loewner bound with Q == P.
+    hier_lin = StaticGMGHierarchy(n, "first-order")
+    for P, Q in zip(hier_lin._P1ds_f64, hier_lin._Q1ds_f64):
+        np.testing.assert_array_equal(Q, P)
+        d1 = rng.uniform(0.1, 20.0, size=P.shape[0])
+        diff = np.diag(Q.T @ d1) - P.T @ (d1[:, None] * P)
+        assert float(np.min(np.linalg.eigvalsh(0.5 * (diff + diff.T)))) >= -1e-12 * float(np.max(Q.T @ d1))
+
+
+@pytest.mark.integration
+def test_gmg_mge20_second_order_cross_scale_healthy_and_fast_pcg(monkeypatch):
+    """Regression: MGE-20 + 2nd-order GMG keeps cross_scale=1.0 and converges cleanly."""
+    npix = 48
+    dpix = 0.06
+    y, x = np.indices((npix, npix))
+    cx = (x - (npix - 1) / 2.0) * dpix
+    cy = (y - (npix - 1) / 2.0) * dpix
+    r = np.hypot(cx, cy)
+
+    py, px = np.indices((7, 7)) - 3.0
+    psf = np.exp(-0.5 * (px**2 + py**2) / 1.0**2)
+    psf = (psf / psf.sum()).astype(np.float32)
+
+    ring = 2.0 * np.exp(-0.5 * ((r - 0.72) / 0.12) ** 2)
+    lens_gal = 8.0 * np.exp(-(r / 0.35) ** 0.5)
+    clean = ring + lens_gal
+    rng = np.random.default_rng(77)
+    noise = np.sqrt(np.maximum(clean, 0.0) / 100.0 + 0.04**2).astype(np.float32)
+    image = (clean + noise * rng.standard_normal((npix, npix))).astype(np.float32)
+    mask = r > 1.25
+
+    def _build_mge20_model():
+        sie = SIE(
+            theta_E=ParamU("theta_E", 0.72),
+            e1=0.07,
+            e2=-0.03,
+            center_x=0.0,
+            center_y=0.0,
+        )
+        sie.theta_E.to_dynamic()
+
+        sigmas = generate_radial_basis_knots(
+            dpix=dpix, n_sigmas=20, log_rmin=np.log10(0.05), log_rmax=np.log10(2.0), mode="mge",
+        )
+        lens_light = []
+        for i, sig in enumerate(sigmas):
+            g = GaussianEllipse(
+                sigma=ParamU(f"sigma_mge_{i}", float(sig)),
+                center_x=0.0,
+                center_y=0.0,
+                e1=0.02,
+                e2=-0.01,
+                flux=ParamU(f"flux_mge_{i}", 1.0),
+            )
+            g.sigma.to_static(float(sig))
+            g.flux.to_static(1.0)
+            lens_light.append(g)
+
+        src = PixelizedSourceModel(
+            n=24,
+            log_lambda_reg=ParamU("log_lambda_reg", -5.0),
+            regularization_type="second-order",
+            interpolation="cubic_hermite",
+        )
+        src.log_lambda_reg.to_dynamic()
+
+        phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=lens_light)
+        bbox = (-0.45, 0.45, -0.45, 0.45)
+        return PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys,
+            mask=mask,
+            nsub=2,
+            fixed_source_bbox=bbox,
+            solver_type="pcg",
+            preconditioner_type="gmg",
+            evidence_logdet="block",
+            block_size=6,
+        )
+
+    def _run_with_scale(model_obj, theta):
+        orig_build = model_obj._build_block_schur_preconditioner
+        scales: list[float] = []
+
+        def _capture(*args, **kwargs):
+            precond, raw_cross = orig_build(*args, **kwargs)
+            if args and isinstance(args[0], GMGPreconditioner):
+                scales.append(float(jnp.linalg.norm(precond.cross) / jnp.linalg.norm(raw_cross)))
+            return precond, raw_cross
+
+        with monkeypatch.context() as mp:
+            mp.setattr(model_obj, "_build_block_schur_preconditioner", _capture)
+            res = model_obj.evaluate(theta)
+        assert len(scales) == 1
+        return res, scales[0]
+
+    model = _build_mge20_model()
+    theta0 = model.get_values("flat")
+    param_names = [p.name for p in model.get_dynamic_params()]
+    lam_idx = param_names.index("log_lambda_reg")
+
+    qcs_iters_at_m5 = None
+    for log_lam in (-8.0, -5.0, -2.0):
+        res, c_scale = _run_with_scale(model, theta0.at[lam_idx].set(log_lam))
+        assert bool(res.solver_info.converged), f"PCG failed at log_lam={log_lam}: {res.solver_info}"
+        assert not bool(res.solver_info.failed)
+        assert bool(jnp.isfinite(res.log_evidence))
+        assert c_scale >= 0.999, (
+            f"Expected healthy cross_scale ~= 1.0 at log_lam={log_lam}, got {c_scale}"
+        )
+        assert int(res.solver_info.n_iter) < 220, (
+            f"Too many PCG iterations ({int(res.solver_info.n_iter)}) at log_lam={log_lam}"
+        )
+        if log_lam == -5.0:
+            qcs_iters_at_m5 = int(res.solver_info.n_iter)
+
+    # Non-vacuous contrast: naive P**2 coarsening degrades cross_scale and slows PCG.
+    model_old = _build_mge20_model()
+    model_old._gmg_hierarchy._Q1ds_f64 = tuple(P ** 2 for P in model_old._gmg_hierarchy._P1ds_f64)
+    model_old._gmg_hierarchy._dtype_cache.clear()
+    res_old, c_scale_old = _run_with_scale(model_old, theta0.at[lam_idx].set(-5.0))
+    assert c_scale_old < 0.98, f"Expected P**2 cross_scale degradation, got {c_scale_old}"
+    assert qcs_iters_at_m5 < int(res_old.solver_info.n_iter)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+def test_reg_stencils_1d_factor_and_dense_2d_consistency_including_n1(reg_type):
+    """make_1d_reg_factor_f64, build_dense_reg_2d, matvec, and diag agree for all n >= 1."""
+    # Explicit n=1 edge consistency: first-order and second-order vanish, zero-order is sqrt(0.5).
+    L1 = make_1d_reg_factor_f64(1, reg_type)
+    assert L1.shape == (1, 1) and L1.dtype == np.float64
+    if reg_type == "zero-order":
+        np.testing.assert_allclose(L1, [[np.sqrt(0.5)]], rtol=0.0, atol=1e-15)
+    else:
+        np.testing.assert_array_equal(L1, np.zeros((1, 1), dtype=np.float64))
+
+    L0 = make_1d_reg_factor_f64(0, reg_type)
+    assert L0.shape == (0, 0) and L0.dtype == np.float64
+
+    with jax.experimental.enable_x64():
+        sf = jnp.asarray(2.75, dtype=jnp.float64)
+        for n in (1, 2, 3, 6):
+            L = make_1d_reg_factor_f64(n, reg_type)
+            T = L.T @ L
+            eye_n = np.eye(n, dtype=np.float64)
+            R_kron = float(sf) * (np.kron(eye_n, T) + np.kron(T, eye_n))
+
+            R_dense = np.asarray(build_dense_reg_2d(n, reg_type, None, sf, dtype=jnp.float64))
+            eye_2d = jnp.eye(n * n, dtype=jnp.float64).reshape(n * n, n, n)
+            R_mv = np.asarray(
+                jax.vmap(lambda e: reg_matvec_2d(e, reg_type, None, sf).ravel())(eye_2d)
+            ).T
+            diag_ref = np.asarray(reg_diag_2d(n, reg_type, None, sf, dtype=jnp.float64)).ravel()
+
+            atol = 1e-12 * max(1.0, float(np.max(np.abs(R_kron))))
+            np.testing.assert_allclose(R_dense, R_kron, rtol=1e-13, atol=atol)
+            np.testing.assert_allclose(R_mv, R_kron, rtol=1e-13, atol=atol)
+            np.testing.assert_allclose(diag_ref, np.diag(R_kron), rtol=1e-13, atol=atol)
+
+        # Adaptive build_dense_reg_2d matches FiniteDifferenceRegularization.matrix for n >= 2.
+        for n in (2, 5):
+            builder = FiniteDifferenceRegularization(n, reg_type)
+            bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.5, 0.5, -0.5, 0.5))
+            scale = jnp.exp(jnp.linspace(-0.7, 1.8, n * n, dtype=jnp.float64))
+            ew = compute_adaptive_edge_weights(scale.reshape(n, n), reg_type)
+            reg_data = builder.make_reg_data(*bbox, scale=scale)
+            R_built = np.asarray(
+                build_dense_reg_2d(n, reg_type, ew, reg_data.scale_factor, dtype=jnp.float64)
+            )
+            R_ref = np.asarray(builder.matrix(*bbox, scale=scale))
+            atol = 1e-12 * max(1.0, float(np.max(np.abs(R_ref))))
+            np.testing.assert_allclose(R_built, R_ref, rtol=1e-12, atol=atol)
+
+    with pytest.raises(ValueError):
+        make_1d_reg_factor_f64(-1, reg_type)
+    with pytest.raises(ValueError):
+        make_1d_reg_factor_f64(1, "invalid-order")
+    with pytest.raises(ValueError):
+        build_dense_reg_2d(1, "invalid-order", None, jnp.asarray(1.0))

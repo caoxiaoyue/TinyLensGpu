@@ -23,36 +23,19 @@ import numpy as np
 from jax import Array
 
 from TinyLensGpu.utils.inversion._reg_stencils import (
+    build_dense_reg_2d,
     compute_adaptive_edge_weights as _precompute_reg_weights,
-    geom_mean2 as _geom_mean2,
-    geom_mean3 as _geom_mean3,
+    geom_mean2,
+    geom_mean3,
+    make_1d_reg_factor_f64,
     reg_diag_2d as _reg_diag_2d,
     reg_matvec_2d as _reg_matvec_2d,
 )
 
-
-def _make_1d_reg_factor_f64(n: int, reg_type: str) -> np.ndarray:
-    """Exact 1D finite-difference square-root factor ``L`` (n, n) in float64."""
-    L = np.zeros((n, n), dtype=np.float64)
-    if reg_type == "zero-order":
-        np.fill_diagonal(L, np.sqrt(0.5))
-    elif reg_type == "first-order":
-        for i in range(n - 1):
-            L[i, i] = -1.0
-            L[i, i + 1] = 1.0
-        L[n - 1, n - 1] = 1.0
-    elif reg_type == "second-order":
-        for i in range(n - 2):
-            L[i, i] = 1.0
-            L[i, i + 1] = -2.0
-            L[i, i + 2] = 1.0
-        if n >= 2:
-            L[n - 2, n - 2] = -1.0
-            L[n - 2, n - 1] = 1.0
-        L[n - 1, n - 1] = 1.0
-    else:
-        raise ValueError(f"Unsupported regularization type: {reg_type!r}")
-    return L
+# Temporary compatibility aliases until _slq_block_factors.py switches to _reg_stencils.py.
+_geom_mean2 = geom_mean2
+_geom_mean3 = geom_mean3
+_make_1d_reg_factor_f64 = make_1d_reg_factor_f64
 
 
 def _make_prolongation_1d_f64(n_fine: int, n_coarse: int, order: int) -> np.ndarray:
@@ -71,103 +54,6 @@ def _make_prolongation_1d_f64(n_fine: int, n_coarse: int, order: int) -> np.ndar
         )
     row_sums = np.sum(P, axis=1, keepdims=True)
     return P / np.where(np.abs(row_sums) > 1e-12, row_sums, 1.0)
-
-
-def _build_dense_reg_2d(
-    n: int,
-    reg_type: str,
-    w_x: Array | None,
-    w_y: Array | None,
-    w_x2: Array | None,
-    w_y2: Array | None,
-    w_x2n: Array | None,
-    w_y2n: Array | None,
-    lam_sf: Array,
-    dtype,
-) -> Array:
-    """Directly assemble symmetric PSD ``lam_sf * R`` of shape ``(n^2, n^2)``.
-
-    Avoids ``vmap(_reg_matvec_2d)(eye)`` so XLA constant folding cannot alter
-    coarse-grid assembly between eager and JIT execution.
-    """
-    n2 = n * n
-    if reg_type == "zero-order":
-        d = w_x.ravel() if w_x is not None else jnp.ones((n2,), dtype=dtype)
-        return lam_sf * jnp.diag(d)
-    if n <= 1:
-        return jnp.zeros((n2, n2), dtype=dtype)
-
-    A = jnp.zeros((n, n, n, n), dtype=dtype)
-    idx_all = jnp.arange(n)
-
-    if reg_type == "first-order":
-        wx = jnp.ones((n, n - 1), dtype=dtype) if w_x is None else w_x
-        wy = jnp.ones((n - 1, n), dtype=dtype) if w_y is None else w_y
-        iy = idx_all[:, None]
-        ix = jnp.arange(n - 1)[None, :]
-        A = (
-            A.at[iy, ix, iy, ix].add(wx)
-            .at[iy, ix + 1, iy, ix + 1].add(wx)
-            .at[iy, ix, iy, ix + 1].add(-wx)
-            .at[iy, ix + 1, iy, ix].add(-wx)
-            .at[idx_all, n - 1, idx_all, n - 1].add(1.0)
-        )
-        iy2 = jnp.arange(n - 1)[:, None]
-        ix2 = idx_all[None, :]
-        A = (
-            A.at[iy2, ix2, iy2, ix2].add(wy)
-            .at[iy2 + 1, ix2, iy2 + 1, ix2].add(wy)
-            .at[iy2, ix2, iy2 + 1, ix2].add(-wy)
-            .at[iy2 + 1, ix2, iy2, ix2].add(-wy)
-            .at[n - 1, idx_all, n - 1, idx_all].add(1.0)
-        )
-        return lam_sf * A.reshape(n2, n2)
-
-    # second-order
-    wxn = jnp.ones((n,), dtype=dtype) if w_x2n is None else w_x2n
-    wyn = jnp.ones((n,), dtype=dtype) if w_y2n is None else w_y2n
-    A = (
-        A.at[idx_all, n - 2, idx_all, n - 2].add(wxn)
-        .at[idx_all, n - 1, idx_all, n - 1].add(wxn + 1.0)
-        .at[idx_all, n - 2, idx_all, n - 1].add(-wxn)
-        .at[idx_all, n - 1, idx_all, n - 2].add(-wxn)
-    )
-    A = (
-        A.at[n - 2, idx_all, n - 2, idx_all].add(wyn)
-        .at[n - 1, idx_all, n - 1, idx_all].add(wyn + 1.0)
-        .at[n - 2, idx_all, n - 1, idx_all].add(-wyn)
-        .at[n - 1, idx_all, n - 2, idx_all].add(-wyn)
-    )
-    if n > 2:
-        wx2 = jnp.ones((n, n - 2), dtype=dtype) if w_x2 is None else w_x2
-        wy2 = jnp.ones((n - 2, n), dtype=dtype) if w_y2 is None else w_y2
-        iy = idx_all[:, None]
-        ix = jnp.arange(n - 2)[None, :]
-        A = (
-            A.at[iy, ix, iy, ix].add(wx2)
-            .at[iy, ix + 1, iy, ix + 1].add(4.0 * wx2)
-            .at[iy, ix + 2, iy, ix + 2].add(wx2)
-            .at[iy, ix, iy, ix + 1].add(-2.0 * wx2)
-            .at[iy, ix + 1, iy, ix].add(-2.0 * wx2)
-            .at[iy, ix + 1, iy, ix + 2].add(-2.0 * wx2)
-            .at[iy, ix + 2, iy, ix + 1].add(-2.0 * wx2)
-            .at[iy, ix, iy, ix + 2].add(wx2)
-            .at[iy, ix + 2, iy, ix].add(wx2)
-        )
-        iy2 = jnp.arange(n - 2)[:, None]
-        ix2 = idx_all[None, :]
-        A = (
-            A.at[iy2, ix2, iy2, ix2].add(wy2)
-            .at[iy2 + 1, ix2, iy2 + 1, ix2].add(4.0 * wy2)
-            .at[iy2 + 2, ix2, iy2 + 2, ix2].add(wy2)
-            .at[iy2, ix2, iy2 + 1, ix2].add(-2.0 * wy2)
-            .at[iy2 + 1, ix2, iy2, ix2].add(-2.0 * wy2)
-            .at[iy2 + 1, ix2, iy2 + 2, ix2].add(-2.0 * wy2)
-            .at[iy2 + 2, ix2, iy2 + 1, ix2].add(-2.0 * wy2)
-            .at[iy2, ix2, iy2 + 2, ix2].add(wy2)
-            .at[iy2 + 2, ix2, iy2, ix2].add(wy2)
-        )
-    return lam_sf * A.reshape(n2, n2)
 
 
 def _chebyshev_smooth_weights(nu: int, lmin: float, lmax: float) -> tuple[float, ...]:
@@ -215,8 +101,18 @@ class StaticGMGHierarchy:
             _make_prolongation_1d_f64(self.sizes[i], self.sizes[i + 1], self.prolong_order)
             for i in range(len(self.sizes) - 1)
         )
+        # Exact Cauchy-Schwarz diagonal restriction weights Q satisfying
+        # P^T diag(d) P <= diag(Q^T d) in Loewner order for any d >= 0
+        # (including signed Keys cubic weights). For non-negative row-normalized
+        # linear prolongation, Q == P identically.
+        self._Q1ds_f64 = tuple(
+            np.abs(P) * np.sum(np.abs(P), axis=1, keepdims=True)
+            if self.prolong_order > 1
+            else P
+            for P in self._P1ds_f64
+        )
 
-        L_cur = _make_1d_reg_factor_f64(self.n, self.reg_type)
+        L_cur = make_1d_reg_factor_f64(self.n, self.reg_type)
         M_fac = np.eye(self.n, dtype=np.float64)
         Ts, Ms, r_diags, lmaxs = [], [], [], []
         for idx in range(len(self.sizes)):
@@ -282,6 +178,7 @@ class StaticGMGHierarchy:
             with jax.ensure_compile_time_eval():
                 cached = {
                     "P1ds": tuple(jnp.asarray(P, dtype=resolved_dtype) for P in self._P1ds_f64),
+                    "Q1ds": tuple(jnp.asarray(Q, dtype=resolved_dtype) for Q in self._Q1ds_f64),
                     "Ts": tuple(jnp.asarray(T, dtype=resolved_dtype) for T in self._Ts_f64),
                     "Ms": tuple(jnp.asarray(M, dtype=resolved_dtype) for M in self._Ms_f64),
                     "r_diags_unit": tuple(
@@ -391,6 +288,7 @@ def build_gmg_preconditioner(
 
     mats = hierarchy.arrays_for_dtype(dtype)
     P1ds = mats["P1ds"]
+    Q1ds = mats["Q1ds"]
     r_diags_unit = mats["r_diags_unit"]
     eye_c = mats["eye_c"]
     eps_floor = jnp.asarray(1e-30, dtype=dtype)
@@ -412,8 +310,7 @@ def build_gmg_preconditioner(
             inv_diags.append(1.0 / jnp.maximum(diag_l, eps_floor))
             lam_sfs.append(lam_sf)
             if idx < n_levels - 1:
-                P = P1ds[idx]
-                Q = P**2 if hierarchy.prolong_order > 1 else P
+                Q = Q1ds[idx]
                 D_cur = jnp.matmul(
                     jnp.matmul(Q.T, D_cur, precision="highest"), Q, precision="highest",
                 )
@@ -452,7 +349,7 @@ def build_gmg_preconditioner(
         adapt_w.append(ws)
         if idx < n_levels - 1:
             P = P1ds[idx]
-            Q = P**2 if hierarchy.prolong_order > 1 else P
+            Q = Q1ds[idx]
             D_cur = jnp.matmul(
                 jnp.matmul(Q.T, D_cur, precision="highest"), Q, precision="highest",
             )
@@ -469,8 +366,8 @@ def build_gmg_preconditioner(
 
     nc = hierarchy.sizes[-1]
     ws_c = adapt_w[-1]
-    A_c = jnp.diag(Ds[-1].ravel()) + _build_dense_reg_2d(
-        nc, reg_type, *ws_c, lam_sfs[-1], dtype,
+    A_c = jnp.diag(Ds[-1].ravel()) + build_dense_reg_2d(
+        nc, reg_type, ws_c, lam_sfs[-1], dtype=dtype,
     )
     A_c = 0.5 * (A_c + A_c.T)
     jitter = jnp.asarray(1e-6, dtype=dtype) * jnp.maximum(

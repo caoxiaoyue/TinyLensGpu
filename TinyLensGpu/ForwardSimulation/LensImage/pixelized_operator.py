@@ -768,21 +768,25 @@ class PixelizedLensOperator:
             else int(op_data.nsub)
         )
         m = nsub * nsub
-        if nsub == 1 or op_data.render_parents is None:
-            w = op_data.weights if m == 1 else op_data.weights / m
+        if nsub == 1:
             return _exact_grouped_data_diagonal(
-                w, op_data.indices, noise_weights, n_source,
+                op_data.weights, op_data.indices, noise_weights, n_source,
             )
         if op_data.render_subpixel_groups is not None:
             n_render = noise_weights.shape[0]
+            row_width = op_data.render_subpixel_groups.shape[1] * op_data.weights.shape[1]
             w_grouped = (op_data.weights[op_data.render_subpixel_groups] / m).reshape(
-                n_render, -1
+                n_render, row_width
             )
             i_grouped = op_data.indices[op_data.render_subpixel_groups].reshape(
-                n_render, -1
+                n_render, row_width
             )
             return _exact_grouped_data_diagonal(
                 w_grouped, i_grouped, noise_weights, n_source,
+            )
+        if op_data.render_parents is None:
+            return _exact_grouped_data_diagonal(
+                op_data.weights / m, op_data.indices, noise_weights, n_source,
             )
 
         dtype = jnp.result_type(op_data.weights, noise_weights)
