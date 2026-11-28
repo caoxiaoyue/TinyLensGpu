@@ -228,7 +228,7 @@ def _masked_pcg_solve(
     b: Array,
     preconditioner,
     free: Array,
-    x0: Array,
+    x0: Array | None,
     inv_sqrt_diag: Array,
     max_iter: int,
     rtol: Array,
@@ -236,45 +236,89 @@ def _masked_pcg_solve(
     diag_gap_tol: float = 0.0,
     atol: float = 1e-12,
     use_exact_schur: bool = True,
+    source_all_free: bool = False,
 ):
     """Masked PCG on ``A_FF x_F = b_F, x_A = 0`` with exact masked Schur preconditioning."""
     dtype = b.dtype
     masked_precond = build_masked_preconditioner(
-        preconditioner, free, use_exact_schur=use_exact_schur
+        preconditioner,
+        free,
+        use_exact_schur=use_exact_schur,
+        source_all_free=source_all_free,
     )
     b_f = free * b
-    x_init = free * x0
+    b_scaled = inv_sqrt_diag * b_f
 
-    is_zero = jnp.all(x_init == 0.0)
-    Ax0 = lax.cond(is_zero, lambda _: jnp.zeros_like(b), operator.matvec, x_init)
-    r0 = free * (b - Ax0)
-    z0 = free * apply_preconditioner(masked_precond, r0)
+    def _comp_viol_mask(r_vec: Array) -> Array:
+        comp_scale = jnp.maximum(
+            1.0, jnp.maximum(jnp.abs(b_f), jnp.abs(b_f - r_vec))
+        )
+        return (~(jnp.abs(r_vec) / comp_scale <= comp_rtol)).astype(dtype)
+
+    if x0 is None:
+        x_init = jnp.zeros_like(b)
+        r0 = b_f
+        z0 = free * apply_preconditioner(masked_precond, r0)
+        init_rows = [b_f * b_f, b_scaled * b_scaled, r0 * z0]
+        if comp_rtol is not None:
+            init_rows.append(_comp_viol_mask(r0))
+        init_stats = jnp.sum(jnp.stack(init_rows, axis=0), axis=1)
+        b_norm2, b_sc2, rz0 = init_stats[0], init_stats[1], init_stats[2]
+        r0_norm2, r0_sc2 = b_norm2, b_sc2
+        comp_viol0 = init_stats[3] if comp_rtol is not None else jnp.asarray(0.0, dtype)
+        rz_b = jnp.maximum(rz0, jnp.asarray(0.0, dtype))
+        is_zero = None
+    else:
+        x_init = free * x0
+        is_zero = jnp.all(x_init == 0.0)
+        Ax0 = lax.cond(is_zero, lambda _: jnp.zeros_like(b), operator.matvec, x_init)
+        r0 = free * (b - Ax0)
+        z0 = free * apply_preconditioner(masked_precond, r0)
+        r0_scaled = inv_sqrt_diag * r0
+        init_rows = [
+            b_f * b_f,
+            b_scaled * b_scaled,
+            r0 * r0,
+            r0_scaled * r0_scaled,
+            r0 * z0,
+        ]
+        if comp_rtol is not None:
+            init_rows.append(_comp_viol_mask(r0))
+        init_stats = jnp.sum(jnp.stack(init_rows, axis=0), axis=1)
+        b_norm2, b_sc2, r0_norm2, r0_sc2, rz0 = (
+            init_stats[0],
+            init_stats[1],
+            init_stats[2],
+            init_stats[3],
+            init_stats[4],
+        )
+        comp_viol0 = init_stats[5] if comp_rtol is not None else jnp.asarray(0.0, dtype)
+        rz_zero = jnp.asarray(0.0, rz0.dtype)
+        rz_b = lax.cond(
+            is_zero,
+            lambda _: jnp.maximum(rz0, rz_zero),
+            lambda _: jnp.maximum(
+                jnp.dot(b_f, free * apply_preconditioner(masked_precond, b_f)),
+                rz_zero,
+            ),
+            operand=None,
+        )
+
     p0 = z0
-    rz0 = jnp.dot(r0, z0)
-
-    b_norm = jnp.linalg.norm(b_f)
-    tol = rtol * b_norm + atol
-    scaled_b_norm = jnp.linalg.norm(inv_sqrt_diag * b_f)
-    scaled_tol = rtol * scaled_b_norm + atol
+    tol = rtol * jnp.sqrt(b_norm2) + atol
+    scaled_tol = rtol * jnp.sqrt(b_sc2) + atol
     if diag_gap_tol > 0.0:
         scaled_tol = jnp.minimum(
             scaled_tol, jnp.sqrt(jnp.asarray(2.0 * diag_gap_tol, dtype))
         )
-
-    z_b = free * apply_preconditioner(masked_precond, b_f)
-    rz_b = jnp.maximum(jnp.dot(b_f, z_b), 0.0)
     precond_tol = (rtol * rtol) * rz_b + atol * atol
 
-    def is_conv(r_vec, rz_val):
-        rn = jnp.linalg.norm(r_vec)
-        srn = jnp.linalg.norm(inv_sqrt_diag * r_vec)
-        ok = (rn <= tol) & (srn <= scaled_tol) & (rz_val <= precond_tol)
+    def is_conv(
+        r_norm: Array, scaled_r_norm: Array, rz_val: Array, comp_viol: Array,
+    ) -> Array:
+        ok = (r_norm <= tol) & (scaled_r_norm <= scaled_tol) & (rz_val <= precond_tol)
         if comp_rtol is not None:
-            comp_scale = jnp.maximum(
-                1.0, jnp.maximum(jnp.abs(b_f), jnp.abs(b_f - r_vec))
-            )
-            comp_err = jnp.max(jnp.abs(r_vec) / comp_scale)
-            ok = ok & (comp_err <= comp_rtol)
+            ok = ok & (comp_viol == 0.0)
         return ok
 
     init_state = (
@@ -284,7 +328,7 @@ def _masked_pcg_solve(
         p0,
         rz0,
         jnp.asarray(0, dtype=jnp.int32),
-        is_conv(r0, rz0),
+        is_conv(jnp.sqrt(r0_norm2), jnp.sqrt(r0_sc2), rz0, comp_viol0),
         jnp.asarray(False),
     )
 
@@ -302,20 +346,53 @@ def _masked_pcg_solve(
         x_new = x + alpha * p
         r_new = r - alpha * Ap
         z_new = free * apply_preconditioner(masked_precond, r_new)
-        rz_new = jnp.dot(r_new, z_new)
+
+        # Single fused reduction for (r·z, ||r||^2, ||D^{-1/2} r||^2,
+        # nonfinite(x), and optional componentwise residual violations).
+        r_scaled = inv_sqrt_diag * r_new
+        rows = [
+            r_new * z_new,
+            r_new * r_new,
+            r_scaled * r_scaled,
+            (~jnp.isfinite(x_new)).astype(dtype),
+        ]
+        if comp_rtol is not None:
+            rows.append(_comp_viol_mask(r_new))
+        stats = jnp.sum(jnp.stack(rows, axis=0), axis=1)
+        rz_new, r_norm2_new, r_sc2_new, x_nonfin = (
+            stats[0],
+            stats[1],
+            stats[2],
+            stats[3],
+        )
+        comp_viol_new = stats[4] if comp_rtol is not None else jnp.asarray(0.0, dtype)
+
         beta = jnp.where(rz_old > 0.0, rz_new / rz_old, 0.0)
         p_new = z_new + beta * p
-        conv = is_conv(r_new, rz_new)
-        fail = broken | (~jnp.isfinite(rz_new)) | (~jnp.all(jnp.isfinite(x_new)))
+        r_norm = jnp.sqrt(r_norm2_new)
+        scaled_r_norm = jnp.sqrt(r_sc2_new)
+        conv = is_conv(r_norm, scaled_r_norm, rz_new, comp_viol_new)
+        fail = (
+            broken
+            | (~jnp.isfinite(rz_new))
+            | (~jnp.isfinite(r_norm))
+            | (x_nonfin > 0.0)
+        )
         return (x_new, r_new, z_new, p_new, rz_new, k + 1, conv, fail)
 
     x_fin, _, _, _, _, k_fin, conv_fin, fail_fin = lax.while_loop(
         cond, body, init_state
     )
-    n_mv = k_fin + jnp.where(
-        is_zero, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
-    )
-    n_pr = k_fin + jnp.asarray(2, dtype=jnp.int32)
+    if is_zero is None:
+        n_mv = k_fin
+        n_pr = k_fin + jnp.asarray(1, dtype=jnp.int32)
+    else:
+        n_mv = k_fin + jnp.where(
+            is_zero, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32)
+        )
+        n_pr = k_fin + jnp.where(
+            is_zero, jnp.asarray(1, dtype=jnp.int32), jnp.asarray(2, dtype=jnp.int32)
+        )
     return x_fin, k_fin, conv_fin, fail_fin, n_mv, n_pr
 
 
@@ -586,7 +663,7 @@ def schur_apg_nnls_solve(
     else:
         free0 = jnp.ones(n, dtype=dtype)
         x0_init = (
-            jnp.zeros(n, dtype=dtype)
+            None
             if x0 is None
             else jnp.maximum(jnp.asarray(x0, dtype=dtype), 0.0)
         )
@@ -607,6 +684,7 @@ def schur_apg_nnls_solve(
         rtol=s1_l2,
         comp_rtol=s1_comp,
         use_exact_schur=True,
+        source_all_free=True,
     )
 
     # --- Stage 1b: Hysteresis lens refresh (multi-component lens, non-polish mode) ---
@@ -657,6 +735,7 @@ def schur_apg_nnls_solve(
                 rtol=ref_l2,
                 comp_rtol=ref_comp,
                 use_exact_schur=True,
+                source_all_free=True,
             )
             Axn, need_n, fn_n = _lens_check(xn, fn, exit_t)
             return (xn, Axn, fn, fn_n, need_n, r + 1, mvc + mvi + 1, prc + pri, fl_fail)
@@ -1004,7 +1083,7 @@ def schur_apg_nnls_solve_with_implicit_grad(
             free * g_x,
             precond,
             free,
-            jnp.zeros_like(x),
+            None,
             inv_sqrt,
             max_iter=backward_pcg_max_iter,
             rtol=jnp.asarray(backward_pcg_rtol, x.dtype),

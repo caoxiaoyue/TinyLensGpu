@@ -15,7 +15,12 @@ from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import (
     render_source_permuted,
 )
 from TinyLensGpu.ForwardSimulation.LensImage.config import SimulatorConfig
-from TinyLensGpu.ForwardSimulation.LensImage.pixelized_operator import PixelizedLensOperator
+from TinyLensGpu.ForwardSimulation.LensImage import pixelized_operator as pix_op_mod
+from TinyLensGpu.ForwardSimulation.LensImage.pixelized_operator import (
+    PixelizedLensOperator,
+    _weighted_first_order_matvec_jit,
+    _weighted_second_order_matvec_jit,
+)
 from TinyLensGpu.Inference.param_u import ParamU
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
     PixelizedImageProbModelOperator,
@@ -26,6 +31,7 @@ from TinyLensGpu.PhysicalModel import (
     PixelizedSourceModel,
     SIE,
     SersicEllipse,
+    Shear,
 )
 from TinyLensGpu.utils.cg_solver import (
     BlockSchurPreconditioner,
@@ -38,10 +44,29 @@ from TinyLensGpu.utils.gmg_preconditioner import (
     apply_gmg,
     build_gmg_preconditioner,
 )
+from TinyLensGpu.utils.inversion._reg_stencils import (
+    AdaptiveEdgeWeights,
+    compute_adaptive_edge_weights,
+    first_order_diag,
+    geom_mean2,
+    geom_mean3,
+    second_order_diag,
+)
+from TinyLensGpu.utils.inversion.regularization import (
+    FiniteDifferenceRegularization,
+    RegData,
+)
 from TinyLensGpu.utils.lensing.mapping import lens_mapping_operator_from
 
 
-def _make_lens_scene(*, n_src=16, reg_type="first-order", adaptive_rho=0.0, lens_mode="none"):
+def _make_lens_scene(
+    *,
+    n_src=16,
+    reg_type="first-order",
+    adaptive_rho=0.0,
+    lens_mode="none",
+    interpolation="cubic_hermite",
+):
     npix = 24
     dpix = 0.1
     y, x = np.indices((npix, npix))
@@ -74,7 +99,7 @@ def _make_lens_scene(*, n_src=16, reg_type="first-order", adaptive_rho=0.0, lens
         n=n_src,
         log_lambda_reg=ParamU("log_lambda_reg", -3.0),
         regularization_type=reg_type,
-        interpolation="cubic_hermite",
+        interpolation=interpolation,
         adaptive_reg_rho=adaptive_rho,
     )
     src.log_lambda_reg.to_dynamic()
@@ -397,3 +422,475 @@ def test_gmg_coarse_assembly_matches_between_eager_and_jit_on_128x128():
     assert bool(jnp.all(jnp.isfinite(linv_eager)))
     assert bool(jnp.all(jnp.isfinite(linv_jit)))
     np.testing.assert_allclose(np.asarray(linv_jit), np.asarray(linv_eager), rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.unit
+def test_static_gmg_hierarchy_equality_hashing_and_jit_cache_reuse():
+    """Value-based equality/hashing prevents redundant JIT recompilations."""
+    h1 = StaticGMGHierarchy(32, "first-order")
+    h2 = StaticGMGHierarchy(32, "first-order")
+    h3 = StaticGMGHierarchy(32, "first-order", sizes=(32, 16, 8))
+    h_diff_n = StaticGMGHierarchy(24, "first-order")
+    h_diff_reg = StaticGMGHierarchy(32, "second-order")
+    h_diff_sizes = StaticGMGHierarchy(32, "first-order", sizes=(32, 16))
+
+    assert h1 is not h2
+    assert h1 == h2 == h3
+    assert hash(h1) == hash(h2) == hash(h3)
+    assert len({h1, h2, h3}) == 1
+    assert h1 != h_diff_n
+    assert h1 != h_diff_reg
+    assert h1 != h_diff_sizes
+    assert h1 != ("not", "a", "hierarchy")
+
+    rng = np.random.default_rng(101)
+    d_2d = jnp.asarray(rng.uniform(0.5, 10.0, size=(32, 32)), dtype=jnp.float32)
+    lam = jnp.asarray(1e-2, dtype=jnp.float32)
+    span = jnp.asarray(1.2, dtype=jnp.float32)
+    r = jnp.asarray(rng.standard_normal(32 * 32), dtype=jnp.float32)
+
+    build_traces = 0
+
+    def _build(hier, d, strength, box_span):
+        nonlocal build_traces
+        build_traces += 1
+        return build_gmg_preconditioner(hier, d, strength, box_span)
+
+    build_jit = jax.jit(_build, static_argnums=(0,))
+    gmg1 = build_jit(h1, d_2d, lam, span)
+    gmg2 = build_jit(h2, d_2d, lam, span)
+    assert build_traces == 1
+    gmg_diff = build_jit(h_diff_sizes, d_2d, lam, span)
+    assert build_traces == 2
+
+    apply_traces = 0
+
+    @jax.jit
+    def _apply(gmg, vec):
+        nonlocal apply_traces
+        apply_traces += 1
+        return apply_gmg(gmg, vec)
+
+    out1 = _apply(gmg1, r)
+    out2 = _apply(gmg2, r)
+    assert apply_traces == 1
+    np.testing.assert_allclose(np.asarray(out1), np.asarray(out2), rtol=1e-6, atol=1e-6)
+
+    out_diff = _apply(gmg_diff, r)
+    assert apply_traces == 2
+    assert bool(jnp.all(jnp.isfinite(out_diff)))
+
+
+@pytest.mark.unit
+def test_static_gmg_hierarchy_arrays_for_dtype_caching_and_tracer_safety():
+    """arrays_for_dtype caches concrete arrays per dtype across jit/vmap/x64."""
+    hier = StaticGMGHierarchy(16, "second-order")
+    assert hier._dtype_cache == {}
+
+    rng = np.random.default_rng(202)
+    d_batch_f32 = jnp.asarray(rng.uniform(0.5, 10.0, size=(3, 16, 16)), dtype=jnp.float32)
+    r_batch_f32 = jnp.asarray(rng.standard_normal((3, 16 * 16)), dtype=jnp.float32)
+    lam_f32 = jnp.asarray(1e-2, dtype=jnp.float32)
+    span_f32 = jnp.asarray(1.2, dtype=jnp.float32)
+
+    def _build_and_apply(d_2d, r_vec):
+        gmg = build_gmg_preconditioner(hier, d_2d, lam_f32, span_f32)
+        return apply_gmg(gmg, r_vec)
+
+    # First materialization occurs inside jit(vmap) on a cold cache.
+    out_f32 = jax.jit(jax.vmap(_build_and_apply))(d_batch_f32, r_batch_f32)
+    assert out_f32.dtype == jnp.float32
+    assert bool(jnp.all(jnp.isfinite(out_f32)))
+    assert bool(jnp.all(jnp.sum(r_batch_f32 * out_f32, axis=1) > 0.0))
+
+    # Cached leaves must be concrete arrays (never leaked tracers).
+    assert len(hier._dtype_cache) == 1
+    for entry in hier._dtype_cache.values():
+        for leaf in jax.tree_util.tree_leaves(entry):
+            assert not isinstance(leaf, jax.core.Tracer)
+            assert isinstance(leaf, jax.Array)
+
+    m1 = hier.arrays_for_dtype(jnp.float32)
+    m2 = hier.arrays_for_dtype(np.float32)
+    assert m1["P1ds"][0] is m2["P1ds"][0]
+    assert m1["Rc_unit"] is m2["Rc_unit"]
+    assert m1["Rc_unit"].dtype == jnp.float32
+
+    # Mutating the returned shallow dict must not corrupt the cache.
+    m1["Rc_unit"] = None
+    assert hier.arrays_for_dtype(jnp.float32)["Rc_unit"] is m2["Rc_unit"]
+
+    with jax.experimental.enable_x64():
+        d_batch_f64 = d_batch_f32.astype(jnp.float64)
+        r_batch_f64 = r_batch_f32.astype(jnp.float64)
+        lam_f64 = jnp.asarray(1e-2, dtype=jnp.float64)
+        span_f64 = jnp.asarray(1.2, dtype=jnp.float64)
+
+        def _build_and_apply_f64(d_2d, r_vec):
+            gmg = build_gmg_preconditioner(hier, d_2d, lam_f64, span_f64)
+            return apply_gmg(gmg, r_vec)
+
+        out_f64 = jax.jit(jax.vmap(_build_and_apply_f64))(d_batch_f64, r_batch_f64)
+        assert out_f64.dtype == jnp.float64
+        assert bool(jnp.all(jnp.isfinite(out_f64)))
+        eager_0 = _build_and_apply_f64(d_batch_f64[0], r_batch_f64[0])
+        np.testing.assert_allclose(np.asarray(out_f64[0]), np.asarray(eager_0), rtol=1e-12, atol=1e-12)
+
+        m64 = hier.arrays_for_dtype(jnp.float64)
+        m64_repeat = hier.arrays_for_dtype(np.float64)
+        assert m64["Rc_unit"] is m64_repeat["Rc_unit"]
+        assert m64["Rc_unit"].dtype == jnp.float64
+        np.testing.assert_array_equal(np.asarray(m64["Rc_unit"]), hier._Rc_f64)
+        assert hier.arrays_for_dtype(jnp.float32)["Rc_unit"].dtype == jnp.float32
+        for entry in hier._dtype_cache.values():
+            for leaf in jax.tree_util.tree_leaves(entry):
+                assert not isinstance(leaf, jax.core.Tracer)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
+@pytest.mark.parametrize("n", [2, 7])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_unified_stencils_and_precomputed_reg_data_match_direct_and_autodiff(
+    monkeypatch, reg_type, n, adaptive,
+):
+    """Shared stencils & precomputed RegData edge weights match dense/direct paths and AD."""
+    with jax.experimental.enable_x64():
+        builder = FiniteDifferenceRegularization(n, reg_type)
+        bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.6, 0.6, -0.6, 0.6))
+        scale = (
+            jnp.exp(jnp.linspace(-0.8, 2.4, n * n, dtype=jnp.float64))
+            if adaptive
+            else None
+        )
+        s = jnp.sin(jnp.arange(n * n, dtype=jnp.float64) * 1.1 + 0.3)
+
+        reg_data = builder.make_reg_data(*bbox, scale=scale)
+        reg_legacy = RegData(scale=scale, scale_factor=reg_data.scale_factor)
+        assert reg_legacy.edge_weights is None
+        if adaptive:
+            assert isinstance(reg_data.edge_weights, AdaptiveEdgeWeights)
+            if reg_type == "first-order":
+                assert reg_data.edge_weights.w_x is not None
+                assert reg_data.edge_weights.w_y is not None
+            else:
+                assert reg_data.edge_weights.w_x2n is not None
+                assert reg_data.edge_weights.w_y2n is not None
+                assert (reg_data.edge_weights.w_x2 is not None) == (n > 2)
+                assert (reg_data.edge_weights.w_y2 is not None) == (n > 2)
+        else:
+            assert reg_data.edge_weights is None
+
+        matvec_jit = (
+            _weighted_first_order_matvec_jit
+            if reg_type == "first-order"
+            else _weighted_second_order_matvec_jit
+        )
+
+        dense_mat = builder.matrix(*bbox, scale=scale)
+        dense_res = dense_mat @ s
+        free_res = builder.matvec_free(s, *bbox, scale=scale)
+        legacy_res = matvec_jit(s, reg_legacy.scale, reg_legacy.scale_factor, n)
+
+        if adaptive:
+            # With precomputed edge_weights, matvec must not recompute geometric means.
+            def _forbid(*args, **kwargs):
+                raise AssertionError("precomputed edge_weights should bypass weight recomputation")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(pix_op_mod, "compute_adaptive_edge_weights", _forbid)
+                precomp_res = matvec_jit(
+                    s,
+                    reg_data.scale,
+                    reg_data.scale_factor,
+                    n,
+                    edge_weights=reg_data.edge_weights,
+                )
+        else:
+            precomp_res = matvec_jit(
+                s,
+                reg_data.scale,
+                reg_data.scale_factor,
+                n,
+                edge_weights=reg_data.edge_weights,
+            )
+
+        res_atol = 1e-11 * max(1.0, float(jnp.max(jnp.abs(dense_res))))
+        np.testing.assert_allclose(np.asarray(free_res), np.asarray(dense_res), rtol=1e-12, atol=res_atol)
+        np.testing.assert_allclose(np.asarray(legacy_res), np.asarray(dense_res), rtol=1e-12, atol=res_atol)
+        np.testing.assert_allclose(np.asarray(precomp_res), np.asarray(dense_res), rtol=1e-12, atol=res_atol)
+
+        # Exact diagonal parity between shared helpers, diag_R, and dense matrix diagonal.
+        ew = compute_adaptive_edge_weights(
+            None if scale is None else scale.reshape(n, n), reg_type,
+        )
+        if reg_type == "first-order":
+            diag_shared = first_order_diag(n, reg_data.scale_factor, ew.w_x, ew.w_y).ravel()
+        else:
+            diag_shared = second_order_diag(
+                n, reg_data.scale_factor, ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n,
+            ).ravel()
+        diag_builder = builder.diag_R(*bbox, scale=scale)
+        dense_diag = jnp.diag(dense_mat)
+        diag_atol = 1e-11 * max(1.0, float(jnp.max(jnp.abs(dense_diag))))
+        np.testing.assert_allclose(np.asarray(diag_shared), np.asarray(dense_diag), rtol=1e-12, atol=diag_atol)
+        np.testing.assert_allclose(np.asarray(diag_builder), np.asarray(dense_diag), rtol=1e-12, atol=diag_atol)
+
+        # Autodiff parity w.r.t. adaptive scale.
+        if adaptive:
+            def _energy_free(sc):
+                return jnp.dot(s, builder.matvec_free(s, *bbox, scale=sc))
+
+            def _energy_precomp(sc):
+                rd = builder.make_reg_data(*bbox, scale=sc)
+                return jnp.dot(
+                    s, matvec_jit(s, rd.scale, rd.scale_factor, n, edge_weights=rd.edge_weights),
+                )
+
+            def _energy_legacy(sc):
+                return jnp.dot(s, matvec_jit(s, sc, reg_data.scale_factor, n))
+
+            g_free = jax.grad(_energy_free)(scale)
+            g_precomp = jax.grad(_energy_precomp)(scale)
+            g_legacy = jax.grad(_energy_legacy)(scale)
+            grad_atol = 1e-11 * max(1.0, float(jnp.max(jnp.abs(g_free))))
+            np.testing.assert_allclose(np.asarray(g_precomp), np.asarray(g_free), rtol=1e-11, atol=grad_atol)
+            np.testing.assert_allclose(np.asarray(g_legacy), np.asarray(g_free), rtol=1e-11, atol=grad_atol)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
+def test_extreme_rho_float32_stencils_and_grad_do_not_overflow(reg_type):
+    """Regression: extreme adaptive rho (scale > 1e19) never overflows float32 stencils."""
+    n = 6
+    # dx == 1.0 keeps scale_factor == 1.0 so R @ s stays within float32 range
+    # while naive scale * scale (~1e43) overflows float32 max (3.4e38).
+    bbox_f32 = (-2.5, 2.5, -2.5, 2.5)
+    u_np = np.linspace(0.0, 1.0, n * n, dtype=np.float64)
+    # Non-linear source ensures non-vanishing 1st-order differences and 2nd-order
+    # curvatures right at the peak-scale (exp(50)) corner.
+    s_np = np.sin(np.arange(n * n, dtype=np.float64) * 1.3 + 0.4)
+    rho_val = 50.0
+
+    with jax.experimental.enable_x64(False):
+        big = jnp.asarray(1e25, dtype=jnp.float32)
+        assert bool(jnp.isinf(big * big))
+        gm2 = geom_mean2(big, big)
+        gm3 = geom_mean3(big, big, big)
+        assert bool(jnp.isfinite(gm2)) and bool(jnp.isfinite(gm3))
+        np.testing.assert_allclose(float(gm2), 1e25, rtol=1e-5)
+        np.testing.assert_allclose(float(gm3), 1e25, rtol=1e-5)
+
+        builder_f32 = FiniteDifferenceRegularization(n, reg_type)
+        u_f32 = jnp.asarray(u_np, dtype=jnp.float32)
+        s_f32 = jnp.asarray(s_np, dtype=jnp.float32)
+        matvec_jit = (
+            _weighted_first_order_matvec_jit
+            if reg_type == "first-order"
+            else _weighted_second_order_matvec_jit
+        )
+
+        def _energy_f32(rho, use_precomp):
+            sc = jnp.exp(rho * (1.0 - u_f32))
+            rd = builder_f32.make_reg_data(*bbox_f32, scale=sc)
+            ew = rd.edge_weights if use_precomp else None
+            return jnp.dot(s_f32, matvec_jit(s_f32, rd.scale, rd.scale_factor, n, edge_weights=ew))
+
+        rho_f32 = jnp.asarray(rho_val, dtype=jnp.float32)
+        v_pre, g_pre = jax.value_and_grad(_energy_f32)(rho_f32, True)
+        v_leg, g_leg = jax.value_and_grad(_energy_f32)(rho_f32, False)
+        assert bool(jnp.isfinite(v_pre)) and bool(jnp.isfinite(g_pre))
+        assert bool(jnp.isfinite(v_leg)) and bool(jnp.isfinite(g_leg))
+
+    with jax.experimental.enable_x64(True):
+        builder_f64 = FiniteDifferenceRegularization(n, reg_type)
+        bbox_f64 = tuple(jnp.asarray(v, dtype=jnp.float64) for v in bbox_f32)
+        u_f64 = jnp.asarray(u_np, dtype=jnp.float64)
+        s_f64 = jnp.asarray(s_np, dtype=jnp.float64)
+
+        def _energy_f64(rho):
+            sc = jnp.exp(rho * (1.0 - u_f64))
+            return jnp.dot(s_f64, builder_f64.matvec_free(s_f64, *bbox_f64, scale=sc))
+
+        v_ref, g_ref = jax.value_and_grad(_energy_f64)(jnp.asarray(rho_val, dtype=jnp.float64))
+
+    np.testing.assert_allclose(float(v_pre), float(v_ref), rtol=1e-4, atol=0.0)
+    np.testing.assert_allclose(float(v_leg), float(v_ref), rtol=1e-4, atol=0.0)
+    np.testing.assert_allclose(float(g_pre), float(g_ref), rtol=1e-4, atol=0.0)
+    np.testing.assert_allclose(float(g_leg), float(g_ref), rtol=1e-4, atol=0.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("nsub", [1, 2])
+@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+def test_compute_data_diagonal_consistent_across_nsub_and_stencil_paths(nsub, interpolation):
+    """compute_data_diagonal matches exact diag(S^T diag(w) S) across all stencil paths."""
+    with jax.experimental.enable_x64():
+        image, noise, psf, dpix, mask, phys, bbox = _make_lens_scene(
+            n_src=8, interpolation=interpolation,
+        )
+        cfg = SimulatorConfig(
+            dpix=dpix,
+            npix=image.shape[0],
+            psf_kernel=psf.astype(np.float64),
+            nsub=nsub,
+            mask=mask,
+        )
+        sim = PixelizedLensOperator(phys, cfg)
+        bbox64 = tuple(jnp.asarray(v, dtype=jnp.float64) for v in bbox)
+        op_data = sim.precompute_operator_data(*bbox64)
+        noise_1d = jnp.asarray(noise[~mask], dtype=jnp.float64)
+        noise_weights = sim._effective_noise_weights(noise_1d)
+
+        # Build the exact native render matrix S (n_render x n_source).
+        eye = jnp.eye(sim.n_source_pixels, dtype=jnp.float64)
+        S = jax.vmap(
+            lambda col: render_source_permuted(col, op_data.w_perm, op_data.i_perm),
+            in_axes=1,
+            out_axes=1,
+        )(eye)
+        expected = jnp.sum((S ** 2) * noise_weights[:, None], axis=0)
+
+        d_perm = sim.compute_data_diagonal(op_data, noise_weights)
+        d_groups = sim.compute_data_diagonal(
+            op_data._replace(w_perm=None, i_perm=None), noise_weights,
+        )
+        d_parents = sim.compute_data_diagonal(
+            op_data._replace(w_perm=None, i_perm=None, render_subpixel_groups=None),
+            noise_weights,
+        )
+
+        np.testing.assert_allclose(np.asarray(d_perm), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_groups), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_parents), np.asarray(expected), rtol=1e-12, atol=1e-12)
+
+        # Verify jit and vmap compatibility on both permuted and fallback paths.
+        op_parents_only = op_data._replace(
+            w_perm=None, i_perm=None, render_subpixel_groups=None,
+        )
+        d_perm_jit = jax.jit(sim.compute_data_diagonal)(op_data, noise_weights)
+        d_parents_jit = jax.jit(sim.compute_data_diagonal)(op_parents_only, noise_weights)
+        np.testing.assert_allclose(np.asarray(d_perm_jit), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_parents_jit), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        nw_batch = jnp.stack([noise_weights, 2.0 * noise_weights])
+        d_batch = jax.jit(jax.vmap(lambda nw: sim.compute_data_diagonal(op_data, nw)))(nw_batch)
+        d_batch_fb = jax.jit(
+            jax.vmap(lambda nw: sim.compute_data_diagonal(op_parents_only, nw))
+        )(nw_batch)
+        np.testing.assert_allclose(np.asarray(d_batch[0]), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_batch[1]), np.asarray(2.0 * expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_batch_fb[0]), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(d_batch_fb[1]), np.asarray(2.0 * expected), rtol=1e-12, atol=1e-12)
+
+        if nsub > 1:
+            # Confirm the scene genuinely has duplicate in-bounds source indices per render pixel.
+            i_np = np.asarray(op_data.i_perm)
+            w_np = np.asarray(op_data.w_perm)
+            has_duplicate = any(
+                len(row_idx) > len(set(row_idx.tolist()))
+                for row_idx in (
+                    row[(row < sim.n_source_pixels) & (w_row != 0.0)]
+                    for row, w_row in zip(i_np, w_np)
+                )
+            )
+            assert has_duplicate
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_src,block_size", [(8, 4), (7, 4)])
+def test_build_data_blocks_uniform_and_ragged_respect_support_mask(monkeypatch, n_src, block_size):
+    """Both uniform and ragged build_data_blocks exclude rays with support=False."""
+    image, noise, psf, dpix, mask, phys, _ = _make_lens_scene(
+        n_src=n_src, interpolation="cubic_hermite",
+    )
+    cfg = SimulatorConfig(dpix=dpix, npix=image.shape[0], psf_kernel=psf, nsub=1, mask=mask)
+    sim = PixelizedLensOperator(phys, cfg)
+    noise_1d = jnp.asarray(noise[~mask], dtype=jnp.float32)
+    # Small bbox ensures many rays fall outside cubic_hermite support while interior rays remain inside.
+    small_bbox = (-0.25, 0.25, -0.25, 0.25)
+
+    ref_blocks, ref_pixels = sim.build_data_blocks(noise_1d, *small_bbox, block_size=block_size)
+
+    orig_mapping = pix_op_mod.lens_mapping_operator_from
+    saw_unsupported = False
+
+    def _perturbed_mapping(*args, **kwargs):
+        nonlocal saw_unsupported
+        weights, indices, support = orig_mapping(*args, **kwargs)
+        saw_unsupported = bool(jnp.any(~support)) and bool(jnp.any(support))
+        # Inject large weights onto unsupported rays; the support mask must drop them completely.
+        bad_weights = jnp.where(support[:, None], weights, jnp.asarray(10.0, dtype=weights.dtype))
+        return bad_weights, indices, support
+
+    monkeypatch.setattr(pix_op_mod, "lens_mapping_operator_from", _perturbed_mapping)
+    masked_blocks, masked_pixels = sim.build_data_blocks(noise_1d, *small_bbox, block_size=block_size)
+    assert saw_unsupported
+
+    if n_src % block_size == 0:
+        np.testing.assert_array_equal(np.asarray(masked_pixels), np.asarray(ref_pixels))
+        np.testing.assert_allclose(np.asarray(masked_blocks), np.asarray(ref_blocks), rtol=1e-5, atol=1e-5)
+    else:
+        assert isinstance(masked_blocks, list) and isinstance(ref_blocks, list)
+        assert len(masked_blocks) == len(ref_blocks)
+        for b_got, b_ref, p_got, p_ref in zip(masked_blocks, ref_blocks, masked_pixels, ref_pixels):
+            np.testing.assert_array_equal(np.asarray(p_got), np.asarray(p_ref))
+            np.testing.assert_allclose(np.asarray(b_got), np.asarray(b_ref), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.unit
+def test_build_data_blocks_ragged_hermite_zero_weight_knot_matches_dense_reference():
+    """Ragged build_data_blocks matches exact principal blocks with Hermite zero-weight knots."""
+    with jax.experimental.enable_x64():
+        n_src = 7
+        block_size = 4
+        npix = 13
+        dpix = 0.1
+        psf = np.zeros((3, 3), dtype=np.float64)
+        psf[1, 1] = 1.0
+        mask = np.zeros((npix, npix), dtype=bool)
+        noise = np.full((npix, npix), 0.05, dtype=np.float64)
+
+        src = PixelizedSourceModel(
+            n=n_src,
+            log_lambda_reg=ParamU("log_lambda_reg", -2.0),
+            regularization_type="first-order",
+            interpolation="cubic_hermite",
+        )
+        # Zero deflection aligns native pixel centers (multiples of 0.1) directly with
+        # source-grid knots on [-0.3, 0.3] (spacing 0.1), producing exact zero-weight
+        # Catmull-Rom knots (support=True, w==0) alongside out-of-support rays.
+        phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
+        cfg = SimulatorConfig(dpix=dpix, npix=npix, psf_kernel=psf, nsub=1, mask=mask)
+        sim = PixelizedLensOperator(phys, cfg)
+        bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.3, 0.3, -0.3, 0.3))
+        noise_1d = jnp.asarray(noise[~mask], dtype=jnp.float64)
+        noise_weights = sim._effective_noise_weights(noise_1d)
+
+        x, y = sim._render_native_coords
+        bx, by = sim.phys_model.deflection(x=x, y=y)
+        w, idx, sup = lens_mapping_operator_from(
+            jnp.stack([bx.ravel(), by.ravel()], axis=1),
+            *bbox,
+            n_src,
+            interpolation="cubic_hermite",
+        )
+        # Confirm scene has supported rays with exact zero-weight knots AND unsupported rays.
+        assert bool(jnp.any(~sup))
+        assert bool(jnp.any(sup[:, None] & (w == 0.0)))
+
+        # Build exact full Gram G_ref = sum_{p: sup[p]} nw[p] * (w_p outer w_p).
+        n_pix = n_src * n_src
+        S_native = jnp.zeros((w.shape[0], n_pix), dtype=jnp.float64)
+        rows_ar = jnp.repeat(jnp.arange(w.shape[0], dtype=jnp.int32), w.shape[1])
+        S_native = S_native.at[rows_ar, idx.ravel()].add(
+            jnp.where(sup[:, None], w, 0.0).ravel()
+        )
+        G_ref = S_native.T @ (S_native * noise_weights[:, None])
+
+        blocks, pixels = sim.build_data_blocks(
+            noise_1d, *bbox, block_size=block_size, noise_weights=noise_weights,
+        )
+        assert isinstance(blocks, list) and isinstance(pixels, list)
+        for blk, pix in zip(blocks, pixels):
+            expected_blk = G_ref[jnp.ix_(pix, pix)]
+            np.testing.assert_allclose(np.asarray(blk), np.asarray(expected_blk), rtol=1e-12, atol=1e-12)

@@ -93,9 +93,17 @@ def make_likelihood(
 
     
     if evidence_floor is not None:
+        if isinstance(evidence_floor, bool) or getattr(evidence_floor, "dtype", None) == jnp.bool_:
+            raise ValueError("evidence_floor must be finite")
         evidence_floor = float(evidence_floor)
         if not isfinite(evidence_floor):
             raise ValueError("evidence_floor must be finite")
+        validator = getattr(likelihood_obj, "_validate_evidence_floor", None)
+        if validator is None:
+            raise ValueError(
+                "evidence_floor requires source-only second-order SLQ"
+            )
+        validator(evidence_floor)
 
     @jit
     def loglike_fn(theta):

@@ -109,7 +109,7 @@ def _model(model_type, image, noise, psf, rho, shift, *, interpolation="bilinear
     physical = PhysicalModel(lens_mass=[mass], source_light=[source])
     model = model_type(image, noise, psf, np.float64(0.2), physical, **kwargs)
     if isinstance(model, PixelizedImageProbModelOperator):
-        model.pcg_rtol = 1e-13
+        model.pcg_rtol = 1e-9
     return model
 
 
@@ -157,8 +157,8 @@ def test_masked_adapt_image_matches_independent_inversion(interpolation):
             np.testing.assert_allclose(diagnostics.chi2, chi2, rtol=1e-7)
             np.testing.assert_allclose(model.evaluate().log_evidence, result.log_evidence)
             forward_image, forward_source = model.forward_model(return_source=True)
-            np.testing.assert_allclose(forward_image, result.model_image, rtol=1e-10, atol=1e-11)
-            np.testing.assert_allclose(forward_source, result.source_pixels, rtol=1e-10, atol=1e-11)
+            np.testing.assert_allclose(forward_image, result.model_image, rtol=1e-10)
+            np.testing.assert_allclose(forward_source, result.source_pixels, rtol=1e-10)
             if model_type is PixelizedImageProbModel:
                 np.testing.assert_allclose(result.log_evidence, dense_score, rtol=1e-7)
 
@@ -468,3 +468,305 @@ def test_adapt_image_uses_mixed_fit_precision(model_type):
         np.testing.assert_allclose(diagnostics.regularization_scale.ravel(), scale, rtol=1e-9)
         tolerance = 2e-10 if model_type is PixelizedImageProbModel else 2e-7
         np.testing.assert_allclose(result.source_pixels, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.unit
+def test_operator_small_grid_uses_single_block_and_larger_uses_gmg():
+    image, noise, _, mask, psf = _fixture()
+    bbox = (-0.49, 0.49, -0.49, 0.49)
+
+    def build(n, **kwargs):
+        source = PixelizedSourceModel(
+            n=n, log_lambda_reg=float(np.log(0.7)), regularization_type="first-order",
+        )
+        phys = PhysicalModel(
+            lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
+            source_light=[source],
+        )
+        return PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            0.2,
+            phys,
+            mask=mask,
+            fixed_source_bbox=bbox,
+            **kwargs,
+        )
+
+    for n in (3, 5, 6):
+        m = build(n)
+        assert m.preconditioner_type == "gmg"
+        assert m._use_gmg is False
+        assert m._gmg_hierarchy is None
+        assert m._needs_blocks is True
+        res = m.evaluate()
+        assert bool(res.solver_info.converged) and np.isfinite(float(res.log_evidence))
+
+    # Explicit small block_size that splits the grid keeps GMG active.
+    m_split = build(5, block_size=3)
+    assert m_split.preconditioner_type == "gmg"
+    assert m_split._use_gmg is True
+    assert m_split._gmg_hierarchy is not None
+
+    # Larger grids (> 6) use GMG under default preconditioner_type="gmg".
+    m_large = build(8)
+    assert m_large.preconditioner_type == "gmg"
+    assert m_large._use_gmg is True
+    assert m_large._gmg_hierarchy is not None
+
+    m_blk = build(8, preconditioner_type="block")
+    assert m_blk.preconditioner_type == "block"
+    assert m_blk._use_gmg is False
+    assert m_blk._gmg_hierarchy is None
+
+
+@pytest.mark.unit
+def test_operator_evidence_floor_validation_eager_and_jit_safe():
+    from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import GaussianEllipse
+
+    image, noise, _, mask, psf = _fixture()
+    bbox = (-0.49, 0.49, -0.49, 0.49)
+
+    def build_op(*, reg_type="second-order", evidence_logdet="slq", with_lens=False):
+        log_lam = ParamU("log_lambda_reg", -2.0)
+        log_lam.to_dynamic()
+        source = PixelizedSourceModel(
+            n=8, log_lambda_reg=log_lam, regularization_type=reg_type,
+        )
+        lens_light = []
+        if with_lens:
+            g = GaussianEllipse(
+                flux=1.0, sigma=0.25, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0,
+            )
+            for p in (g.flux, g.sigma, g.e1, g.e2, g.center_x, g.center_y):
+                p.to_static()
+            lens_light = [g]
+        phys = PhysicalModel(
+            lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
+            source_light=[source],
+            lens_light=lens_light,
+        )
+        return PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            0.2,
+            phys,
+            mask=mask,
+            fixed_source_bbox=bbox,
+            evidence_logdet=evidence_logdet,
+        )
+
+    valid_model = build_op()
+    theta = jnp.asarray([-2.0], dtype=jnp.float32)
+
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        jnp.asarray(jnp.nan, dtype=jnp.float32),
+        True,
+        np.asarray([-10.0, -5.0], dtype=np.float32),
+    ):
+        with pytest.raises(ValueError, match="finite"):
+            valid_model.evaluate(theta, evidence_floor=bad)
+
+    for bad_ll in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="finite"):
+            make_likelihood(valid_model, evidence_floor=bad_ll)
+
+    # Traced JAX Array evidence_floor remains JIT-safe.
+    eval_traced = jax.jit(lambda th, fl: valid_model.evaluate(th, evidence_floor=fl))
+    res_traced = eval_traced(theta, jnp.asarray(-1.0e5, dtype=jnp.float32))
+    res_ref = valid_model.evaluate(theta)
+    assert bool(res_traced.solver_info.converged)
+    np.testing.assert_allclose(
+        float(res_traced.log_evidence), float(res_ref.log_evidence), atol=1e-4,
+    )
+
+    # Incompatible models must fail eagerly inside make_likelihood (before any call).
+    dense_src = PixelizedSourceModel(
+        n=4, log_lambda_reg=ParamU("log_lambda_reg", -2.0), regularization_type="second-order",
+    )
+    dense_src.log_lambda_reg.to_dynamic()
+    dense_model = PixelizedImageProbModel(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        0.2,
+        PhysicalModel(
+            lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
+            source_light=[dense_src],
+        ),
+        mask=mask,
+        fixed_source_bbox=bbox,
+    )
+    for incompatible in (
+        dense_model,
+        build_op(evidence_logdet="overlap"),
+        build_op(reg_type="first-order"),
+        build_op(with_lens=True),
+    ):
+        with pytest.raises(ValueError, match="evidence_floor requires source-only second-order SLQ"):
+            make_likelihood(incompatible, evidence_floor=-100.0)
+
+
+@pytest.mark.unit
+def test_operator_joint_block_evidence_with_gmg_reuses_cross_and_lens_block(monkeypatch):
+    from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import GaussianEllipse
+
+    image, noise, _, mask, psf = _fixture()
+    bbox = (-0.49, 0.49, -0.49, 0.49)
+
+    def build(precond_type):
+        log_lam = ParamU("log_lambda_reg", -1.5)
+        log_lam.to_dynamic()
+        source = PixelizedSourceModel(
+            n=8, log_lambda_reg=log_lam, regularization_type="first-order",
+        )
+        lens_light = []
+        for sigma in (0.18, 0.35):
+            g = GaussianEllipse(
+                flux=1.0, sigma=sigma, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0,
+            )
+            for p in (g.flux, g.sigma, g.e1, g.e2, g.center_x, g.center_y):
+                p.to_static()
+            lens_light.append(g)
+        phys = PhysicalModel(
+            lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
+            source_light=[source],
+            lens_light=lens_light,
+        )
+        model = PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            0.2,
+            phys,
+            mask=mask,
+            fixed_source_bbox=bbox,
+            preconditioner_type=precond_type,
+            evidence_logdet="block",
+        )
+        model.pcg_rtol = 1e-7
+        return model
+
+    model_gmg = build("gmg")
+    model_blk = build("block")
+    assert model_gmg._use_gmg is True
+
+    lens_block_calls = []
+    orig_lens_block = model_gmg._build_lens_curvature_block
+
+    def spy_lens_block(*args, **kwargs):
+        lens_block_calls.append(1)
+        return orig_lens_block(*args, **kwargs)
+
+    schur_calls = []
+    schur_adjoint_calls = []
+    in_schur_build = [False]
+    orig_build_schur = model_gmg._build_block_schur_preconditioner
+    orig_adjoint = model_gmg.sim_obj.apply_source_data_adjoint
+
+    def spy_build_schur(*args, **kwargs):
+        cross_arg = args[3] if len(args) > 3 else kwargs.get("cross")
+        lens_block_arg = args[4] if len(args) > 4 else kwargs.get("lens_block")
+        schur_calls.append((cross_arg is not None, lens_block_arg is not None))
+        in_schur_build[0] = True
+        try:
+            return orig_build_schur(*args, **kwargs)
+        finally:
+            in_schur_build[0] = False
+
+    def spy_adjoint(*args, **kwargs):
+        if in_schur_build[0]:
+            schur_adjoint_calls.append(1)
+        return orig_adjoint(*args, **kwargs)
+
+    monkeypatch.setattr(model_gmg, "_build_lens_curvature_block", spy_lens_block)
+    monkeypatch.setattr(model_gmg, "_build_block_schur_preconditioner", spy_build_schur)
+    monkeypatch.setattr(model_gmg.sim_obj, "apply_source_data_adjoint", spy_adjoint)
+
+    theta = jnp.asarray([-1.5], dtype=jnp.float32)
+    res_gmg = model_gmg.evaluate(theta)
+    res_blk = model_blk.evaluate(theta)
+    assert bool(res_gmg.solver_info.converged) and bool(res_blk.solver_info.converged)
+    assert len(lens_block_calls) == 1
+    assert schur_calls == [(False, True), (True, True)]
+    assert len(schur_adjoint_calls) == 1
+    np.testing.assert_allclose(
+        float(res_gmg.log_evidence), float(res_blk.log_evidence), rtol=1e-4, atol=1e-4,
+    )
+
+
+@pytest.mark.unit
+def test_operator_wires_slq_prepare_prior_state_and_single_floor_dispatch(monkeypatch):
+    from TinyLensGpu.ObservationModel.LensImage._slq_logdet import ProbingSLQLogdet
+
+    image, noise, _, mask, psf = _fixture()
+    bbox = (-0.49, 0.49, -0.49, 0.49)
+    log_lam = ParamU("log_lambda_reg", -4.0)
+    log_lam.to_dynamic()
+    source = PixelizedSourceModel(
+        n=7, log_lambda_reg=log_lam, regularization_type="second-order",
+    )
+    phys = PhysicalModel(
+        lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
+        source_light=[source],
+    )
+
+    # 1. Verify prepare_prior_state hook is called and cached when available.
+    seen_prepare = []
+    sentinel = ("prior_state_sentinel", jnp.ones(49, dtype=jnp.float32))
+
+    def fake_prepare_prior_state(self, scale, dtype=None):
+        seen_prepare.append((scale, dtype))
+        return sentinel
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(ProbingSLQLogdet, "prepare_prior_state", fake_prepare_prior_state, raising=False)
+        wired = PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            0.2,
+            phys,
+            mask=mask,
+            fixed_source_bbox=bbox,
+            evidence_logdet="slq",
+            slq_probing_stride=2,
+            slq_lanczos_steps=4,
+        )
+        assert len(seen_prepare) == 1
+        assert seen_prepare[0][0] is None
+        assert seen_prepare[0][1] == jnp.float32
+        assert wired._prepared.slq_prior_diagonal is sentinel
+
+    # 2. Verify single-dispatch evidence_floor value & gradient under vmap(value_and_grad).
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        0.2,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        evidence_logdet="slq",
+        slq_probing_stride=2,
+        slq_lanczos_steps=4,
+    )
+    theta_good = jnp.asarray([-4.0], dtype=jnp.float32)
+    theta_bad = jnp.asarray([25.0], dtype=jnp.float32)
+    val_ref, grad_ref = jax.jit(jax.value_and_grad(model))(theta_good)
+    assert np.isfinite(float(val_ref)) and np.all(np.isfinite(np.asarray(grad_ref)))
+
+    floor = float(val_ref) - 5.0
+    vg_batch = jax.jit(
+        jax.vmap(jax.value_and_grad(lambda th: model(th, evidence_floor=floor)))
+    )
+    vals, grads = vg_batch(jnp.stack([theta_good, theta_bad]))
+    np.testing.assert_allclose(float(vals[0]), float(val_ref), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(grads[0]), np.asarray(grad_ref), rtol=1e-3, atol=1e-3)
+    assert float(vals[1]) == -1.0e10
+    np.testing.assert_array_equal(np.asarray(grads[1]), 0.0)

@@ -37,6 +37,14 @@ from TinyLensGpu.PhysicalModel.LensImage.composite import PhysicalModel
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import (
     is_pixelized_source_model,
 )
+from TinyLensGpu.utils.inversion._reg_stencils import (
+    AdaptiveEdgeWeights,
+    compute_adaptive_edge_weights,
+    first_order_matvec,
+    geom_mean2 as _geom_mean,
+    geom_mean3 as _geom_mean3,
+    second_order_matvec,
+)
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
     RegData,
@@ -190,121 +198,115 @@ def _source_data_adjoint(
 # ==================================================================
 
 
-def _geom_mean(a: Array, b: Array) -> Array:
-    """Geometric mean, clipped away from zero."""
-    return jnp.sqrt(jnp.maximum(a, 1e-30) * jnp.maximum(b, 1e-30))
-
-
-def _geom_mean3(a: Array, b: Array, c: Array) -> Array:
-    """Geometric mean of three arrays."""
-    return jnp.exp(
-        (jnp.log(jnp.maximum(a, 1e-30))
-         + jnp.log(jnp.maximum(b, 1e-30))
-         + jnp.log(jnp.maximum(c, 1e-30))) / 3.0
-    )
-
-
 def _weighted_first_order_matvec_jit(
-    s: Array, scale: Array | None, scale_factor: Array, n: int
+    s: Array,
+    scale: Array | None,
+    scale_factor: Array,
+    n: int,
+    edge_weights: AdaptiveEdgeWeights | None = None,
 ) -> Array:
     """Edge-weighted first-order Laplacian ``R @ s``."""
     s_2d = s.reshape(n, n)
-    scale_2d = scale.reshape(n, n) if scale is not None else None
-
-    out_x = jnp.zeros_like(s_2d)
-    out_y = jnp.zeros_like(s_2d)
-    if n > 1:
-        if scale_2d is None:
-            w_x = jnp.ones((n, n - 1), dtype=s.dtype)
-        else:
-            w_x = _geom_mean(scale_2d[:, :-1], scale_2d[:, 1:])
-        diff_x = s_2d[:, 1:] - s_2d[:, :-1]
-        wdiff_x = w_x * diff_x
-        out_x = out_x.at[:, :-1].add(-wdiff_x)
-        out_x = out_x.at[:, 1:].add(wdiff_x)
-        out_x = out_x.at[:, -1].add(s_2d[:, -1])
-    if n > 1:
-        if scale_2d is None:
-            w_y = jnp.ones((n - 1, n), dtype=s.dtype)
-        else:
-            w_y = _geom_mean(scale_2d[:-1, :], scale_2d[1:, :])
-        diff_y = s_2d[1:, :] - s_2d[:-1, :]
-        wdiff_y = w_y * diff_y
-        out_y = out_y.at[:-1, :].add(-wdiff_y)
-        out_y = out_y.at[1:, :].add(wdiff_y)
-        out_y = out_y.at[-1, :].add(s_2d[-1, :])
-    return (scale_factor * (out_x + out_y)).ravel()
+    if edge_weights is not None:
+        w_x, w_y = edge_weights.w_x, edge_weights.w_y
+    elif scale is not None:
+        ew = compute_adaptive_edge_weights(scale.reshape(n, n), "first-order")
+        w_x, w_y = ew.w_x, ew.w_y
+    else:
+        w_x = w_y = None
+    return first_order_matvec(s_2d, scale_factor, w_x, w_y).ravel()
 
 
 def _weighted_second_order_matvec_jit(
-    s: Array, scale: Array | None, scale_factor: Array, n: int
+    s: Array,
+    scale: Array | None,
+    scale_factor: Array,
+    n: int,
+    edge_weights: AdaptiveEdgeWeights | None = None,
 ) -> Array:
     """Edge-weighted second-order curvature ``R @ s``."""
     s_2d = s.reshape(n, n)
-    scale_2d = scale.reshape(n, n) if scale is not None else None
-
-    out_x = jnp.zeros_like(s_2d)
-    out_y = jnp.zeros_like(s_2d)
-    if n > 1:
-        if scale_2d is None:
-            w_near_x = jnp.ones((n,), dtype=s.dtype)
-        else:
-            w_near_x = _geom_mean(scale_2d[:, -2], scale_2d[:, -1])
-        diff_near_x = s_2d[:, -1] - s_2d[:, -2]
-        out_x = out_x.at[:, -2].add(-w_near_x * diff_near_x)
-        out_x = out_x.at[:, -1].add(w_near_x * diff_near_x)
-    if n > 2:
-        if scale_2d is None:
-            w_x2 = jnp.ones((n, n - 2), dtype=s.dtype)
-        else:
-            w_x2 = _geom_mean3(scale_2d[:, :-2], scale_2d[:, 1:-1], scale_2d[:, 2:])
-        c_x = s_2d[:, :-2] - 2.0 * s_2d[:, 1:-1] + s_2d[:, 2:]
-        wc_x = w_x2 * c_x
-        out_x = out_x.at[:, :-2].add(wc_x)
-        out_x = out_x.at[:, 1:-1].add(-2.0 * wc_x)
-        out_x = out_x.at[:, 2:].add(wc_x)
-    if n > 1:
-        out_x = out_x.at[:, -1].add(s_2d[:, -1])
-
-    if n > 1:
-        if scale_2d is None:
-            w_near_y = jnp.ones((n,), dtype=s.dtype)
-        else:
-            w_near_y = _geom_mean(scale_2d[-2, :], scale_2d[-1, :])
-        diff_near_y = s_2d[-1, :] - s_2d[-2, :]
-        out_y = out_y.at[-2, :].add(-w_near_y * diff_near_y)
-        out_y = out_y.at[-1, :].add(w_near_y * diff_near_y)
-    if n > 2:
-        if scale_2d is None:
-            w_y2 = jnp.ones((n - 2, n), dtype=s.dtype)
-        else:
-            w_y2 = _geom_mean3(scale_2d[:-2, :], scale_2d[1:-1, :], scale_2d[2:, :])
-        c_y = s_2d[:-2, :] - 2.0 * s_2d[1:-1, :] + s_2d[2:, :]
-        wc_y = w_y2 * c_y
-        out_y = out_y.at[:-2, :].add(wc_y)
-        out_y = out_y.at[1:-1, :].add(-2.0 * wc_y)
-        out_y = out_y.at[2:, :].add(wc_y)
-    if n > 1:
-        out_y = out_y.at[-1, :].add(s_2d[-1, :])
-
-    return (scale_factor * (out_x + out_y)).ravel()
+    if edge_weights is not None:
+        w_x2, w_y2, w_x2n, w_y2n = (
+            edge_weights.w_x2,
+            edge_weights.w_y2,
+            edge_weights.w_x2n,
+            edge_weights.w_y2n,
+        )
+    elif scale is not None:
+        ew = compute_adaptive_edge_weights(scale.reshape(n, n), "second-order")
+        w_x2, w_y2, w_x2n, w_y2n = ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n
+    else:
+        w_x2 = w_y2 = w_x2n = w_y2n = None
+    return second_order_matvec(
+        s_2d, scale_factor, w_x2, w_y2, w_x2n, w_y2n,
+    ).ravel()
 
 
 def _source_prior_matvec(s: Array, data: SourceCurvatureData, spec: SourceCurvatureSpec) -> Array:
     """Apply the source prior in the same normal operator as the PSF response."""
-    scale, scale_factor = data.regularization
+    reg = data.regularization
+    scale, scale_factor, edge_weights = reg.scale, reg.scale_factor, reg.edge_weights
     n, reg_type = spec.grid_size, spec.regularization_type
     if reg_type == "zero-order":
         reg_term = scale * s if scale is not None else s
     elif reg_type == "first-order":
-        reg_term = _weighted_first_order_matvec_jit(s, scale, scale_factor, n)
+        reg_term = _weighted_first_order_matvec_jit(
+            s, scale, scale_factor, n, edge_weights=edge_weights,
+        )
     elif reg_type == "second-order":
-        reg_term = _weighted_second_order_matvec_jit(s, scale, scale_factor, n)
+        reg_term = _weighted_second_order_matvec_jit(
+            s, scale, scale_factor, n, edge_weights=edge_weights,
+        )
     else:
         # Unreachable: reg_type is a static arg validated in __init__ to be
         # one of {zero, first, second}-order.  Kept for type-narrowing.
         raise ValueError(f"Unsupported reg_type for operator backend: {reg_type!r}")
     return data.lambda_reg * reg_term
+
+
+def _exact_grouped_data_diagonal(
+    w_rows: Array,
+    i_rows: Array,
+    noise_weights: Array,
+    n_source: int,
+) -> Array:
+    """Compute exact ``diag(S^T diag(noise_weights) S)`` from per-render-pixel rows.
+
+    Each row of ``(w_rows, i_rows)`` stores one native render pixel's linear
+    stencil weights and source indices (with duplicate source indices possible
+    when ``nsub > 1`` merges multiple subpixels). Duplicate source indices
+    within each row are summed before squaring so ``S_{p, j}^2 = (sum w)^2``.
+    """
+    dtype = jnp.result_type(w_rows, noise_weights)
+    if i_rows.shape[0] == 0 or i_rows.shape[1] == 0:
+        return jnp.zeros(n_source, dtype=dtype)
+    w_rows = w_rows.astype(dtype)
+    nw = noise_weights.astype(dtype)
+    valid = (i_rows >= 0) & (i_rows < n_source)
+    w_safe = jnp.where(valid, w_rows, jnp.asarray(0.0, dtype=dtype))
+    i_safe = jnp.where(valid, i_rows, jnp.asarray(n_source, dtype=i_rows.dtype))
+
+    i_sorted, w_sorted = jax.lax.sort_key_val(i_safe, w_safe, dimension=1)
+
+    def _combine(left, right):
+        k_l, v_l = left
+        k_r, v_r = right
+        return k_r, v_r + jnp.where(k_l == k_r, v_l, jnp.asarray(0.0, dtype=dtype))
+
+    _, acc = jax.lax.associative_scan(_combine, (i_sorted, w_sorted), axis=1)
+    is_last = jnp.concatenate(
+        [
+            i_sorted[:, :-1] != i_sorted[:, 1:],
+            jnp.ones((i_sorted.shape[0], 1), dtype=bool),
+        ],
+        axis=1,
+    )
+    run_sum = jnp.where(is_last, acc, jnp.asarray(0.0, dtype=dtype))
+    contrib = ((run_sum * run_sum) * nw[:, None]).ravel()
+    return jnp.zeros(n_source, dtype=dtype).at[i_sorted.ravel()].add(
+        contrib, mode="drop",
+    )
 
 
 # ==================================================================
@@ -650,19 +652,30 @@ class PixelizedLensOperator:
         bounding both the PSF Gram and the interpolation stencil via row-sum
         absolute-weight lumping.
         """
+        n_source = (
+            self.n_source_pixels
+            if isinstance(op_data.n_source, jax.core.Tracer)
+            else int(op_data.n_source)
+        )
         if op_data.w_perm is not None and op_data.i_perm is not None:
             abs_w = jnp.abs(op_data.w_perm)
             row_sum = jnp.sum(abs_w, axis=1, keepdims=True)
             contrib = (abs_w * row_sum * lumped_noise_weights[:, None]).ravel()
-            return jnp.zeros(op_data.n_source, dtype=contrib.dtype).at[
+            return jnp.zeros(n_source, dtype=contrib.dtype).at[
                 op_data.i_perm.ravel()
             ].add(contrib, mode="drop")
-        abs_w = jnp.abs(op_data.weights) / (op_data.nsub * op_data.nsub)
+        nsub = (
+            self.nsub
+            if isinstance(op_data.nsub, jax.core.Tracer)
+            else int(op_data.nsub)
+        )
+        m = nsub * nsub
+        abs_w = jnp.abs(op_data.weights) / m
         parents = op_data.render_parents
         w_sub = lumped_noise_weights if parents is None else lumped_noise_weights[parents]
-        row_sum = jnp.sum(abs_w, axis=1, keepdims=True) * (op_data.nsub * op_data.nsub)
+        row_sum = jnp.sum(abs_w, axis=1, keepdims=True) * m
         contrib = (abs_w * row_sum * w_sub[:, None]).ravel()
-        return jnp.zeros(op_data.n_source, dtype=contrib.dtype).at[
+        return jnp.zeros(n_source, dtype=contrib.dtype).at[
             op_data.indices.ravel()
         ].add(contrib, mode="drop")
 
@@ -671,24 +684,77 @@ class PixelizedLensOperator:
         op_data: LensOperatorData,
         noise_weights: Array,
     ) -> Array:
-        """Compute an equilibration-scale source data diagonal using PSF precision diagonal."""
+        """Compute the exact PSF-diagonal source precision ``diag(S^T diag(w) S)``.
+
+        Consistently sums duplicate source-node weights within each native
+        render pixel before squaring across ``w_perm`` and fallback paths for
+        all ``nsub >= 1``.
+        """
+        n_source = (
+            self.n_source_pixels
+            if isinstance(op_data.n_source, jax.core.Tracer)
+            else int(op_data.n_source)
+        )
         if op_data.w_perm is not None and op_data.i_perm is not None:
-            if op_data.nsub == 1:
-                contrib = ((op_data.w_perm ** 2) * noise_weights[:, None]).ravel()
-            else:
-                abs_w = jnp.abs(op_data.w_perm)
-                row_sum = jnp.sum(abs_w, axis=1, keepdims=True)
-                contrib = (abs_w * row_sum * noise_weights[:, None]).ravel()
-            return jnp.zeros(op_data.n_source, dtype=contrib.dtype).at[
-                op_data.i_perm.ravel()
-            ].add(contrib, mode="drop")
-        w = op_data.weights / (op_data.nsub * op_data.nsub)
-        parents = op_data.render_parents
-        w_sub = noise_weights if parents is None else noise_weights[parents]
-        contrib = ((w ** 2) * w_sub[:, None]).ravel()
-        return jnp.zeros(op_data.n_source, dtype=contrib.dtype).at[
-            op_data.indices.ravel()
-        ].add(contrib, mode="drop")
+            return _exact_grouped_data_diagonal(
+                op_data.w_perm, op_data.i_perm, noise_weights, n_source,
+            )
+        nsub = (
+            self.nsub
+            if isinstance(op_data.nsub, jax.core.Tracer)
+            else int(op_data.nsub)
+        )
+        m = nsub * nsub
+        if nsub == 1 or op_data.render_parents is None:
+            w = op_data.weights if m == 1 else op_data.weights / m
+            return _exact_grouped_data_diagonal(
+                w, op_data.indices, noise_weights, n_source,
+            )
+        if op_data.render_subpixel_groups is not None:
+            n_render = noise_weights.shape[0]
+            w_grouped = (op_data.weights[op_data.render_subpixel_groups] / m).reshape(
+                n_render, -1
+            )
+            i_grouped = op_data.indices[op_data.render_subpixel_groups].reshape(
+                n_render, -1
+            )
+            return _exact_grouped_data_diagonal(
+                w_grouped, i_grouped, noise_weights, n_source,
+            )
+
+        dtype = jnp.result_type(op_data.weights, noise_weights)
+        if op_data.weights.shape[0] == 0 or op_data.weights.shape[1] == 0:
+            return jnp.zeros(n_source, dtype=dtype)
+        nw = noise_weights.astype(dtype)
+        k_width = op_data.weights.shape[1]
+        p_flat = jnp.repeat(op_data.render_parents, k_width)
+        i_flat = op_data.indices.ravel()
+        w_flat = (op_data.weights.astype(dtype) / m).ravel()
+        valid = (i_flat >= 0) & (i_flat < n_source)
+        w_safe = jnp.where(valid, w_flat, jnp.asarray(0.0, dtype=dtype))
+        i_safe = jnp.where(valid, i_flat, jnp.asarray(n_source, dtype=i_flat.dtype))
+
+        p_s, i_s, w_s = jax.lax.sort((p_flat, i_safe, w_safe), num_keys=2)
+
+        def _combine(left, right):
+            pl, il, vl = left
+            pr, ir, vr = right
+            same = (pl == pr) & (il == ir)
+            return pr, ir, vr + jnp.where(same, vl, jnp.asarray(0.0, dtype=dtype))
+
+        _, _, acc = jax.lax.associative_scan(_combine, (p_s, i_s, w_s))
+        is_last = jnp.concatenate(
+            [
+                (p_s[:-1] != p_s[1:]) | (i_s[:-1] != i_s[1:]),
+                jnp.ones((1,), dtype=bool),
+            ],
+            axis=0,
+        )
+        run_sum = jnp.where(is_last, acc, jnp.asarray(0.0, dtype=dtype))
+        contrib = (run_sum * run_sum) * nw[p_s]
+        return jnp.zeros(n_source, dtype=dtype).at[i_s].add(
+            contrib, mode="drop",
+        )
 
     def build_rhs(
         self,
@@ -852,7 +918,11 @@ class PixelizedLensOperator:
             local = -jnp.ones(self.n_source_pixels, dtype=jnp.int32)
             local = local.at[pixels].set(jnp.arange(pixels.size, dtype=jnp.int32))
             neighbors = local[indices]
-            valid = (neighbors[:, :, None] >= 0) & (neighbors[:, None, :] >= 0)
+            valid = (
+                (neighbors[:, :, None] >= 0)
+                & (neighbors[:, None, :] >= 0)
+                & support[:, None, None]
+            )
             rows = jnp.broadcast_to(neighbors[:, :, None], valid.shape)
             cols = jnp.broadcast_to(neighbors[:, None, :], valid.shape)
             values = (

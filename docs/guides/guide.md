@@ -234,7 +234,9 @@ Run the complete example from its own directory so its relative data paths resol
     likelihood after changing a fixed value, parameter mode, observation,
     reference or grid setting.
   - Operator fits default to `preconditioner_type="gmg"` (Galerkin Geometric
-    Multigrid with Cauchy-Schwarz lumped precision bounds) and
+    Multigrid with Cauchy-Schwarz lumped precision bounds, automatically using
+    exact single-block Cholesky on tiny `n <= 6` grids that fit within one
+    `block_size` tile where GMG has no coarse levels) and
     `evidence_logdet="slq"` (2D signed-probing Stochastic Lanczos Quadrature).
     Tiny `n <= 6` grids use the exact square-root determinant lemma. With
     `zero-order` regularization, the determinant is also exact when at most
@@ -250,9 +252,12 @@ Run the complete example from its own directory so its relative data paths resol
     The iterative `zero-order` path uses diagonal preconditioning and
     unsquared Golub-Kahan bidiagonalization. `first-order` and `second-order`
     use Parallel Cyclic Reduction with `O(log n)` elimination levels.
-    Second order pairs adjacent rows and tries Cholesky without jitter. It
-    uses Square-Root Block-QR with matched pivots when the trial fails or the
-    prior dominates enough to make subtracting the log determinants unreliable.
+    Second order pairs adjacent rows and tries Cholesky cyclic reduction without
+    jitter plus an a-posteriori conditioning guard, paired with the exact
+    uniform or Square-Root Block-QR prior determinant (cached when adaptive
+    weights are fixed). It falls back to matched-pivot Square-Root Block-QR
+    whenever cyclic reduction fails, is ill-conditioned for the working dtype,
+    or the prior dominates.
     Both higher-order paths remove the common data and prior precision scale
     before applying the factors and probes. When a prior bound guarantees
     that the preconditioned residual `K` has norm at most one half, Lanczos

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from numbers import Integral
-from typing import Dict, NamedTuple, Optional, Union
+from typing import Any, Dict, NamedTuple, Optional, Union
 
 import caskade as ck
 import jax
@@ -68,6 +68,21 @@ from ._position_likelihood import (
 )
 
 
+_SMALL_GRID_BLOCK_MAX_N = 6
+
+
+def _stop_gradient_inexact(tree):
+    """Detach differentiable JAX leaves without altering static/integer metadata."""
+    return jax.tree.map(
+        lambda x: (
+            jax.lax.stop_gradient(x)
+            if isinstance(x, (Array, jax.core.Tracer)) and jnp.issubdtype(x.dtype, jnp.inexact)
+            else x
+        ),
+        tree,
+    )
+
+
 class _PreparedData(NamedTuple):
     image_adjoint: Array
     noise_weights: Array
@@ -75,7 +90,7 @@ class _PreparedData(NamedTuple):
     regularization: tuple | None = None
     mapping: tuple | None = None
     lumped_noise_weights: Array | None = None
-    slq_prior_diagonal: Array | None = None
+    slq_prior_diagonal: Any = None
 
 
 class _EvaluationDetails(NamedTuple):
@@ -143,8 +158,13 @@ class PixelizedImageProbModelOperator(ck.Module):
         PCG, flat adaptive projected Nesterov, and optional active-set polishing.
     evidence_logdet : {"slq", "overlap", "block"}, optional
         Log-determinant estimator for Bayesian evidence. The default ``"slq"``
-        uses Parallel Cyclic Reduction for first- and second-order
-        regularization, with a square-root Block-QR fallback for second order.
+        uses matched-pivot Parallel Cyclic Reduction for first-order
+        regularization, and row-paired Cholesky Parallel Cyclic Reduction with
+        an a-posteriori conditioning guard (paired with exact uniform or
+        square-root Block-QR prior determinant) for second-order regularization,
+        falling back to matched-pivot square-root Block-QR whenever cyclic
+        reduction fails, is ill-conditioned for the working dtype, or the prior
+        dominates.
         It combines unsquared Golub-Kahan bidiagonalization with 2D
         signed-probing Stochastic Lanczos Quadrature (and an exact
         square-root determinant-lemma evaluation for tiny ``n <= 6`` grids)
@@ -166,8 +186,10 @@ class PixelizedImageProbModelOperator(ck.Module):
     preconditioner_type : {"gmg", "block"}, optional
         Source preconditioner for PCG, PNPG, and Schur-APG. The default
         ``"gmg"`` builds a Galerkin Geometric Multigrid V-cycle preconditioner
-        with Cauchy-Schwarz lumped data bounds. ``"block"`` uses the legacy
-        block-diagonal Cholesky preconditioner.
+        with Cauchy-Schwarz lumped data bounds on larger grids, and
+        automatically uses exact single-block Cholesky on tiny ``n <= 6`` grids
+        that fit within ``block_size`` (where GMG has no coarse levels).
+        ``"block"`` always uses the block-diagonal Cholesky preconditioner.
     slq_probing_stride : int or None, optional
         2D sublattice stride ``p`` for ``evidence_logdet="slq"``. ``None``
         uses 6 for first-order regularization and 4 for other orders, yielding
@@ -281,8 +303,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.evidence_block_size = int(evidence_block_size)
         self.preconditioner_type = preconditioner_type
         self.slq_seed = int(slq_seed)
-        self._needs_blocks = (preconditioner_type == "block") or (evidence_logdet == "block")
-        self._needs_lumped_diag = (preconditioner_type == "gmg") or (evidence_logdet == "slq")
         self.solver_type = solver_type
         self.lens_light_regularization = validate_lens_light_regularization(
             lens_light_regularization
@@ -342,6 +362,17 @@ class PixelizedImageProbModelOperator(ck.Module):
 
         # Block-diagonal preconditioner settings
         self.block_size = int(block_size)
+        # On tiny grids (n <= 6) that fit in one block, GMG has no coarse
+        # levels and degenerates to a diagonal data approximation; exact
+        # single-block Cholesky captures all native off-diagonal couplings and
+        # improves PCG accuracy and repeatability without changing the public
+        # preconditioner_type setting.
+        self._use_gmg = (
+            self.preconditioner_type == "gmg"
+            and source_n > min(self.block_size, _SMALL_GRID_BLOCK_MAX_N)
+        )
+        self._needs_blocks = (not self._use_gmg) or (evidence_logdet == "block")
+        self._needs_lumped_diag = self._use_gmg or (evidence_logdet == "slq")
 
         # PCG settings
         self.pcg_max_iter = 400
@@ -374,7 +405,7 @@ class PixelizedImageProbModelOperator(ck.Module):
 
         self._gmg_hierarchy = (
             StaticGMGHierarchy(source_n, self.reg_type)
-            if self.preconditioner_type == "gmg"
+            if self._use_gmg
             else None
         )
         self._overlap_logdet = None
@@ -453,7 +484,22 @@ class PixelizedImageProbModelOperator(ck.Module):
                 regularization is not None or self._adapt_brightness is None
             ):
                 scale = None if regularization is None else regularization[0].scale
-                slq_prior_diagonal = self._slq_logdet.prepare_prior_diagonal(scale)
+                if hasattr(self._slq_logdet, "prepare_prior_state"):
+                    dtype_inputs = [self.noise_1d]
+                    if mapping is not None and mapping[3] is not None:
+                        dtype_inputs.append(mapping[3])
+                    if bbox is not None:
+                        dtype_inputs.append(bbox[0])
+                    if scale is not None:
+                        dtype_inputs.append(scale)
+                    if self.source_model.log_lambda_reg.value is not None:
+                        dtype_inputs.append(jnp.asarray(self.source_model.log_lambda_reg.value))
+                    prior_dtype = jnp.result_type(*dtype_inputs)
+                    slq_prior_diagonal = self._slq_logdet.prepare_prior_state(
+                        scale, dtype=prior_dtype,
+                    )
+                else:
+                    slq_prior_diagonal = self._slq_logdet.prepare_prior_diagonal(scale)
             object.__setattr__(
                 self, "_prepared",
                 _PreparedData(
@@ -657,27 +703,42 @@ class PixelizedImageProbModelOperator(ck.Module):
         )(block_chols)
         return FastBlockDiagPreconditioner(block_chols, block_linvs, block_masks)
 
-    def _build_block_schur_preconditioner(
-        self, source_preconditioner,
-        source_data: SourceCurvatureData, lens_matrix: Array,
-    ) -> tuple[BlockSchurPreconditioner, Array]:
-        """Build a 1-solve SPD Block-Schur preconditioner and physical cross block."""
+    def _build_lens_curvature_block(
+        self, source_data: SourceCurvatureData, lens_matrix: Array,
+    ) -> Array:
+        """Build the regularized dense lens-light curvature block."""
         noise_var = source_data.noise_variance
-
-        def cross_column(_, lens_column):
-            column = self.sim_obj.apply_source_data_adjoint(
-                lens_column / noise_var, source_data,
-            )
-            return None, column
-
-        _, cross_columns = jax.lax.scan(
-            cross_column, None, lens_matrix.T,
-        )
-        cross = cross_columns.T
         lens_block = lens_matrix.T @ (lens_matrix / noise_var[:, None])
-        lens_block = lens_block + self.lens_light_regularization * jnp.eye(
+        return lens_block + self.lens_light_regularization * jnp.eye(
             self.n_lens_light, dtype=lens_matrix.dtype,
         )
+
+    def _build_block_schur_preconditioner(
+        self,
+        source_preconditioner,
+        source_data: SourceCurvatureData,
+        lens_matrix: Array,
+        cross: Array | None = None,
+        lens_block: Array | None = None,
+    ) -> tuple[BlockSchurPreconditioner, Array]:
+        """Build a 1-solve SPD Block-Schur preconditioner and physical cross block."""
+        if cross is None:
+            noise_var = source_data.noise_variance
+
+            def cross_column(_, lens_column):
+                column = self.sim_obj.apply_source_data_adjoint(
+                    lens_column / noise_var, source_data,
+                )
+                return None, column
+
+            _, cross_columns = jax.lax.scan(
+                cross_column, None, lens_matrix.T,
+            )
+            cross = cross_columns.T
+        if lens_block is None:
+            lens_block = self._build_lens_curvature_block(
+                source_data, lens_matrix,
+            )
         inverse_cross = jax.vmap(
             lambda column: apply_preconditioner(source_preconditioner, column),
             in_axes=1, out_axes=1,
@@ -780,11 +841,13 @@ class PixelizedImageProbModelOperator(ck.Module):
     ) -> tuple[Array, PCGInfo | PNPGInfo | SchurAPGInfo]:
         """Solve for joint MAP linear parameters with the configured solver.
 
-        ``preconditioner`` may be a dense Cholesky factor (legacy) or a
-        block-diagonal ``(block_chols, block_masks)`` tuple. It is used by PCG
-        and still built for constrained solvers because PNPG uses its
-        diagonal for equilibration. Explicit Block evidence reuses its
-        determinant.
+        ``preconditioner`` may be a :class:`GMGPreconditioner`,
+        :class:`FastBlockDiagPreconditioner`, :class:`BlockSchurPreconditioner`,
+        a legacy block-diagonal ``(block_chols, block_masks)`` tuple, or a
+        dense Cholesky factor. PCG uses it directly; PNPG uses its diagonal for
+        equilibration and its PCG warm-start; Schur-APG uses it for masked
+        Block-Schur PCG and equilibration. Explicit Block evidence reuses its
+        block-Cholesky determinant.
 
         Returns ``(linear_params, solver_info)``. For constrained solvers, all
         returned linear parameters are projected to be non-negative.
@@ -951,8 +1014,12 @@ class PixelizedImageProbModelOperator(ck.Module):
             return jnp.isfinite(upper) & (upper < floor)
 
         return _proposal_cond(
-            check_residual, certify, lambda inputs: inputs[-1],
-            (source, source_operator, source_rhs, prior, fit_with_norm, jnp.asarray(floor), coarse_low),
+            check_residual,
+            certify,
+            lambda inputs: inputs[-1],
+            _stop_gradient_inexact(
+                (source, source_operator, source_rhs, prior, fit_with_norm, jnp.asarray(floor), coarse_low)
+            ),
         )
 
     def _evaluate(
@@ -991,7 +1058,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 op_data, self._prepared.lumped_noise_weights,
             )
 
-        if self.preconditioner_type == "gmg":
+        if self._use_gmg:
             n_grid = self.sim_obj.source_n
             scale_2d = None if scale is None else scale.reshape(n_grid, n_grid)
             d_diag = self.sim_obj.compute_data_diagonal(
@@ -1021,12 +1088,18 @@ class PixelizedImageProbModelOperator(ck.Module):
                 op_data=op_data,
             )
 
+        lens_block = None
         if self.has_lens_light:
             lens_matrix = self.sim_obj.build_lens_light_matrix()
+            lens_block = self._build_lens_curvature_block(
+                source_operator.data, lens_matrix,
+            )
             preconditioner, cross = self._build_block_schur_preconditioner(
                 source_preconditioner,
                 source_operator.data,
                 lens_matrix,
+                None,
+                lens_block,
             )
         else:
             preconditioner = source_preconditioner
@@ -1049,103 +1122,137 @@ class PixelizedImageProbModelOperator(ck.Module):
 
         log_evidence = evidence_valid = schur_solved = None
         if compute_evidence:
-            certified_low = None
             e_d = 0.5 * jnp.sum(((self.data_1d - model) / self.noise_1d) ** 2)
             e_s = 0.5 * jnp.dot(
                 source, self.reg_builder.matvec_free(source, *bbox, scale=scale)
             )
-            log_evidence = -e_d - lambda_reg * e_s
-            if self.evidence_logdet == "block":
-                if self.has_lens_light:
-                    if self.preconditioner_type == "block":
-                        logdet_p = self._logdet_block_schur(preconditioner)
-                    else:
-                        blk_schur, _ = self._build_block_schur_preconditioner(
-                            self._wrap_block_preconditioner(block_chols, block_masks),
-                            source_operator.data,
-                            lens_matrix,
-                        )
-                        logdet_p = self._logdet_block_schur(blk_schur)
-                else:
-                    logdet_p = self.sim_obj.logdet_block_diag(block_chols)
-                if logdet_h is None:
-                    logdet_h = self._regularization_logdet(bbox, scale, reg_blocks)
-                log_evidence = (
-                    log_evidence - 0.5 * logdet_p
-                    + 0.5 * n_source * log_lambda + 0.5 * logdet_h
-                )
-            elif self.evidence_logdet == "overlap":
-                ratio = self._overlap_logdet(op_data, bbox, reg_data, lambda_reg)
-                if lens is not None:
-                    schur_logdet, schur_solved = self._logdet_lens_schur(
-                        source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
-                    )
-                    ratio = ratio + schur_logdet
-                log_evidence = log_evidence - 0.5 * ratio
-            else:
-                term_inputs = (source_operator, op_data, bbox, reg_data, lambda_reg, d_lfull, log_lambda)
+            fit_score = -e_d - lambda_reg * e_s
+            position_penalty = (
+                self._position_likelihood_penalty_jax()
+                if include_position and self._has_pos_penalty
+                else None
+            )
 
-                def source_logdet(inputs):
-                    return self._slq_logdet(
-                        *inputs[:-1], prior_diagonal=self._prepared.slq_prior_diagonal,
+            if evidence_floor is not None:
+                term_inputs = (
+                    source_operator, op_data, bbox, reg_data, lambda_reg, d_lfull, log_lambda,
+                )
+                certified_low = self._below_evidence_floor(
+                    source, source_operator, source_rhs, d_lfull, fit_score, evidence_floor,
+                )
+                dtype_terms = [
+                    fit_score, jnp.asarray(2.0 * jnp.pi), self.logdet_C,
+                    d_lfull, lambda_reg, log_lambda, bbox[0],
+                ]
+                if position_penalty is not None:
+                    dtype_terms.append(position_penalty)
+                score_dtype = jnp.result_type(*dtype_terms)
+
+                def score_unpruned(packed):
+                    inputs, base_fit, converged, pos_penalty = packed
+                    ratio = self._slq_logdet(
+                        *inputs[:-1],
+                        prior_diagonal=self._prepared.slq_prior_diagonal,
                         log_lambda=inputs[-1],
                     )
+                    score = (
+                        base_fit
+                        - 0.5 * ratio
+                        - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
+                        - 0.5 * self.logdet_C
+                    )
+                    valid = converged & jnp.isfinite(score)
+                    pen = jnp.full_like(score, -1.0e10)
+                    if pos_penalty is not None:
+                        score = score + pos_penalty
+                        valid = valid & jnp.isfinite(score)
+                        primary_pen = pen + pos_penalty
+                        pen = jnp.where(
+                            ~converged & jnp.isfinite(primary_pen),
+                            primary_pen, pen,
+                        )
+                    return penalize_invalid_evidence(score, valid, pen).astype(score_dtype)
 
-                if evidence_floor is None:
-                    ratio = source_logdet(term_inputs)
+                # Single dispatch: certified low proposals skip SLQ and yield
+                # a constant penalty with zero derivative, while unpruned
+                # proposals evaluate SLQ and keep standard invalid-evidence AD.
+                log_evidence = _proposal_cond(
+                    certified_low,
+                    lambda _: jnp.full((), -1.0e10, dtype=score_dtype),
+                    score_unpruned,
+                    (term_inputs, fit_score, solver_info.converged, position_penalty),
+                )
+                evidence_valid = solver_info.converged & jnp.isfinite(log_evidence) & ~certified_low
+            else:
+                log_evidence = fit_score
+                if self.evidence_logdet == "block":
+                    if self.has_lens_light:
+                        if not self._use_gmg:
+                            logdet_p = self._logdet_block_schur(preconditioner)
+                        else:
+                            blk_schur, _ = self._build_block_schur_preconditioner(
+                                self._wrap_block_preconditioner(block_chols, block_masks),
+                                source_operator.data,
+                                lens_matrix,
+                                cross,
+                                lens_block,
+                            )
+                            logdet_p = self._logdet_block_schur(blk_schur)
+                    else:
+                        logdet_p = self.sim_obj.logdet_block_diag(block_chols)
+                    if logdet_h is None:
+                        logdet_h = self._regularization_logdet(bbox, scale, reg_blocks)
+                    log_evidence = (
+                        log_evidence - 0.5 * logdet_p
+                        + 0.5 * n_source * log_lambda + 0.5 * logdet_h
+                    )
+                elif self.evidence_logdet == "overlap":
+                    ratio = self._overlap_logdet(op_data, bbox, reg_data, lambda_reg)
+                    if lens is not None:
+                        schur_logdet, schur_solved = self._logdet_lens_schur(
+                            source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
+                        )
+                        ratio = ratio + schur_logdet
+                    log_evidence = log_evidence - 0.5 * ratio
                 else:
-                    certified_low = self._below_evidence_floor(
-                        source, source_operator, source_rhs, d_lfull, log_evidence, evidence_floor,
+                    ratio = self._slq_logdet(
+                        source_operator, op_data, bbox, reg_data, lambda_reg, d_lfull,
+                        prior_diagonal=self._prepared.slq_prior_diagonal,
+                        log_lambda=log_lambda,
                     )
-                    score_dtype = log_evidence.dtype
-                    ratio = _proposal_cond(
-                        certified_low, lambda _: jnp.zeros((), dtype=score_dtype),
-                        source_logdet, term_inputs,
-                    )
-                if lens is not None:
-                    schur_logdet, schur_solved = self._logdet_lens_schur(
-                        source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
-                    )
-                    ratio = ratio + schur_logdet
-                log_evidence = log_evidence - 0.5 * ratio
-            log_evidence = (
-                log_evidence
-                - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
-                - 0.5 * self.logdet_C
-            )
-            if lens is not None:
+                    if lens is not None:
+                        schur_logdet, schur_solved = self._logdet_lens_schur(
+                            source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
+                        )
+                        ratio = ratio + schur_logdet
+                    log_evidence = log_evidence - 0.5 * ratio
                 log_evidence = (
                     log_evidence
-                    - 0.5 * self.lens_light_regularization * jnp.sum(lens**2)
-                    + 0.5 * self.n_lens_light * jnp.log(self.lens_light_regularization)
+                    - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
+                    - 0.5 * self.logdet_C
                 )
-            evidence_valid = solver_info.converged & jnp.isfinite(log_evidence)
-            if schur_solved is not None:
-                evidence_valid = evidence_valid & schur_solved
+                if lens is not None:
+                    log_evidence = (
+                        log_evidence
+                        - 0.5 * self.lens_light_regularization * jnp.sum(lens**2)
+                        + 0.5 * self.n_lens_light * jnp.log(self.lens_light_regularization)
+                    )
+                evidence_valid = solver_info.converged & jnp.isfinite(log_evidence)
+                if schur_solved is not None:
+                    evidence_valid = evidence_valid & schur_solved
 
-            penalty = jnp.full_like(log_evidence, -1.0e10)
-            if include_position and self._has_pos_penalty:
-                position_penalty = self._position_likelihood_penalty_jax()
-                log_evidence = log_evidence + position_penalty
-                evidence_valid = evidence_valid & jnp.isfinite(log_evidence)
-                # Historically the primary failure score also included the
-                # position penalty whenever their sum was finite.
-                primary_penalty = penalty + position_penalty
-                penalty = jnp.where(
-                    ~solver_info.converged & jnp.isfinite(primary_penalty),
-                    primary_penalty, penalty,
-                )
-            if certified_low is None:
+                penalty = jnp.full_like(log_evidence, -1.0e10)
+                if position_penalty is not None:
+                    log_evidence = log_evidence + position_penalty
+                    evidence_valid = evidence_valid & jnp.isfinite(log_evidence)
+                    # Historically the primary failure score also included the
+                    # position penalty whenever their sum was finite.
+                    primary_penalty = penalty + position_penalty
+                    penalty = jnp.where(
+                        ~solver_info.converged & jnp.isfinite(primary_penalty),
+                        primary_penalty, penalty,
+                    )
                 log_evidence = penalize_invalid_evidence(log_evidence, evidence_valid, penalty)
-            else:
-                # A certified low score is a constant penalty. Numerical
-                # failures still use the usual invalid-evidence derivative.
-                log_evidence = _proposal_cond(
-                    certified_low, lambda terms: jnp.full_like(terms[0], -1.0e10),
-                    lambda terms: penalize_invalid_evidence(*terms),
-                    (log_evidence, evidence_valid, penalty),
-                )
-                evidence_valid = evidence_valid & ~certified_low
 
         # Preserve forward_model's failure contract for every reconstruction output.
         source = jnp.where(solver_info.converged, source, jnp.zeros_like(source))
@@ -1174,6 +1281,24 @@ class PixelizedImageProbModelOperator(ck.Module):
         """
         return self._evaluate(compute_evidence=True).log_evidence
 
+    def _validate_evidence_floor(self, evidence_floor: Array | float) -> None:
+        """Validate model compatibility and concrete scalar finiteness for ``evidence_floor``."""
+        if (
+            self.evidence_logdet != "slq"
+            or self.reg_type != "second-order"
+            or self.has_lens_light
+        ):
+            raise ValueError("evidence_floor requires source-only second-order SLQ")
+        if isinstance(evidence_floor, jax.core.Tracer):
+            if evidence_floor.ndim != 0 or evidence_floor.dtype == jnp.bool_:
+                raise ValueError("evidence_floor must be finite")
+            return
+        if isinstance(evidence_floor, bool):
+            raise ValueError("evidence_floor must be finite")
+        floor_arr = np.asarray(evidence_floor)
+        if floor_arr.ndim != 0 or floor_arr.dtype == np.bool_ or not bool(np.isfinite(floor_arr)):
+            raise ValueError("evidence_floor must be finite")
+
     @ck.forward
     def evaluate(self, *, evidence_floor: Array | float | None = None) -> InversionResult:
         """Return evidence, model image, source and solver status from one solve.
@@ -1185,10 +1310,8 @@ class PixelizedImageProbModelOperator(ck.Module):
         Gaussian evidence upper bound is below that floor.
         This method is JIT/vmap compatible and keeps no last-result cache.
         """
-        if evidence_floor is not None and (
-            self.evidence_logdet != "slq" or self.reg_type != "second-order" or self.has_lens_light
-        ):
-            raise ValueError("evidence_floor requires source-only second-order SLQ")
+        if evidence_floor is not None:
+            self._validate_evidence_floor(evidence_floor)
         return self._evaluate(
             compute_evidence=True, include_position=True, evidence_floor=evidence_floor,
         )

@@ -25,19 +25,28 @@ from TinyLensGpu.PhysicalModel import (
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light.pixelized_source import (
     PixelizedSourceModel,
 )
+import TinyLensGpu.utils.cg_solver as cg_solver_mod
 from TinyLensGpu.utils.cg_solver import (
     BlockSchurPreconditioner,
     MaskedBlockSchurPreconditioner,
     MaskedPreconditioner,
+    SourceBlockDiagPreconditioner,
     apply_preconditioner,
     build_masked_preconditioner,
     pcg_solve,
+    preconditioner_diagonal,
+    prepare_schur_factor_inverse,
     _equilibration_diagonal,
 )
 from TinyLensGpu.utils.curvature_operator import CurvatureOperator
+from TinyLensGpu.utils.gmg_preconditioner import (
+    StaticGMGHierarchy,
+    build_gmg_preconditioner,
+)
 from TinyLensGpu.utils.schur_apg_solver import (
     SchurAPGInfo,
     _diag_energy_gap,
+    _masked_pcg_solve,
     _schur_initial_lens_free_qr,
     schur_apg_nnls_solve,
     schur_apg_nnls_solve_with_implicit_grad,
@@ -165,6 +174,362 @@ def test_build_masked_preconditioner_falls_back_for_dense():
     free = jnp.array([1.0, 0.0, 1.0, 1.0])
     masked = build_masked_preconditioner(L, free)
     assert isinstance(masked, MaskedPreconditioner)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("x64", [False, True])
+@pytest.mark.parametrize("partial_source", [False, True])
+def test_masked_block_schur_inv_cross_matches_two_solve(x64, partial_source):
+    """Single-solve fast path matches 2-solve path across dtypes, masks, jit/vmap, and AD."""
+    with jax.experimental.enable_x64(x64):
+        dtype = jnp.float64 if x64 else jnp.float32
+        rtol = 1e-11 if x64 else 2e-4
+        atol = 1e-12 if x64 else 2e-5
+        A, precond_nocache, ns = _make_block_schur_system(
+            collinear_lens=True, dtype=dtype,
+        )
+        n = A.shape[0]
+        inv_cross = jax.vmap(
+            lambda col: cg_solver_mod.apply_source_preconditioner(
+                precond_nocache.source_chols, precond_nocache.source_masks, col,
+            ),
+            in_axes=1,
+            out_axes=1,
+        )(precond_nocache.cross)
+        precond_cached = precond_nocache._replace(inv_cross=inv_cross)
+
+        if partial_source:
+            free_s = jnp.array([1, 0, 1, 1] * 3, dtype=dtype)
+        else:
+            free_s = jnp.ones(ns, dtype=dtype)
+        free_l = jnp.array([1, 0, 1, 0, 1, 1], dtype=dtype)
+        free = jnp.concatenate([free_s, free_l])
+
+        masked_ref = build_masked_preconditioner(precond_nocache, free, use_exact_schur=True)
+        masked_dyn = build_masked_preconditioner(precond_cached, free, use_exact_schur=True)
+        assert masked_dyn.inv_cross is not None
+        assert masked_ref.inv_cross is None
+
+        candidates = [masked_dyn]
+        if not partial_source:
+            masked_static = build_masked_preconditioner(
+                precond_cached, free, use_exact_schur=True, source_all_free=True,
+            )
+            assert masked_static.free_s is None
+            candidates.append(masked_static)
+
+        rhs = jnp.linspace(-1.5, 2.3, n, dtype=dtype)
+        rhs_batch = jnp.stack([rhs, -0.7 * rhs + 0.3], axis=0)
+        weights = jnp.linspace(0.5, 1.5, n, dtype=dtype)
+
+        ref_out = apply_preconditioner(masked_ref, rhs)
+        ref_diag = _equilibration_diagonal(masked_ref, n)
+        ref_grad = jax.jit(jax.grad(lambda r: jnp.dot(weights, apply_preconditioner(masked_ref, r))))(rhs)
+
+        for cand in candidates:
+            # Eager, jit, and vmap parity
+            np.testing.assert_allclose(apply_preconditioner(cand, rhs), ref_out, rtol=rtol, atol=atol)
+            jit_out = jax.jit(lambda r: apply_preconditioner(cand, r))(rhs)
+            np.testing.assert_allclose(jit_out, ref_out, rtol=rtol, atol=atol)
+            vmap_out = jax.jit(jax.vmap(lambda r: apply_preconditioner(cand, r)))(rhs_batch)
+            ref_vmap = jax.vmap(lambda r: apply_preconditioner(masked_ref, r))(rhs_batch)
+            np.testing.assert_allclose(vmap_out, ref_vmap, rtol=rtol, atol=atol)
+
+            # Equilibration diagonal parity
+            np.testing.assert_allclose(_equilibration_diagonal(cand, n), ref_diag, rtol=rtol, atol=atol)
+
+            # Reverse-mode AD parity (including through lax.cond)
+            cand_grad = jax.jit(jax.grad(lambda r: jnp.dot(weights, apply_preconditioner(cand, r))))(rhs)
+            np.testing.assert_allclose(cand_grad, ref_grad, rtol=rtol, atol=atol)
+
+
+def _make_gmg_block_schur_system(n_grid: int = 6, n_lens: int = 4, dtype=jnp.float32):
+    """Build an SPD joint arrowhead system with a real GMG source preconditioner."""
+    rng = np.random.default_rng(13)
+    ns = n_grid * n_grid
+    d_2d = jnp.asarray(rng.uniform(1.0, 10.0, size=(n_grid, n_grid)), dtype=dtype)
+    lam = jnp.asarray(0.2, dtype=dtype)
+    span = jnp.asarray(1.2, dtype=dtype)
+    hier = StaticGMGHierarchy(n_grid, "first-order")
+    gmg = build_gmg_preconditioner(hier, d_2d, lam, span)
+
+    # Assemble exact SPD source matrix B_gmg^{-1} and slightly perturbed operator A_ss
+    eye_s = jnp.eye(ns, dtype=dtype)
+    gmg_inv = jax.vmap(lambda e: cg_solver_mod.apply_gmg(gmg, e))(eye_s)
+    gmg_inv = 0.5 * (gmg_inv + gmg_inv.T)
+    B = jnp.linalg.inv(gmg_inv)
+    B = 0.5 * (B + B.T)
+    tridiag = 0.03 * (jnp.eye(ns, k=1, dtype=dtype) + jnp.eye(ns, k=-1, dtype=dtype))
+    A_ss = B + tridiag + 0.1 * eye_s
+
+    C = jnp.asarray(0.2 * rng.normal(size=(ns, n_lens)), dtype=dtype)
+    inv_cross = jax.vmap(lambda col: cg_solver_mod.apply_gmg(gmg, col), in_axes=1, out_axes=1)(C)
+    cross_curv = C.T @ inv_cross
+    ml = rng.normal(size=(n_lens, n_lens))
+    L_raw = jnp.asarray(ml.T @ ml + 3.0 * np.eye(n_lens), dtype=dtype)
+    L = L_raw + 1.5 * cross_curv + 0.5 * jnp.eye(n_lens, dtype=dtype)
+
+    A = jnp.block([[A_ss, C], [C.T, L]])
+    S = 0.5 * ((L - cross_curv) + (L - cross_curv).T)
+    schur_chol = jnp.linalg.cholesky(S)
+
+    precond_cached = BlockSchurPreconditioner(
+        source_chols=gmg,
+        source_masks=None,
+        cross=C,
+        schur_chol=schur_chol,
+        inv_cross=inv_cross,
+        schur_linv=prepare_schur_factor_inverse(schur_chol),
+    )
+    precond_nocache = precond_cached._replace(inv_cross=None)
+    return A, precond_cached, precond_nocache, ns
+
+
+@pytest.mark.unit
+def test_masked_block_schur_and_masked_pcg_gmg_call_counts(monkeypatch):
+    """Verify exact GMG call counts for single-solve fast path, cold start, and equilibration."""
+    A, precond_cached, precond_nocache, ns = _make_gmg_block_schur_system(
+        n_grid=6, n_lens=4, dtype=jnp.float32,
+    )
+    n = A.shape[0]
+    n_lens = n - ns
+    op = _dense_operator(A)
+
+    calls = [0]
+    orig_apply_gmg = cg_solver_mod.apply_gmg
+
+    def counted_apply_gmg(gmg, rhs):
+        # Count per-lane invocations regardless of whether vmap unbatches or batches callbacks.
+        def _count(val):
+            calls[0] += int(np.asarray(val).size)
+
+        jax.debug.callback(_count, rhs[0])
+        return orig_apply_gmg(gmg, rhs)
+
+    monkeypatch.setattr(cg_solver_mod, "apply_gmg", counted_apply_gmg)
+
+    def run_and_count(fn, *args):
+        calls[0] = 0
+        out = fn(*args)
+        jax.tree_util.tree_map(
+            lambda x: x.block_until_ready() if hasattr(x, "block_until_ready") else x,
+            out,
+        )
+        if hasattr(jax, "effects_barrier"):
+            jax.effects_barrier()
+        return out, calls[0]
+
+    free_all_s = jnp.concatenate([
+        jnp.ones(ns, dtype=jnp.float32),
+        jnp.array([1.0, 0.0, 1.0, 1.0], dtype=jnp.float32),
+    ])
+    free_part_s = free_all_s.at[0].set(0.0).at[5].set(0.0)
+    rhs = jnp.linspace(-1.0, 2.0, n, dtype=jnp.float32)
+
+    # (a) Direct apply_preconditioner call counts under JIT
+    apply_jit = jax.jit(apply_preconditioner)
+    m_dyn = build_masked_preconditioner(precond_cached, free_all_s, use_exact_schur=True)
+    m_static = build_masked_preconditioner(
+        precond_cached, free_all_s, use_exact_schur=True, source_all_free=True,
+    )
+    m_part = build_masked_preconditioner(precond_cached, free_part_s, use_exact_schur=True)
+    m_nocache = build_masked_preconditioner(precond_nocache, free_all_s, use_exact_schur=True)
+
+    _, c_dyn = run_and_count(apply_jit, m_dyn, rhs)
+    _, c_static = run_and_count(apply_jit, m_static, rhs)
+    _, c_part = run_and_count(apply_jit, m_part, rhs)
+    _, c_nocache = run_and_count(apply_jit, m_nocache, rhs)
+    assert c_dyn == 1
+    assert c_static == 1
+    assert c_part == 2
+    assert c_nocache == 2
+
+    # (c) _equilibration_diagonal invokes GMG 0x with inv_cross vs n_lens times without
+    eq_jit = jax.jit(lambda m: _equilibration_diagonal(m, n))
+    eq_cached, c_eq_cached = run_and_count(eq_jit, m_dyn)
+    eq_static, c_eq_static = run_and_count(eq_jit, m_static)
+    eq_nocache, c_eq_nocache = run_and_count(eq_jit, m_nocache)
+    assert c_eq_cached == 0
+    assert c_eq_static == 0
+    assert c_eq_nocache == n_lens
+    np.testing.assert_allclose(eq_cached, eq_nocache, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(eq_static, eq_nocache, rtol=1e-5, atol=1e-5)
+
+    # (b) _masked_pcg_solve: 1x per PCG iter when free_s == 1, plus cold-start savings
+    inv_sqrt = jax.lax.rsqrt(preconditioner_diagonal(precond_cached, n))
+    rtol = jnp.asarray(1e-5, dtype=jnp.float32)
+
+    @jax.jit
+    def solve_warm_cached(x0_val):
+        return _masked_pcg_solve(
+            op, rhs, precond_cached, free_all_s, x0_val, inv_sqrt,
+            max_iter=50, rtol=rtol, comp_rtol=jnp.asarray(1e-3, dtype=jnp.float32),
+            source_all_free=True,
+        )
+
+    @jax.jit
+    def solve_warm_nocache(x0_val):
+        return _masked_pcg_solve(
+            op, rhs, precond_nocache, free_all_s, x0_val, inv_sqrt,
+            max_iter=50, rtol=rtol, comp_rtol=jnp.asarray(1e-3, dtype=jnp.float32),
+            source_all_free=True,
+        )
+
+    @jax.jit
+    def solve_cold_none():
+        return _masked_pcg_solve(
+            op, rhs, precond_cached, free_all_s, None, inv_sqrt,
+            max_iter=50, rtol=rtol, comp_rtol=jnp.asarray(1e-3, dtype=jnp.float32),
+            source_all_free=True,
+        )
+
+    warm_x0 = jnp.ones(n, dtype=jnp.float32) * 0.1
+    zero_x0 = jnp.zeros(n, dtype=jnp.float32)
+
+    (x_wc, k_wc, conv_wc, _, mv_wc, pr_wc), c_wc = run_and_count(solve_warm_cached, warm_x0)
+    (x_wn, k_wn, conv_wn, _, _, pr_wn), c_wn = run_and_count(solve_warm_nocache, warm_x0)
+    (x_cz, k_cz, conv_cz, _, mv_cz, pr_cz), c_cz = run_and_count(solve_warm_cached, zero_x0)
+    (x_cn, k_cn, conv_cn, _, mv_cn, pr_cn), c_cn = run_and_count(solve_cold_none)
+
+    assert bool(conv_wc) and bool(conv_wn) and bool(conv_cz) and bool(conv_cn)
+    assert int(k_wc) >= 1 and int(k_cz) >= 1
+    # Warm start: 1 GMG call per preconditioner application (k + 2), vs 2x without inv_cross
+    assert int(pr_wc) == int(k_wc) + 2
+    assert int(mv_wc) == int(k_wc) + 1
+    assert c_wc == int(pr_wc)
+    assert c_wn == 2 * int(pr_wn)
+    # Cold start (both runtime zero x0 and static x0=None): skips z_b solve & Ax0 matvec
+    assert int(pr_cz) == int(k_cz) + 1
+    assert int(mv_cz) == int(k_cz)
+    assert c_cz == int(k_cz) + 1
+    assert int(pr_cn) == int(k_cn) + 1
+    assert int(mv_cn) == int(k_cn)
+    assert c_cn == int(k_cn) + 1
+    np.testing.assert_allclose(x_wc, x_wn, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(x_cz, x_cn, rtol=1e-6, atol=1e-6)
+
+    # Batched vmap with source_all_free=True also uses 1x GMG per vectorized iter (vs 2x without inv_cross)
+    rhs_batch = jnp.stack([rhs, 1.5 * rhs, 0.5 * rhs + 0.2], axis=0)
+    batch_size = rhs_batch.shape[0]
+    vmap_solve = jax.jit(jax.vmap(
+        lambda b_i: _masked_pcg_solve(
+            op, b_i, precond_cached, free_all_s, None, inv_sqrt,
+            max_iter=50, rtol=rtol, source_all_free=True,
+        )
+    ))
+    vmap_solve_nocache = jax.jit(jax.vmap(
+        lambda b_i: _masked_pcg_solve(
+            op, b_i, precond_nocache, free_all_s, None, inv_sqrt,
+            max_iter=50, rtol=rtol, source_all_free=True,
+        )
+    ))
+    (_, _, conv_v, _, _, pr_v), c_v = run_and_count(vmap_solve, rhs_batch)
+    (_, _, conv_vn, _, _, pr_vn), c_vn = run_and_count(vmap_solve_nocache, rhs_batch)
+    assert bool(jnp.all(conv_v)) and bool(jnp.all(conv_vn))
+    assert c_v == batch_size * int(jnp.max(pr_v))
+    assert c_vn == 2 * batch_size * int(jnp.max(pr_vn))
+
+    # End-to-end Schur-APG Stage 1 short-circuit (strictly positive interior solution):
+    # Stage 0 invokes GMG 1x + Stage 1 invokes GMG info.n_precond times (1x per PCG iter).
+    x_pos = jnp.concatenate([
+        jnp.linspace(0.5, 2.0, ns, dtype=jnp.float32),
+        jnp.array([1.2, 0.0, 0.8, 1.5], dtype=jnp.float32),
+    ])
+    dual_pos = jnp.where(x_pos == 0.0, 2.0, 0.0)
+    b_pos = A @ x_pos - dual_pos
+    try:
+        (sol_pos, info_pos), c_pos = run_and_count(
+            schur_apg_nnls_solve, op, b_pos, precond_cached, None, 200, 1e-3,
+        )
+        assert bool(info_pos.converged) and not bool(info_pos.failed)
+        assert c_pos == 1 + int(info_pos.n_precond)
+        np.testing.assert_allclose(sol_pos, x_pos, rtol=5e-3, atol=5e-3)
+
+        # Verify implicit-grad backward pass with GMG + inv_cross (x0=None cold start)
+        cot = jnp.linspace(-0.5, 1.0, n, dtype=jnp.float32)
+
+        def loss_gmg(rhs_in):
+            x_out, _ = schur_apg_nnls_solve_with_implicit_grad(
+                op, rhs_in, precond_cached, max_iter=200, rtol=1e-5, backward_pcg_rtol=1e-6,
+            )
+            return jnp.dot(cot, x_out)
+
+        g_actual = jax.jit(jax.grad(loss_gmg))(b_pos)
+        free_idx = jnp.where(x_pos > 0.0)[0]
+        g_expected = jnp.zeros(n, dtype=jnp.float32).at[free_idx].set(
+            jnp.linalg.solve(A[free_idx][:, free_idx], cot[free_idx])
+        )
+        assert bool(jnp.all(jnp.isfinite(g_actual)))
+        np.testing.assert_allclose(g_actual, g_expected, rtol=5e-3, atol=5e-4)
+    finally:
+        schur_apg_nnls_solve.clear_cache()
+
+
+@pytest.mark.unit
+def test_cg_solver_exports_and_source_block_diag_preconditioner():
+    """Verify public exports and unified SourceBlockDiagPreconditioner dispatch."""
+    assert "prepare_schur_factor_inverse" in cg_solver_mod.__all__
+    assert "SourceBlockDiagPreconditioner" in cg_solver_mod.__all__
+
+    # Stacked blocks
+    c0 = jnp.array([[2.0, 0.0], [0.3, 1.5]], dtype=jnp.float32)
+    c1 = jnp.array([[1.2, 0.0], [-0.2, 1.7]], dtype=jnp.float32)
+    chols_stacked = jnp.stack([c0, c1], axis=0)
+    masks_stacked = jnp.array([[0, 1], [2, 3]], dtype=jnp.int32)
+    rhs = jnp.array([0.4, -0.8, 1.1, 0.2], dtype=jnp.float32)
+
+    sbd_stacked = SourceBlockDiagPreconditioner(chols_stacked, masks_stacked)
+    legacy_stacked = (chols_stacked, masks_stacked)
+    np.testing.assert_allclose(
+        apply_preconditioner(sbd_stacked, rhs),
+        apply_preconditioner(legacy_stacked, rhs),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        preconditioner_diagonal(sbd_stacked, 4),
+        preconditioner_diagonal(legacy_stacked, 4),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    # Ragged blocks
+    chols_ragged = [c0, jnp.array([[1.4]], dtype=jnp.float32)]
+    masks_ragged = [jnp.array([0, 1], dtype=jnp.int32), jnp.array([2], dtype=jnp.int32)]
+    rhs_rag = rhs[:3]
+    sbd_ragged = SourceBlockDiagPreconditioner(chols_ragged, masks_ragged)
+    legacy_ragged = (chols_ragged, masks_ragged)
+    np.testing.assert_allclose(
+        apply_preconditioner(sbd_ragged, rhs_rag),
+        apply_preconditioner(legacy_ragged, rhs_rag),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        preconditioner_diagonal(sbd_ragged, 3),
+        preconditioner_diagonal(legacy_ragged, 3),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    # BlockSchurPreconditioner accepts SourceBlockDiagPreconditioner via source_masks=None
+    cross = jnp.array([[0.1], [-0.05], [0.02], [0.04]], dtype=jnp.float32)
+    schur_chol = jnp.array([[1.5]], dtype=jnp.float32)
+    bs_legacy = BlockSchurPreconditioner(chols_stacked, masks_stacked, cross, schur_chol)
+    bs_wrapped = BlockSchurPreconditioner(sbd_stacked, None, cross, schur_chol)
+    rhs5 = jnp.array([0.4, -0.8, 1.1, 0.2, -0.5], dtype=jnp.float32)
+    np.testing.assert_allclose(
+        apply_preconditioner(bs_wrapped, rhs5),
+        apply_preconditioner(bs_legacy, rhs5),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        preconditioner_diagonal(bs_wrapped, 5),
+        preconditioner_diagonal(bs_legacy, 5),
+        rtol=1e-6,
+        atol=1e-6,
+    )
 
 
 # ------------------------------------------------------------------

@@ -21,6 +21,17 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from TinyLensGpu.utils.inversion._reg_stencils import (
+    AdaptiveEdgeWeights,
+    compute_adaptive_edge_weights,
+    first_order_diag,
+    first_order_matvec,
+    geom_mean2,
+    geom_mean3,
+    second_order_diag,
+    second_order_matvec,
+)
+
 VALID_REGULARIZATION_TYPES: frozenset[str] = frozenset({
     "zero-order", "first-order", "second-order",
 })
@@ -154,12 +165,15 @@ class RegData(NamedTuple):
     regularisation with a single physical scaling factor ``scale_factor``
     (since the source grid and bbox are square, ``dx == dy``).
     ``scale`` is the per-pixel adaptive factor from which edge
-    weights are derived as geometric means.
+    weights are derived as geometric means; ``edge_weights`` optionally holds
+    those precomputed edge weights so iterative matvecs avoid repeated
+    ``log``/``exp`` evaluations.
 
     Only finite-difference types are supported.
     """
     scale: "jax.Array | None"  # (Ns,) per-pixel adaptive scale; None = uniform
     scale_factor: "jax.Array"  # scalar physical scaling factor (1/dx^2 or 1/dx^4)
+    edge_weights: "AdaptiveEdgeWeights | None" = None
 
 
 class FiniteDifferenceRegularization:
@@ -255,25 +269,13 @@ class FiniteDifferenceRegularization:
 
     @staticmethod
     def _geom_mean(a: "jax.Array", b: "jax.Array") -> "jax.Array":
-        """Geometric mean, computed in log-space to avoid float32 overflow.
-
-        ``sqrt(a*b)`` overflows when ``a*b`` exceeds the float32 max even if
-        both ``a`` and ``b`` are individually representable; the log-space
-        form ``exp(0.5*(log a + log b))`` is stable.  Inputs are clipped away
-        from zero to keep ``log`` finite.
-        """
-        return jnp.exp(
-            0.5 * (jnp.log(jnp.maximum(a, 1e-30)) + jnp.log(jnp.maximum(b, 1e-30)))
-        )
+        """Geometric mean, computed in log-space to avoid float32 overflow."""
+        return geom_mean2(a, b)
 
     @staticmethod
     def _geom_mean3(a: "jax.Array", b: "jax.Array", c: "jax.Array") -> "jax.Array":
-        """Geometric mean of three arrays."""
-        return jnp.exp(
-            (jnp.log(jnp.maximum(a, 1e-30))
-             + jnp.log(jnp.maximum(b, 1e-30))
-             + jnp.log(jnp.maximum(c, 1e-30))) / 3.0
-        )
+        """Geometric mean of three arrays, computed in log-space."""
+        return geom_mean3(a, b, c)
 
     def _edge_weights_first_order(
         self, scale_2d: "jax.Array | None"
@@ -287,9 +289,8 @@ class FiniteDifferenceRegularization:
             w_x = jnp.ones((self.n, max(self.n - 1, 1)), dtype=jnp.float32)
             w_y = jnp.ones((max(self.n - 1, 1), self.n), dtype=jnp.float32)
             return w_x, w_y
-        w_x = self._geom_mean(scale_2d[:, :-1], scale_2d[:, 1:])
-        w_y = self._geom_mean(scale_2d[:-1, :], scale_2d[1:, :])
-        return w_x, w_y
+        ew = compute_adaptive_edge_weights(scale_2d, "first-order")
+        return ew.w_x, ew.w_y
 
     def _edge_weights_second_order(
         self, scale_2d: "jax.Array | None"
@@ -308,15 +309,10 @@ class FiniteDifferenceRegularization:
             w_x2_near = jnp.ones((self.n,), dtype=jnp.float32)
             w_y2_near = jnp.ones((self.n,), dtype=jnp.float32)
             return w_x2, w_y2, w_x2_near, w_y2_near
-        w_x2 = self._geom_mean3(
-            scale_2d[:, :-2], scale_2d[:, 1:-1], scale_2d[:, 2:]
-        )
-        w_y2 = self._geom_mean3(
-            scale_2d[:-2, :], scale_2d[1:-1, :], scale_2d[2:, :]
-        )
-        w_x2_near = self._geom_mean(scale_2d[:, -2], scale_2d[:, -1])
-        w_y2_near = self._geom_mean(scale_2d[-2, :], scale_2d[-1, :])
-        return w_x2, w_y2, w_x2_near, w_y2_near
+        ew = compute_adaptive_edge_weights(scale_2d, "second-order")
+        w_x2 = ew.w_x2 if ew.w_x2 is not None else jnp.ones((self.n, 0), dtype=scale_2d.dtype)
+        w_y2 = ew.w_y2 if ew.w_y2 is not None else jnp.ones((0, self.n), dtype=scale_2d.dtype)
+        return w_x2, w_y2, ew.w_x2n, ew.w_y2n
 
     def _weighted_first_order_matvec(
         self,
@@ -326,25 +322,8 @@ class FiniteDifferenceRegularization:
     ) -> "jax.Array":
         """Matrix-free ``R @ s`` for edge-weighted first-order regularisation."""
         s_2d = s.reshape(self.n, self.n)
-        w_x, w_y = self._edge_weights_first_order(scale_2d)
-
-        out_x = jnp.zeros_like(s_2d)
-        out_y = jnp.zeros_like(s_2d)
-        if self.n > 1:
-            diff_x = s_2d[:, 1:] - s_2d[:, :-1]
-            wdiff_x = w_x * diff_x
-            out_x = out_x.at[:, :-1].add(-wdiff_x)
-            out_x = out_x.at[:, 1:].add(wdiff_x)
-            # boundary zero-order fallback on last column
-            out_x = out_x.at[:, -1].add(s_2d[:, -1])
-        if self.n > 1:
-            diff_y = s_2d[1:, :] - s_2d[:-1, :]
-            wdiff_y = w_y * diff_y
-            out_y = out_y.at[:-1, :].add(-wdiff_y)
-            out_y = out_y.at[1:, :].add(wdiff_y)
-            # boundary zero-order fallback on last row
-            out_y = out_y.at[-1, :].add(s_2d[-1, :])
-        return (scale_factor * (out_x + out_y)).ravel()
+        ew = compute_adaptive_edge_weights(scale_2d, "first-order")
+        return first_order_matvec(s_2d, scale_factor, ew.w_x, ew.w_y).ravel()
 
     def _weighted_second_order_matvec(
         self,
@@ -354,38 +333,10 @@ class FiniteDifferenceRegularization:
     ) -> "jax.Array":
         """Matrix-free ``R @ s`` for edge-weighted second-order regularisation."""
         s_2d = s.reshape(self.n, self.n)
-        w_x2, w_y2, w_x2_near, w_y2_near = self._edge_weights_second_order(scale_2d)
-
-        out_x = jnp.zeros_like(s_2d)
-        out_y = jnp.zeros_like(s_2d)
-        if self.n > 1:
-            # near-boundary first-gradient fallback (always present for n>=2)
-            diff_near_x = s_2d[:, -1] - s_2d[:, -2]
-            out_x = out_x.at[:, -2].add(-w_x2_near * diff_near_x)
-            out_x = out_x.at[:, -1].add(w_x2_near * diff_near_x)
-        if self.n > 2:
-            # full curvature rows
-            c_x = s_2d[:, :-2] - 2.0 * s_2d[:, 1:-1] + s_2d[:, 2:]
-            wc_x = w_x2 * c_x
-            out_x = out_x.at[:, :-2].add(wc_x)
-            out_x = out_x.at[:, 1:-1].add(-2.0 * wc_x)
-            out_x = out_x.at[:, 2:].add(wc_x)
-        if self.n > 1:
-            diff_near_y = s_2d[-1, :] - s_2d[-2, :]
-            out_y = out_y.at[-2, :].add(-w_y2_near * diff_near_y)
-            out_y = out_y.at[-1, :].add(w_y2_near * diff_near_y)
-        if self.n > 2:
-            c_y = s_2d[:-2, :] - 2.0 * s_2d[1:-1, :] + s_2d[2:, :]
-            wc_y = w_y2 * c_y
-            out_y = out_y.at[:-2, :].add(wc_y)
-            out_y = out_y.at[1:-1, :].add(-2.0 * wc_y)
-            out_y = out_y.at[2:, :].add(wc_y)
-        # outer boundary zero-order fallback
-        if self.n > 1:
-            out_x = out_x.at[:, -1].add(s_2d[:, -1])
-        if self.n > 1:
-            out_y = out_y.at[-1, :].add(s_2d[-1, :])
-        return (scale_factor * (out_x + out_y)).ravel()
+        ew = compute_adaptive_edge_weights(scale_2d, "second-order")
+        return second_order_matvec(
+            s_2d, scale_factor, ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n,
+        ).ravel()
 
     def _weighted_first_order_dense(
         self, xmin: float, xmax: float, ymin: float, ymax: float,
@@ -497,17 +448,29 @@ class FiniteDifferenceRegularization:
         scale_2d = self._scale_to_2d(scale)
         dx = jnp.diff(values, axis=1)
         dy = jnp.diff(values, axis=0)
+        ew = reg_data.edge_weights
+        if ew is None and scale_2d is not None:
+            ew = compute_adaptive_edge_weights(scale_2d, self.regularization_type)
         if self.regularization_type == "first-order":
-            wx, wy = self._edge_weights_first_order(scale_2d)
-            rows = [jnp.sqrt(wx[..., None]) * dx, jnp.sqrt(wy[..., None]) * dy]
+            if ew is None:
+                rows = [dx, dy]
+            else:
+                rows = [jnp.sqrt(ew.w_x[..., None]) * dx, jnp.sqrt(ew.w_y[..., None]) * dy]
         else:
-            wx, wy, wx_near, wy_near = self._edge_weights_second_order(scale_2d)
-            rows = [
-                jnp.sqrt(wx[:, :self.n - 2, None]) * jnp.diff(dx, axis=1),
-                jnp.sqrt(wy[:self.n - 2, :, None]) * jnp.diff(dy, axis=0),
-                jnp.sqrt(wx_near[:, None]) * dx[:, -1],
-                jnp.sqrt(wy_near[:, None]) * dy[-1, :],
-            ]
+            rows = []
+            if self.n > 2:
+                d2x = jnp.diff(dx, axis=1)
+                d2y = jnp.diff(dy, axis=0)
+                if ew is not None:
+                    d2x = jnp.sqrt(ew.w_x2[..., None]) * d2x
+                    d2y = jnp.sqrt(ew.w_y2[..., None]) * d2y
+                rows.extend((d2x, d2y))
+            near_x = dx[:, -1]
+            near_y = dy[-1, :]
+            if ew is not None:
+                near_x = jnp.sqrt(ew.w_x2n[:, None]) * near_x
+                near_y = jnp.sqrt(ew.w_y2n[:, None]) * near_y
+            rows.extend((near_x, near_y))
         # Each upper boundary has an unweighted difference to zero.
         rows.extend((values[:, -1], values[-1, :]))
         factors = jnp.concatenate([row.reshape(-1, columns.shape[1]) for row in rows])
@@ -1367,51 +1330,13 @@ class FiniteDifferenceRegularization:
 
         scale_factor = self._get_scale(xmin, xmax, ymin, ymax)
         scale_2d = self._scale_to_2d(scale)
-
-        # x/y accumulators are kept separate for clarity but combined with the same
-        # scale_factor because the square grid and square bbox guarantee dx == dy.
-        weight_dtype = (
-            scale_2d.dtype if scale_2d is not None else scale_factor.dtype
-        )
-        diag_x = jnp.zeros((self.n, self.n), dtype=weight_dtype)
-        diag_y = jnp.zeros((self.n, self.n), dtype=weight_dtype)
-
+        ew = compute_adaptive_edge_weights(scale_2d, self.regularization_type)
         if self.regularization_type == "first-order":
-            w_x, w_y = self._edge_weights_first_order(scale_2d)
-            if self.n > 1:
-                # each interior pixel has left and right horizontal edges
-                diag_x = diag_x.at[:, 1:-1].add(w_x[:, :-1] + w_x[:, 1:])
-                diag_x = diag_x.at[:, 0].add(w_x[:, 0])
-                diag_x = diag_x.at[:, -1].add(w_x[:, -1] + 1.0)  # boundary fallback
-            if self.n > 1:
-                diag_y = diag_y.at[1:-1, :].add(w_y[:-1, :] + w_y[1:, :])
-                diag_y = diag_y.at[0, :].add(w_y[0, :])
-                diag_y = diag_y.at[-1, :].add(w_y[-1, :] + 1.0)
-        elif self.regularization_type == "second-order":
-            w_x2, w_y2, w_x2_near, w_y2_near = self._edge_weights_second_order(scale_2d)
-            if self.n > 2:
-                # Curvature stencil [1, -2, 1]: each curvature centre contributes
-                #  1²=1 to the left-wing pixel, (-2)²=4 to the centre pixel,
-                #  and 1²=1 to the right-wing pixel.
-                diag_x = diag_x.at[:, :-2].add(w_x2)            # left wing:  +1
-                diag_x = diag_x.at[:, 1:-1].add(4.0 * w_x2)     # centre:     (-2)²=4
-                diag_x = diag_x.at[:, 2:].add(w_x2)             # right wing: +1
-            if self.n > 1:
-                # near-boundary first-gradient: each of the two pixels gets
-                #  (±1)²·w = 1·w from this edge (the edge contributes w to
-                #  EACH pixel's diagonal, not 2w).
-                diag_x = diag_x.at[:, -2].add(w_x2_near)
-                diag_x = diag_x.at[:, -1].add(w_x2_near + 1.0)  # outer boundary
-            if self.n > 2:
-                diag_y = diag_y.at[:-2, :].add(w_y2)
-                diag_y = diag_y.at[1:-1, :].add(4.0 * w_y2)
-                diag_y = diag_y.at[2:, :].add(w_y2)
-            if self.n > 1:
-                diag_y = diag_y.at[-2, :].add(w_y2_near)
-                diag_y = diag_y.at[-1, :].add(w_y2_near + 1.0)
-
-        diag_2d = scale_factor * (diag_x + diag_y)
-
+            diag_2d = first_order_diag(self.n, scale_factor, ew.w_x, ew.w_y)
+        else:
+            diag_2d = second_order_diag(
+                self.n, scale_factor, ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n,
+            )
         return diag_2d.ravel()
 
     def scaled_off_diagonal_bands(
@@ -1425,16 +1350,25 @@ class FiniteDifferenceRegularization:
         n = self.n
         scale = self._scale_to_2d(reg_data.scale)
         factor = strength * reg_data.scale_factor
+        ew = reg_data.edge_weights
         if reg_type == "first-order":
-            wx, wy = self._edge_weights_first_order(scale)
+            if ew is not None and ew.w_x is not None and ew.w_y is not None:
+                wx, wy = ew.w_x, ew.w_y
+            else:
+                wx, wy = self._edge_weights_first_order(scale)
             return (
                 (1, (-factor * jnp.pad(wx, ((0, 0), (0, 1)))).ravel()),
                 (n, (-factor * jnp.pad(wy, ((0, 1), (0, 0)))).ravel()),
             )
 
-        wx, wy, wx_near, wy_near = self._edge_weights_second_order(scale)
-        # Uniform weights include a dummy curvature row on a two-node axis.
-        wx, wy = wx[:, :n - 2], wy[:n - 2, :]
+        if ew is not None and ew.w_x2n is not None and ew.w_y2n is not None:
+            wx_near, wy_near = ew.w_x2n, ew.w_y2n
+            wx = ew.w_x2 if ew.w_x2 is not None else jnp.ones((n, 0), dtype=wx_near.dtype)
+            wy = ew.w_y2 if ew.w_y2 is not None else jnp.ones((0, n), dtype=wy_near.dtype)
+        else:
+            wx, wy, wx_near, wy_near = self._edge_weights_second_order(scale)
+            # Uniform weights include a dummy curvature row on a two-node axis.
+            wx, wy = wx[:, :n - 2], wy[:n - 2, :]
         x2 = jnp.pad(wx, ((0, 0), (0, 2)))
         y2 = jnp.pad(wy, ((0, 2), (0, 0)))
         x1 = -2.0 * (x2 + jnp.pad(wx, ((0, 0), (1, 1))))
@@ -1452,12 +1386,19 @@ class FiniteDifferenceRegularization:
     ) -> RegData:
         """Return a compact :class:`RegData` tuple for the operator backend.
 
-        Carries the per-pixel adaptive ``scale`` array and the physical spacing
-        factors; the JIT matvec computes edge weights from ``scale`` on the fly.
+        Carries the per-pixel adaptive ``scale`` array, the physical spacing
+        factor, and (for adaptive first/second-order priors) precomputed edge
+        weights so iterative matvecs avoid repeated ``log``/``exp`` evaluations.
         """
         scale = self._check_scale(scale)
         scl = self._get_scale(xmin, xmax, ymin, ymax)
-        return RegData(scale=scale, scale_factor=scl)
+        if scale is not None and self.regularization_type != "zero-order":
+            edge_weights = compute_adaptive_edge_weights(
+                scale.reshape(self.n, self.n), self.regularization_type,
+            )
+        else:
+            edge_weights = None
+        return RegData(scale=scale, scale_factor=scl, edge_weights=edge_weights)
 
     def _build_first_difference_operators(self):
         """Return first-order x/y finite-difference operators on index space.

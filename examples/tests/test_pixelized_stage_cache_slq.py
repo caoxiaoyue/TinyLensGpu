@@ -247,3 +247,138 @@ def test_plot_cached_stage_incomplete_slq_settings_rejected(tmp_path, capsys, fi
     assert calls == {"build": 0, "plot": 0}
     assert not (tmp_path / "stage_m1_model.png").exists()
     assert "saved SLQ settings" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_euclid_cached_m1_replots_with_saved_slq_settings(examples_dir, tmp_path, monkeypatch, capsys):
+    """Euclid M1 accepts SLQ kwargs and re-plots missing cached plots with saved SLQ settings."""
+    import importlib.util
+    from TinyLensGpu.Inference import StagePosterior
+    from TinyLensGpu.example_support import export_source_package
+
+    path = examples_dir / "pix_src_demo_operator" / "pipe" / "euclid_examples" / "pipeline.py"
+    spec = importlib.util.spec_from_file_location("euclid_stage_cache_slq", path)
+    euclid = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(euclid)
+
+    for key, value in dict(
+        OUT_DIR=tmp_path,
+        DATA_DIR=tmp_path,
+        NSRC=3,
+        NSUB=1,
+        NSUB_PIX=1,
+        DPIX=0.08,
+    ).items():
+        monkeypatch.setattr(euclid, key, value)
+    monkeypatch.setattr(euclid, "overlay_critical_and_caustics", lambda **kw: None)
+
+    y, x = np.indices((10, 10))
+    image = (0.04 + 0.25 * np.exp(-((x - 7) ** 2 + (y - 4) ** 2) / 3)).astype(np.float32)
+    noise = np.full_like(image, 0.1)
+    psf = np.array([[0.0, 0.04, 0.0], [0.18, 0.63, 0.05], [0.0, 0.1, 0.0]], dtype=np.float32)
+    mask = x < 2
+    a_names = [
+        "theta_E", "e1_mass", "e2_mass", "center_x_mass", "center_y_mass", "gamma1", "gamma2",
+    ]
+    center = np.asarray([0.17, 0.1, 0.03, 0.02, -0.01, 0.02, -0.01])
+    stage_a = StagePosterior(np.stack([center - 0.001, center, center + 0.001]), np.ones(3), a_names)
+
+    slq_lkl = euclid.build_stage_m1_likelihood(
+        image, noise, psf, mask, stage_a, None, 0.0,
+        evidence_logdet="slq",
+        slq_probing_stride=3,
+        slq_lanczos_steps=8,
+        slq_seed=7,
+    )
+    assert slq_lkl.evidence_logdet == "slq"
+    assert (slq_lkl.slq_probing_stride, slq_lkl.slq_lanczos_steps, slq_lkl.slq_seed) == (3, 8, 7)
+
+    m1_names = [p.name for p in slq_lkl.get_dynamic_params()]
+    m1_point = np.asarray([float(np.asarray(p.value)) for p in slq_lkl.get_dynamic_params()])
+    stage_m1 = StagePosterior(
+        np.tile(m1_point, (3, 1)),
+        np.asarray([0.2, 0.3, 0.5]),
+        m1_names,
+        log_z=-12.0,
+    )
+    medians = stage_m1.medians()
+    s1_package = export_source_package(
+        slq_lkl, medians, m1_names, n=3, record_adapt_image=True,
+    )
+    log_lambda_m1 = float(medians["log_lambda_reg"])
+    s1_package.update(
+        lambda_best=float(np.exp(log_lambda_m1)),
+        log_lambda_best=log_lambda_m1,
+        stage_m1_medians=dict(medians),
+    )
+
+    # Save a historical M1 checkpoint without "objective" so allow_legacy_reference=True
+    # reuses the verified SLQ producer even when the current run requests "overlap".
+    euclid._dump_stage(
+        "m1",
+        stage_m1.samples,
+        stage_m1.weights,
+        stage_m1.param_names,
+        stage_m1.log_z,
+        extra=dict(medians=medians, s1=s1_package),
+        stage=stage_m1,
+        source_interpolation="bilinear",
+    )
+
+    def unexpected_sampler(*args, **kwargs):
+        raise AssertionError("cached Euclid M1 should not re-run Sampler")
+
+    monkeypatch.setattr(euclid, "Sampler", unexpected_sampler)
+
+    plotted = []
+
+    def fake_plot(tag, lkl, meds, names, save_path):
+        plotted.append(
+            (lkl.evidence_logdet, lkl.slq_probing_stride, lkl.slq_lanczos_steps, lkl.slq_seed)
+        )
+        with open(save_path, "wb") as fp:
+            fp.write(b"png")
+
+    monkeypatch.setattr(euclid, "_plot_pix_stage", fake_plot)
+
+    _, _, recovered = euclid.run_stage_m1(
+        image, noise, psf, mask, np.zeros_like(image), stage_a, None, 0.0,
+        evidence_logdet="overlap",
+        skip_done=True,
+    )
+    assert (tmp_path / "stage_m1_model.png").exists()
+    assert plotted == [("slq", 3, 8, 7)]
+    assert recovered["reference_provenance"]["producer_evidence_slq"] == {
+        "probing_stride": 3,
+        "lanczos_steps": 8,
+        "seed": 7,
+    }
+
+    # Corrupted saved SLQ settings must abort re-plotting instead of falling back to defaults.
+    (tmp_path / "stage_m1_model.png").unlink()
+    plotted.clear()
+    bad_s1 = {
+        **s1_package,
+        "reference_provenance": {
+            **s1_package["reference_provenance"],
+            "producer_evidence_slq": {"probing_stride": 3},
+        },
+    }
+    euclid._dump_stage(
+        "m1",
+        stage_m1.samples,
+        stage_m1.weights,
+        stage_m1.param_names,
+        stage_m1.log_z,
+        extra=dict(medians=medians, s1=bad_s1),
+        stage=stage_m1,
+        source_interpolation="bilinear",
+    )
+    euclid.run_stage_m1(
+        image, noise, psf, mask, np.zeros_like(image), stage_a, None, 0.0,
+        evidence_logdet="overlap",
+        skip_done=True,
+    )
+    assert not (tmp_path / "stage_m1_model.png").exists()
+    assert plotted == []
+    assert "saved SLQ settings" in capsys.readouterr().out

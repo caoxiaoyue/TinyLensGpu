@@ -26,6 +26,7 @@ Usage::
 
 from __future__ import annotations
 
+from functools import partial
 import json
 import os
 import time
@@ -65,6 +66,9 @@ from TinyLensGpu.example_support import (
     validate_source_package,
     resolve_source_interpolation,
     resolve_stage_source_interpolation,
+)
+from TinyLensGpu.example_support.pixelized_stage_cache import (
+    plot_cached_pixelized_stage,
 )
 from TinyLensGpu.Inference.build_likelihood import make_likelihood
 from TinyLensGpu.ObservationModel import PointSourceProbModel
@@ -977,6 +981,7 @@ def build_stage_m1_likelihood(
     stage_a: StagePosterior, position_likelihood, log_lambda_fixed: float,
     circular_mask=None,
     *, source_interpolation=None, evidence_logdet="overlap", evidence_block_size=10,
+    **evidence_kwargs,
 ):
     """Build M1: EPL+shear free, source lambda as truncated Gaussian around M0."""
     epl, shear = _epl_mass_from_stage(stage_a)
@@ -1016,6 +1021,7 @@ def build_stage_m1_likelihood(
         evidence_block_size=evidence_block_size,
         source_bbox_padding=SOURCE_BBOX_PADDING,
         **_pnpg_kwargs(),
+        **evidence_kwargs,
     )
 
 
@@ -1037,7 +1043,8 @@ def run_stage_m1(image_data, noise_map, psf_kernel, feature_mask,
     t0 = time.time()
 
     lens_subtracted = image_data - lens_light_model
-    likelihood = build_stage_m1_likelihood(
+    build = partial(
+        build_stage_m1_likelihood,
         lens_subtracted, noise_map, psf_kernel, feature_mask,
         stage_a, position_likelihood, log_lambda_fixed,
         circular_mask=circular_mask,
@@ -1045,6 +1052,7 @@ def run_stage_m1(image_data, noise_map, psf_kernel, feature_mask,
         evidence_logdet=evidence_logdet,
         evidence_block_size=evidence_block_size,
     )
+    likelihood = build()
     sampling = SamplingConfig(
         n_live=300, n_eff=600, vectorized=True, n_batch=100,
         vectorized_chunk_size=vectorized_chunk_size,
@@ -1075,19 +1083,10 @@ def run_stage_m1(image_data, noise_map, psf_kernel, feature_mask,
                     extra={**cached["extra"], "s1": s1_package}, stage=stage,
                     source_interpolation=likelihood.source_model.interpolation,
                 )
-            if not (OUT_DIR / "stage_m1_model.png").exists():
-                producer = s1_package["reference_provenance"]
-                producer_score = producer["producer_evidence_logdet"]
-                producer_tile = producer.get("producer_evidence_block_size") or evidence_block_size
-                plot_likelihood = likelihood
-                if (producer_score, producer_tile) != (likelihood.evidence_logdet, evidence_block_size):
-                    plot_likelihood = build_stage_m1_likelihood(
-                        lens_subtracted, noise_map, psf_kernel, feature_mask,
-                        stage_a, position_likelihood, log_lambda_fixed,
-                        circular_mask=circular_mask, source_interpolation=source_interpolation,
-                        evidence_logdet=producer_score, evidence_block_size=producer_tile,
-                    )
-                _plot_saved_pixel_stage("m1", plot_likelihood, medians, stage.param_names, cached=True)
+            plot_cached_pixelized_stage(
+                _plot_pix_stage, OUT_DIR, "m1", likelihood, medians, stage.param_names,
+                producer=(s1_package, build),
+            )
             return stage, medians, s1_package
 
     stage = run_sampling(likelihood, sampling, tag="stage-M1", sampler_factory=Sampler)
