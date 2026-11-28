@@ -19,15 +19,9 @@ from jax import Array, lax
 from TinyLensGpu.utils.inversion._reg_stencils import (
     AdaptiveEdgeWeights,
     compute_adaptive_edge_weights,
+    make_1d_reg_factor_f64,
     second_order_diag,
 )
-
-try:
-    from TinyLensGpu.utils.inversion._reg_stencils import make_1d_reg_factor_f64
-except ImportError:  # pragma: no cover - fallback until _reg_stencils PR merges
-    from TinyLensGpu.utils.gmg_preconditioner import (
-        _make_1d_reg_factor_f64 as make_1d_reg_factor_f64,
-    )
 
 CR_2ND_ORDER_PIVOT_EPS_FACTOR = 2.0
 CR_2ND_ORDER_CONTRAST_EPS_TOL = 1e-3

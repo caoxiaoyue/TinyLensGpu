@@ -591,7 +591,7 @@ def test_slq_objective_provenance_tracks_slq_settings_and_preconditioner(reg_typ
 
 @pytest.mark.integration
 @pytest.mark.parametrize("reg_type, expected_chunk, expected_stride, expected_steps", [
-    ("first-order", 4, 6, 16), ("second-order", 1, 4, 12), ("zero-order", None, 4, 12),
+    ("first-order", 4, 6, 16), ("second-order", 1, 4, 12), ("zero-order", 4, 4, 12),
 ])
 def test_make_likelihood_defaults_to_bounded_chunks_for_slq_and_allows_override(
     monkeypatch, reg_type, expected_chunk, expected_stride, expected_steps,
@@ -608,9 +608,7 @@ def test_make_likelihood_defaults_to_bounded_chunks_for_slq_and_allows_override(
         fixed_source_bbox=bbox,
         evidence_logdet="slq",
     )
-    if expected_chunk is None:
-        expected_chunk = default_vectorized_chunk_size(model)
-        assert expected_chunk in (4, 16)
+    assert default_vectorized_chunk_size(model) == expected_chunk
     assert model.slq_probing_stride == expected_stride
     assert model._slq_logdet._stride == expected_stride
     assert model.slq_lanczos_steps == expected_steps

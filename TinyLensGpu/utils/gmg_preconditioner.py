@@ -25,17 +25,10 @@ from jax import Array
 from TinyLensGpu.utils.inversion._reg_stencils import (
     build_dense_reg_2d,
     compute_adaptive_edge_weights as _precompute_reg_weights,
-    geom_mean2,
-    geom_mean3,
     make_1d_reg_factor_f64,
     reg_diag_2d as _reg_diag_2d,
     reg_matvec_2d as _reg_matvec_2d,
 )
-
-# Temporary compatibility aliases until _slq_block_factors.py switches to _reg_stencils.py.
-_geom_mean2 = geom_mean2
-_geom_mean3 = geom_mean3
-_make_1d_reg_factor_f64 = make_1d_reg_factor_f64
 
 
 def _make_prolongation_1d_f64(n_fine: int, n_coarse: int, order: int) -> np.ndarray:

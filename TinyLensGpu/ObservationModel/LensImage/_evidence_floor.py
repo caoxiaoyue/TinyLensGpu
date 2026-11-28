@@ -16,33 +16,13 @@ from jax import Array
 from TinyLensGpu.utils.inversion.regularization import RegData
 from ._inversion_score import penalize_invalid_evidence
 
-try:
-    from ._jax_dispatch import (
-        batched_cond,
-        merge_proposal_leaves,
-        proposal_cond,
-        split_proposal_leaves,
-        stop_gradient_inexact,
-    )
-except ImportError:  # pragma: no cover - fallback until _jax_dispatch lands on main
-    from ._slq_logdet import (
-        _batched_cond as batched_cond,
-        _merge_proposal_leaves as merge_proposal_leaves,
-        _proposal_cond as proposal_cond,
-        _split_proposal_leaves as split_proposal_leaves,
-    )
-
-    def stop_gradient_inexact(tree):
-        """Detach differentiable JAX leaves without altering static/integer metadata."""
-        return jax.tree.map(
-            lambda x: (
-                jax.lax.stop_gradient(x)
-                if isinstance(x, (Array, jax.core.Tracer))
-                and jnp.issubdtype(x.dtype, jnp.inexact)
-                else x
-            ),
-            tree,
-        )
+from ._jax_dispatch import (
+    batched_cond,
+    merge_proposal_leaves,
+    proposal_cond,
+    split_proposal_leaves,
+    stop_gradient_inexact,
+)
 
 
 def validate_evidence_floor_model(model) -> None:

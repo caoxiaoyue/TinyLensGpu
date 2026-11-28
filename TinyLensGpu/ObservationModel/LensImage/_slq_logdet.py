@@ -90,12 +90,6 @@ from ._slq_krylov import (
     probing_slq_trace_log,
 )
 
-# Temporary compatibility aliases for callers migrating to ._jax_dispatch.
-_batched_cond = batched_cond
-_batched_switch = batched_switch
-_proposal_cond = proposal_cond
-_proposal_switch = proposal_switch
-
 _UNSET = object()
 
 
