@@ -6,8 +6,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array, lax
 
-_EXACT_SMALL_GRID_MAX_N = 6
-_EXACT_ZERO_ORDER_MAX_DIM = _EXACT_SMALL_GRID_MAX_N**2
+EXACT_SMALL_GRID_MAX_N = 6
+EXACT_ZERO_ORDER_MAX_DIM = EXACT_SMALL_GRID_MAX_N**2
 
 
 def _product_and_roundoff(a: Array, b: Array) -> tuple[Array, Array]:
@@ -25,7 +25,7 @@ def _product_and_roundoff(a: Array, b: Array) -> tuple[Array, Array]:
     return product, roundoff + a_low * b_low
 
 
-def _compress_ill_conditioned_design(design: Array) -> tuple[Array, Array, Array]:
+def compress_ill_conditioned_design(design: Array) -> tuple[Array, Array, Array]:
     """Extract a thin design factor with compensated, complete-pivoting elimination."""
     matrix = lax.stop_gradient(design)
     n_rows, n_columns = matrix.shape
@@ -94,7 +94,8 @@ def _compress_ill_conditioned_design(design: Array) -> tuple[Array, Array, Array
     return stable, rank, q[jnp.argsort(row_order)]
 
 
-def _with_projection_gradient(factor: Array, basis: Array, design: Array) -> Array:
+def with_projection_gradient(factor: Array, basis: Array, design: Array) -> Array:
+    """Attach the projected design tangent to a factor without differentiating pivots."""
     # At the expansion point the columns lie in Q's span. Projecting
     # tangents into that span gives the logdet derivative without
     # differentiating the permutations or the roundoff compensation.
@@ -108,8 +109,8 @@ def _small_design_singular_values(design: Array, whiten) -> Array:
         return singular
 
     def compressed(_):
-        factor, rank, basis = _compress_ill_conditioned_design(design)
-        factor = _with_projection_gradient(factor, basis, design)
+        factor, rank, basis = compress_ill_conditioned_design(design)
+        factor = with_projection_gradient(factor, basis, design)
         values = jnp.linalg.svd(whiten(factor), compute_uv=False)
         return jnp.where(jnp.arange(singular.size) < rank, values, 0.0)
 
@@ -119,7 +120,8 @@ def _small_design_singular_values(design: Array, whiten) -> Array:
     return lax.cond(ambiguous, compressed, lambda _: singular, operand=None)
 
 
-def _exact_design_logdet(design: Array, whiten, log_lambda: Array) -> Array:
+def exact_design_logdet(design: Array, whiten, log_lambda: Array) -> Array:
+    """Evaluate exact ``log|I + (design @ prior^{-1} @ design^T) / lambda|``."""
     singular = _small_design_singular_values(design, whiten)
     zero = singular == 0
     safe = jnp.where(zero, 1.0, singular)
@@ -127,3 +129,12 @@ def _exact_design_logdet(design: Array, whiten, log_lambda: Array) -> Array:
     # squared ratio. Zero modes contribute exactly zero and have finite AD.
     terms = jax.nn.softplus(2.0 * jnp.log(safe) - log_lambda)
     return jnp.sum(jnp.where(zero, 0.0, terms))
+
+
+__all__ = [
+    "EXACT_SMALL_GRID_MAX_N",
+    "EXACT_ZERO_ORDER_MAX_DIM",
+    "compress_ill_conditioned_design",
+    "exact_design_logdet",
+    "with_projection_gradient",
+]
