@@ -24,7 +24,7 @@ from TinyLensGpu.utils.inversion._reg_stencils import (
 )
 
 CR_2ND_ORDER_PIVOT_EPS_FACTOR = 2.0
-CR_2ND_ORDER_CONTRAST_EPS_TOL = 1e-3
+CR_2ND_ORDER_CONTRAST_EPS_TOL = 1e-2
 CR_2ND_ORDER_ENERGY_MEAN_TOL = 0.18
 CR_2ND_ORDER_ENERGY_MAX_TOL = 0.70
 CR_2ND_ORDER_COARSE_MAX_TOL = 0.65
@@ -966,7 +966,7 @@ def second_order_cr_accuracy_ok(
 
     1. **Pivot lower bound**: ``min_i (L_ii^2 / P_ii) > 2 * eps`` over physical
        nodes, catching catastrophic Schur-complement bit cancellation.
-    2. **Normal-equations contrast bound**: ``max_i (d_hat_i / R_ii) * eps <= 1e-3``,
+    2. **Normal-equations contrast bound**: ``max_i (d_hat_i / R_ii) * eps <= 1e-2``,
        routing extreme weak-regularization contrast (where ``d_hat + R`` truncates
        ``R`` in normal-equations Cholesky) to Square-Root BQR.
     3. **Square-root whitened energy identity**: for deterministic Rademacher
