@@ -12,8 +12,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array, lax
 
-_GK_BREAKDOWN_TOL = 1e-12
-_GK_RELATIVE_TOL_FACTOR = 4.0
+GK_BREAKDOWN_TOL = 1e-12
+GK_RELATIVE_TOL_FACTOR = 4.0
 
 
 def make_2d_probing_vectors(
@@ -56,7 +56,7 @@ def _flush_subnormals(T: Array) -> Array:
 
 
 @jax.custom_vjp
-def _e1_log_e1(T: Array) -> Array:
+def e1_log_e1(T: Array) -> Array:
     """Compute ``e_1^T log(T) e_1`` for symmetric ``T`` with singularity-free VJP.
 
     Standard ``eigh`` reverse-mode differentiation divides by ``lambda_i - lambda_j``
@@ -117,11 +117,11 @@ def _e1_log_e1_bwd(res, g):
     return (g * grad_T,)
 
 
-_e1_log_e1.defvjp(_e1_log_e1_fwd, _e1_log_e1_bwd)
+e1_log_e1.defvjp(_e1_log_e1_fwd, _e1_log_e1_bwd)
 
 
 @jax.custom_vjp
-def _e1_log_one_minus(T: Array) -> Array:
+def e1_log_one_minus(T: Array) -> Array:
     """First-vector quadrature of ``log(I - T)`` for a small residual operator."""
     return _e1_log_one_minus_fwd(T)[0]
 
@@ -164,7 +164,7 @@ def _e1_log_one_minus_bwd(res, g):
     return (g * 0.5 * (gradient + gradient.T),)
 
 
-_e1_log_one_minus.defvjp(_e1_log_one_minus_fwd, _e1_log_one_minus_bwd)
+e1_log_one_minus.defvjp(_e1_log_one_minus_fwd, _e1_log_one_minus_bwd)
 
 
 def probing_slq_trace_log(
@@ -230,7 +230,7 @@ def probing_slq_trace_log(
         if k > 1:
             off = betas[:-1]
             T = T + jnp.diag(off, k=1) + jnp.diag(off, k=-1)
-        log_value = _e1_log_one_minus(T) if log_complement else _e1_log_e1(T)
+        log_value = e1_log_one_minus(T) if log_complement else e1_log_e1(T)
         return (nrm**2) * log_value
 
     ests = jax.vmap(one_probe)(probes)
@@ -247,7 +247,7 @@ def _log_svd_quadrature(s: Array, v0: Array) -> Array:
 
 
 @jax.custom_vjp
-def _e1_log_svd(B: Array) -> Array:
+def e1_log_svd(B: Array) -> Array:
     """Compute ``e_1^T log(B^T B) e_1`` using the unsquared singular values."""
     _, s, vt = jnp.linalg.svd(B, full_matrices=False)
     return _log_svd_quadrature(s, vt[:, 0])
@@ -288,7 +288,7 @@ def _e1_log_svd_bwd(res, g):
     return (g * grad_B,)
 
 
-_e1_log_svd.defvjp(_e1_log_svd_fwd, _e1_log_svd_bwd)
+e1_log_svd.defvjp(_e1_log_svd_fwd, _e1_log_svd_bwd)
 
 
 def probing_gk_slq_trace_log(
@@ -304,12 +304,18 @@ def probing_gk_slq_trace_log(
 
     Computes ``2 * tr(log(Sigma_G))`` without squaring ``G^T G``, extending
     Float32 dynamic range from ``1 / eps_f32 (~1e7)`` to ``1 / eps_f32^2 (~1e14)``.
+    Wraps each probe atomically in ``jax.checkpoint`` and tiles large-``k``
+    probes via ``lax.map`` so reverse-mode AD under ``vmap`` avoids VRAM OOM
+    (e.g. ``k_zero = 48``) without splitting primal/remat XLA fusion across the
+    Golub-Kahan recurrence and ``e1_log_svd``.
     """
     k = int(lanczos_steps)
     n_vec = probes.shape[-1]
     dtype = probes.dtype
-    absolute_tol_sq = jnp.asarray(_GK_BREAKDOWN_TOL**2, dtype=dtype)
-    relative_tol_sq = jnp.asarray((_GK_RELATIVE_TOL_FACTOR * jnp.finfo(dtype).eps)**2, dtype=dtype)
+    absolute_tol_sq = jnp.asarray(GK_BREAKDOWN_TOL**2, dtype=dtype)
+    relative_tol_sq = jnp.asarray(
+        (GK_RELATIVE_TOL_FACTOR * jnp.finfo(dtype).eps) ** 2, dtype=dtype,
+    )
     step_ids = jnp.arange(k, dtype=jnp.int32)
 
     def reorthogonalize(vector, basis):
@@ -374,10 +380,30 @@ def probing_gk_slq_trace_log(
             jnp.zeros((k, int(u_size)), dtype=dtype),
         )
         _, (alphas, betas) = lax.scan(step, init_carry, step_ids)
+
         B = jnp.diag(alphas)
         if k > 1:
             B = B + jnp.diag(betas[:-1], k=1)
-        return (nrm**2) * _e1_log_svd(B)
+        return (nrm**2) * e1_log_svd(B)
 
-    ests = jax.vmap(one_probe)(probes)
+    probe_ckpt = jax.checkpoint(one_probe)
+    n_probes = probes.shape[0]
+    if k >= 24 and n_probes > 2:
+        ests = lax.map(probe_ckpt, probes, batch_size=2)
+    elif k >= 12 and n_probes > 4:
+        ests = lax.map(probe_ckpt, probes, batch_size=4)
+    else:
+        ests = jax.vmap(probe_ckpt)(probes)
     return jnp.sum(ests) if sum_mode else jnp.mean(ests)
+
+
+__all__ = [
+    "GK_BREAKDOWN_TOL",
+    "GK_RELATIVE_TOL_FACTOR",
+    "e1_log_e1",
+    "e1_log_one_minus",
+    "e1_log_svd",
+    "make_2d_probing_vectors",
+    "probing_gk_slq_trace_log",
+    "probing_slq_trace_log",
+]
