@@ -75,7 +75,7 @@ def evidence_diagnostics(
         if not diagnostics.valid:
             reason = "Evidence requires a valid primary reconstruction."
         elif schur_solved is not None and not bool(schur_solved):
-            reason = "Overlap auxiliary source-curvature solve failed."
+            reason = "Evidence auxiliary source-curvature solve failed."
         else:
             reason = "Evidence calculation returned a nonfinite value."
     return replace(

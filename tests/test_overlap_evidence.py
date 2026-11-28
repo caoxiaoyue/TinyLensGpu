@@ -55,18 +55,21 @@ def test_single_overlap_window_scores_the_complete_small_source():
         )
         physical = PhysicalModel(lens_mass=[], source_light=[source])
         options = dict(mask=mask, nsub=nsub, fixed_source_bbox=bbox, block_size=1)
-        fit = PixelizedImageProbModelOperator(image, noise, psf, dpix, physical, **options)
-        explicit = PixelizedImageProbModelOperator(
+        fit = PixelizedImageProbModelOperator(
             image, noise, psf, dpix, physical, **options, evidence_logdet="overlap",
         )
-        fit.pcg_rtol = explicit.pcg_rtol = 1e-12
+        default_fit = PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, physical, **options,
+        )
+        fit.pcg_rtol = default_fit.pcg_rtol = 1e-12
         result, diagnostics = fit.evaluate_with_diagnostics()
-        reference = explicit.evaluate()
+        default_res, default_diag = default_fit.evaluate_with_diagnostics()
 
         assert diagnostics.evidence_logdet == "overlap"
-        np.testing.assert_allclose(result.source_pixels, reference.source_pixels, atol=1e-12)
-        np.testing.assert_allclose(result.model_image, reference.model_image, atol=1e-12)
-        np.testing.assert_allclose(result.log_evidence, reference.log_evidence, atol=1e-12)
+        assert default_diag.evidence_logdet == "slq"
+        np.testing.assert_allclose(result.source_pixels, default_res.source_pixels, atol=1e-12)
+        np.testing.assert_allclose(result.model_image, default_res.model_image, atol=1e-12)
+        np.testing.assert_allclose(result.log_evidence, default_res.log_evidence, atol=1e-12)
         assert fit.evidence_block_size == 10
         assert result.solver_info.converged
         np.testing.assert_allclose(result.source_pixels, expected_source, atol=1e-10, rtol=0)
@@ -153,7 +156,8 @@ def test_overlap_score_uses_exact_partial_windows_on_the_block_solution(order, i
             model = PixelizedImageProbModelOperator(
                 image, noise, psf, dpix, PhysicalModel(lens_mass=[], source_light=[source]),
                 mask=mask, nsub=nsub, fixed_source_bbox=bbox, adapt_image=reference,
-                block_size=3, evidence_logdet=mode, evidence_block_size=tile,
+                block_size=3, preconditioner_type="block",
+                evidence_logdet=mode, evidence_block_size=tile,
             )
             model.pcg_rtol = 1e-12
             return model.evaluate()
@@ -386,15 +390,15 @@ def test_joint_overlap_scores_physical_curvature_on_the_primary_solution(order, 
 
 
 @pytest.mark.integration
-def test_joint_operator_default_matches_explicit_overlap():
+def test_joint_operator_default_matches_explicit_slq():
     with jax.experimental.enable_x64():
         default, *_ = _joint_problem(mode=None)
-        explicit, *_ = _joint_problem(mode="overlap")
+        explicit, *_ = _joint_problem(mode="slq")
         result, diagnostics = default.evaluate_with_diagnostics()
         reference = explicit.evaluate()
 
         assert diagnostics.valid and diagnostics.evidence_valid
-        assert diagnostics.evidence_logdet == "overlap"
+        assert diagnostics.evidence_logdet == "slq"
         for field in ("log_evidence", "model_image", "source_pixels", "lens_amplitudes"):
             np.testing.assert_allclose(
                 getattr(result, field), getattr(reference, field), atol=2e-10, rtol=0,

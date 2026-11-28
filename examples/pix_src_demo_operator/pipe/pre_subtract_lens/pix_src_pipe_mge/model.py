@@ -721,6 +721,7 @@ def build_stage_m1_likelihood(
     lens_subtracted_image, noise_map, psf_kernel, feature_mask,
     stage_a: StagePosterior, position_likelihood, log_lambda_fixed: float, circular_mask=None,
     *, source_interpolation=None, evidence_logdet="overlap", evidence_block_size=10,
+    **evidence_kwargs,
 ):
     epl, shear = _epl_mass_from_stage(stage_a)
     log_lam = ParamU("log_lambda_reg", float(log_lambda_fixed),
@@ -743,7 +744,7 @@ def build_stage_m1_likelihood(
         image_data=lens_subtracted_image, noise_map=noise_map, psf_kernel=psf_kernel,
         dpix=DPIX, nsub=NSUB_PIX, phys_model=phys, mask=combined_mask,
         position_likelihood=position_likelihood, solver_type=SOLVER_TYPE,
-        source_bbox_padding=SOURCE_BBOX_PADDING, **_pnpg_kwargs(),
+        source_bbox_padding=SOURCE_BBOX_PADDING, **_pnpg_kwargs(), **evidence_kwargs,
     )
 
 

@@ -233,16 +233,70 @@ Run the complete example from its own directory so its relative data paths resol
     registered pointer dependencies. Rebuild the model and compiled
     likelihood after changing a fixed value, parameter mode, observation,
     reference or grid setting.
-  - Operator fits default to `evidence_logdet="overlap"`. Overlap combines
-    exact principal-window determinant ratios with signed corrections for
-    their intersections. The evidence tile width `evidence_block_size`
-    defaults to 10 and is independent of the solver's `block_size`. Joint
-    Overlap also uses the physical source–lens-light cross curvature and
-    full source curvature for its lens-light Schur term. Explicit
-    `evidence_logdet="block"` uses the historical preconditioner-based
-    score. Both choices share the same reconstruction solve and use
-    unconstrained curvature for the determinants, including with PNPG.
-    Dense fits use complete determinants. [Matched mock score comparison](../validation/adaptive-image-overlap-euclid-mock.md)
+  - Operator fits default to `preconditioner_type="gmg"` (Galerkin Geometric
+    Multigrid with Cauchy-Schwarz lumped precision bounds) and
+    `evidence_logdet="slq"` (2D signed-probing Stochastic Lanczos Quadrature).
+    Tiny `n <= 6` grids use the exact square-root determinant lemma. With
+    `zero-order` regularization, the determinant is also exact when at most
+    36 pixels are fitted or at most 36 source nodes have a nonzero diagonal
+    bound on data precision. The source-support path factors the native
+    responses before PSF convolution to preserve their rank. Adding fitted
+    noise-only pixels leaves this source determinant unchanged. For
+    ill-conditioned designs, compensated pivoted elimination tracks local
+    roundoff before whitening.
+    Repeated observations share a design direction and resolved faint
+    directions retain their contribution to the determinant.
+
+    The iterative `zero-order` path uses diagonal preconditioning and
+    unsquared Golub-Kahan bidiagonalization. `first-order` and `second-order`
+    use Parallel Cyclic Reduction with `O(log n)` elimination levels.
+    Second order pairs adjacent rows and tries Cholesky without jitter. It
+    uses Square-Root Block-QR with matched pivots when the trial fails or the
+    prior dominates enough to make subtracting the log determinants unreliable.
+    Both higher-order paths remove the common data and prior precision scale
+    before applying the factors and probes. When a prior bound guarantees
+    that the preconditioned residual `K` has norm at most one half, Lanczos
+    estimates the correction as `tr(log(I - K))` using `log1p` on the small Ritz values.
+    Other proposals use unsquared Golub-Kahan on the augmented data-plus-prior
+    factor. Golub-Kahan uses two reorthogonalization passes and a residual test
+    scaled to the working precision to stop an exhausted Krylov iteration. In a
+    batched likelihood, a chunk with the same branch for every proposal runs
+    that branch in parallel. A mixed chunk evaluates the chosen branch for
+    each proposal.
+    For the iterative zero-order path, the minimum square-root ratio of
+    prior precision to preconditioner precision must exceed
+    `max(1e-12, 4 * sqrt(2) * eps)`, where `eps` is machine epsilon for the
+    working dtype. A weaker lower bound marks the evidence invalid because
+    the recurrence cannot certify that it resolves the small modes.
+
+    SLQ uses a fixed default `slq_seed=42`. First-order SLQ defaults to
+    `slq_probing_stride=6` (36 probes), `slq_lanczos_steps=16`, and 4 proposals
+    per chunk. Second-order SLQ defaults to stride 4 (16 probes), 12 steps,
+    and 1 proposal per chunk. Zero-order SLQ defaults to stride 4, a 12-step
+    setting, and 16 proposals per chunk. Its iterative path allows up to
+    `min(n_source_pixels, 4 * slq_lanczos_steps)` Golub-Kahan steps. Use an explicit
+    `vectorized_chunk_size` with `make_likelihood(..., vectorized=True)` to
+    override the chunk size. For source-only second-order SLQ, callers with a
+    calibrated absolute reference score can also supply
+    `make_likelihood(..., evidence_floor=...)`. The likelihood can tighten
+    its evidence upper bound using the linear fit's residual. When the
+    upper bound falls below this floor, the score is
+    `-1e10` and the determinant calculation is skipped. By default the
+    likelihood evaluates all proposals. Explicit
+    `evidence_logdet="overlap"` combines exact principal-window determinant
+    ratios with signed corrections for their intersections (`evidence_block_size`
+    defaults to 10, independent of the solver's `block_size`, and vectorized
+    calls default to chunks of 1 proposal). Both SLQ and Overlap add the exact
+    physical source–lens-light Schur determinant term for joint fits. Explicit
+    `evidence_logdet="block"` and `preconditioner_type="block"` retain the
+    historical block-diagonal preconditioner path. All evidence choices share
+    the same reconstruction solve and use unconstrained curvature for the
+    determinants, including with PNPG and Schur-APG. Dense fits use complete
+    determinants. [Matched mock score comparison](../validation/adaptive-image-overlap-euclid-mock.md)
+  - Block-Schur preconditioning caches the inverse lower factor for a single
+    lens-light basis or a Float64 Schur block. Float32 multi-basis blocks
+    keep triangular solves because collinear basis fits are sensitive to
+    rounding.
   - For a tile width of `b`, each Overlap window spans at most `2*b`
     nodes per axis. A window of `k` nodes uses `k × k` local Gram, prior
     and posterior matrices for its determinant calculation. Fixed geometry

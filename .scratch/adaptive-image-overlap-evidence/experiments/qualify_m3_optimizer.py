@@ -93,7 +93,7 @@ def _conditional_energy(model, source, strength):
     def energy(theta):
         with ck.ActiveContext(model):
             model.fill_params(theta)
-            bbox, mapping, _, _ = model._mapping_terms()
+            bbox, mapping, *_ = model._mapping_terms()
             scale = model._get_reg_scale(mapping)
             weighted_source = model.reg_builder.matvec_free(source, *bbox, scale=scale)
             return 0.5 * strength * jnp.dot(source, weighted_source)

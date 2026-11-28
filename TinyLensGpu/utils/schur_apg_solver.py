@@ -33,9 +33,9 @@ from jax import Array, lax
 from TinyLensGpu.utils.cg_solver import (
     BlockSchurPreconditioner,
     apply_preconditioner,
+    apply_source_preconditioner,
     build_masked_preconditioner,
     preconditioner_diagonal,
-    solve_source_blocks,
 )
 from TinyLensGpu.utils.curvature_operator import CurvatureOperator
 
@@ -201,15 +201,24 @@ def _schur_initial_lens_free_qr(
 ) -> tuple[Array, Array]:
     """Compute initial lens free mask and amplitudes via QR Schur-complement NNLS."""
     dtype = b.dtype
-    src_chols, src_masks, cross, schur_chol = preconditioner
+    src_chols = preconditioner.source_chols
+    src_masks = preconditioner.source_masks
+    cross = preconditioner.cross
+    schur_chol = preconditioner.schur_chol
     n_source = cross.shape[0]
     bs, bl = b[:n_source], b[n_source:]
-    u_s = solve_source_blocks(src_chols, src_masks, bs)
-    rhs_schur = bl - cross.T @ u_s
-    xl_init, free_l = _solve_small_spd_nnls_qr(schur_chol, rhs_schur)
-    xs_init = jnp.maximum(
-        solve_source_blocks(src_chols, src_masks, bs - cross @ xl_init), 0.0
-    )
+    u_s = apply_source_preconditioner(src_chols, src_masks, bs)
+    if preconditioner.inv_cross is not None:
+        rhs_schur = bl - preconditioner.inv_cross.T @ bs
+        xl_init, free_l = _solve_small_spd_nnls_qr(schur_chol, rhs_schur)
+        xs_init = jnp.maximum(u_s - preconditioner.inv_cross @ xl_init, 0.0)
+    else:
+        rhs_schur = bl - cross.T @ u_s
+        xl_init, free_l = _solve_small_spd_nnls_qr(schur_chol, rhs_schur)
+        xs_init = jnp.maximum(
+            apply_source_preconditioner(src_chols, src_masks, bs - cross @ xl_init),
+            0.0,
+        )
     free_s = jnp.ones(n_source, dtype=dtype)
     return jnp.concatenate([free_s, free_l]), jnp.concatenate([xs_init, xl_init])
 

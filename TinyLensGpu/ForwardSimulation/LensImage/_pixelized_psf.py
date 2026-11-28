@@ -208,6 +208,19 @@ class PixelizedPSFResponse:
         squared = self.data._replace(spectrum=jnp.fft.rfft2(self.kernel**2, s=self.fft_shape))
         return jnp.maximum(psf_adjoint(fit_ivar, squared, self.fft_shape), 0.0)
 
+    def lumped_precision_weights(self, fit_ivar):
+        """Cauchy-Schwarz upper bound on PSF-weighted render precision.
+
+        Computes ``|B|^T (fit_ivar * (|B| 1)) >= B^T diag(fit_ivar) B`` in
+        Loewner order so diagonal source curvature bounds remain valid across
+        arbitrary PSF widths and shapes.
+        """
+        abs_spec = jnp.fft.rfft2(jnp.abs(self.kernel), s=self.fft_shape)
+        abs_data = self.data._replace(spectrum=abs_spec)
+        ones = jnp.ones((self.n_render,), dtype=fit_ivar.dtype)
+        b_ones = psf_forward(ones, abs_data, self.fft_shape)
+        return jnp.maximum(psf_adjoint(fit_ivar * b_ones, abs_data, self.fft_shape), 0.0)
+
     def full_image(self, brightness):
         """Convolve the modeled render region onto the full cutout for output."""
         image = jnp.zeros(self.image_shape[0] * self.image_shape[1], dtype=brightness.dtype)
@@ -252,4 +265,48 @@ def render_source(source, weights, indices, parents, nsub, n_render, subpixel_gr
 def render_source_adjoint(brightness, weights, indices, parents, nsub, n_source):
     subpixels = average_subpixels_adjoint(brightness, parents, nsub)
     contributions = (weights * subpixels[:, None]).ravel()
-    return jnp.zeros(n_source, dtype=contributions.dtype).at[indices.ravel()].add(contributions)
+    return jnp.zeros(n_source, dtype=contributions.dtype).at[indices.ravel()].add(
+        contributions, mode="drop",
+    )
+
+
+def prepare_permuted_stencil(
+    weights: Array,
+    indices: Array,
+    support: Array,
+    render_subpixel_groups: Array | None,
+    n_render: int,
+    nsub: int,
+    n_source: int,
+) -> tuple[Array, Array]:
+    """Pre-group subpixel stencils by native render pixel and drop unsupported rays.
+
+    Unsupported rays are redirected to sentinel ``n_source`` rather than masking
+    on ``weights != 0`` so cubic-Hermite knots where ``w == 0`` but ``dw/dt != 0``
+    keep exact reverse-mode derivatives.
+    """
+    idx_drop = jnp.where(support[:, None], indices, n_source)
+    if nsub == 1 or render_subpixel_groups is None:
+        return weights, idx_drop
+    m = nsub * nsub
+    w_perm = (weights[render_subpixel_groups] / m).reshape(n_render, -1)
+    i_perm = idx_drop[render_subpixel_groups].reshape(n_render, -1)
+    return w_perm, i_perm
+
+
+@jax.jit
+def render_source_permuted(source: Array, w_perm: Array, i_perm: Array) -> Array:
+    """Render native pixel brightness from pre-grouped subpixel stencils."""
+    s_pad = jnp.pad(source, (0, 1))
+    return jnp.sum(w_perm * s_pad[i_perm], axis=1)
+
+
+@partial(jax.jit, static_argnames=("n_source",))
+def render_source_adjoint_permuted(
+    brightness: Array, w_perm: Array, i_perm: Array, n_source: int,
+) -> Array:
+    """Adjoint of :func:`render_source_permuted`, dropping out-of-support sentinels."""
+    contributions = (w_perm * brightness[:, None]).ravel()
+    return jnp.zeros(n_source, dtype=contributions.dtype).at[i_perm.ravel()].add(
+        contributions, mode="drop",
+    )

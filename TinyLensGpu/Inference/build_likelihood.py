@@ -5,6 +5,7 @@ for efficient batch processing.
 
 # pyright: reportMissingImports=false
 
+from math import isfinite
 from numbers import Integral
 from typing import Callable, Optional
 import jax
@@ -13,6 +14,23 @@ from jax import jit
 
 
 DEFAULT_OVERLAP_CHUNK_SIZE = 1
+DEFAULT_SLQ_CHUNK_SIZE = 16
+
+
+def default_vectorized_chunk_size(likelihood_obj) -> int | None:
+    """Return the implicit proposal chunk used for this likelihood."""
+    evidence = getattr(likelihood_obj, "evidence_logdet", None)
+    if evidence == "overlap":
+        return DEFAULT_OVERLAP_CHUNK_SIZE
+    if evidence == "slq":
+        order = getattr(likelihood_obj, "reg_type", None)
+        if order == "first-order":
+            return 4
+        if order == "second-order":
+            # Limit live factors for the large row-paired source system.
+            return 1
+        return DEFAULT_SLQ_CHUNK_SIZE
+    return None
 
 
 def make_likelihood(
@@ -21,6 +39,7 @@ def make_likelihood(
     vectorized: bool = False,
     dtype: Optional[jnp.dtype] = None,
     vectorized_chunk_size: Optional[int] = None,
+    evidence_floor: float | None = None,
 ) -> Callable:
     """
     Create Nautilus-compatible log-likelihood function with JAX vmap.
@@ -43,7 +62,13 @@ def make_likelihood(
         Maximum number of samples evaluated by one internal ``vmap``. The
         sampler still submits and receives the original batch as a whole, but
         JAX executes it in chunks via ``lax.map`` to cap accelerator memory.
-        By default Overlap evidence uses bounded chunks of one proposal.
+        Overlap and second-order SLQ default to chunks of 1 proposal.
+        First-order SLQ defaults to 4 and zero-order SLQ to 16. Pass an integer
+        to override.
+    evidence_floor : float, optional
+        Absolute lower limit from a calibrated reference for source-only
+        second-order SLQ. A proposal can be pruned if its evidence upper
+        bound is below this limit. The default evaluates every proposal.
     
     Returns
     -------
@@ -67,6 +92,11 @@ def make_likelihood(
     """
 
     
+    if evidence_floor is not None:
+        evidence_floor = float(evidence_floor)
+        if not isfinite(evidence_floor):
+            raise ValueError("evidence_floor must be finite")
+
     @jit
     def loglike_fn(theta):
         """
@@ -82,7 +112,9 @@ def make_likelihood(
         jnp.ndarray | float
             Log-likelihood returned by ``likelihood_obj``.
         """
-        return likelihood_obj(theta)
+        if evidence_floor is None:
+            return likelihood_obj(theta)
+        return likelihood_obj(theta, evidence_floor=evidence_floor)
     
     if vectorized_chunk_size is not None:
         if isinstance(vectorized_chunk_size, bool) or not isinstance(
@@ -95,11 +127,8 @@ def make_likelihood(
 
     batch_loglike = None
     if vectorized:
-        if (
-            vectorized_chunk_size is None
-            and getattr(likelihood_obj, "evidence_logdet", None) == "overlap"
-        ):
-            vectorized_chunk_size = DEFAULT_OVERLAP_CHUNK_SIZE
+        if vectorized_chunk_size is None:
+            vectorized_chunk_size = default_vectorized_chunk_size(likelihood_obj)
         if vectorized_chunk_size is None:
             batch_loglike = jit(jax.vmap(loglike_fn))
         elif vectorized_chunk_size == 1:

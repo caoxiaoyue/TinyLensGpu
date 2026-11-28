@@ -130,13 +130,24 @@ def record_source_reference(likelihood, package, result, diagnostics, theta, par
 
 def _source_reconstruction_record(likelihood, package, theta, param_names, source_dtype):
     intensities = package.get("lens_light_intensities")
+    evidence = getattr(likelihood, "evidence_logdet", "exact")
+    slq_settings = (
+        {
+            "probing_stride": getattr(likelihood, "slq_probing_stride", None),
+            "lanczos_steps": getattr(likelihood, "slq_lanczos_steps", None),
+            "seed": getattr(likelihood, "slq_seed", None),
+        }
+        if evidence == "slq"
+        else None
+    )
     return {
         "version": 1,
         "observation": pixelized_observation_provenance(likelihood),
         "grid": _grid_provenance(package),
         "parent_point": _parent_point(likelihood, theta, param_names),
-        "producer_evidence_logdet": getattr(likelihood, "evidence_logdet", "exact"),
+        "producer_evidence_logdet": evidence,
         "producer_evidence_block_size": getattr(likelihood, "evidence_block_size", None),
+        "producer_evidence_slq": slq_settings,
         "source_dtype": str(source_dtype),
         "source_pixels": array_fingerprint(package["source_pixels"]),
         "lens_light_intensities": None if intensities is None else array_fingerprint(intensities),
@@ -165,7 +176,7 @@ def _validate_reference(package, expected_n, source_interpolation=None):
     record = package.get("reference_provenance")
     if not isinstance(record, dict) or record.get("version") != 1:
         raise ValueError("Source package is missing verifiable reference provenance.")
-    if record.get("producer_evidence_logdet") not in ("block", "overlap", "exact"):
+    if record.get("producer_evidence_logdet") not in ("block", "overlap", "slq", "exact"):
         raise ValueError("Source package lacks a recognized producer evidence method.")
     if record["grid"] != _grid_provenance(package):
         raise ValueError("Source package grid differs from its reference provenance.")
@@ -223,7 +234,7 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
 
     import jax
 
-    from TinyLensGpu.Inference.build_likelihood import DEFAULT_OVERLAP_CHUNK_SIZE
+    from TinyLensGpu.Inference.build_likelihood import default_vectorized_chunk_size
     from TinyLensGpu.Inference.build_prior import extract_prior_specs
     from TinyLensGpu.ObservationModel.LensImage._pixelized_regularization import (
         ADAPT_REFERENCE_FLOOR,
@@ -242,9 +253,10 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
     if isinstance(sampling, SamplingConfig):
         sampling = {"method": "nautilus", **asdict(sampling)}
     sampling = dict(sampling or {})
-    if (sampling.get("vectorized") and sampling.get("vectorized_chunk_size") is None
-            and evidence == "overlap"):
-        sampling["vectorized_chunk_size"] = DEFAULT_OVERLAP_CHUNK_SIZE
+    if sampling.get("vectorized") and sampling.get("vectorized_chunk_size") is None:
+        chunk_size = default_vectorized_chunk_size(likelihood)
+        if chunk_size is not None:
+            sampling["vectorized_chunk_size"] = chunk_size
 
     fixed_bbox = likelihood._fixed_source_bbox
     grid = {
@@ -283,6 +295,8 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
             fixed_strengths[name] = float(getattr(strength, "value", strength))
 
     solver = {"type": likelihood.solver_type}
+    if hasattr(likelihood, "preconditioner_type"):
+        solver["preconditioner_type"] = likelihood.preconditioner_type
     for name in ("pcg_max_iter", "pcg_rtol"):
         if hasattr(likelihood, name):
             solver[name] = getattr(likelihood, name)
@@ -319,6 +333,15 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         "adaptation": adaptation,
         "evidence_logdet": evidence,
         "evidence_block_size": getattr(likelihood, "evidence_block_size", None) if evidence == "overlap" else None,
+        "evidence_slq": (
+            {
+                "probing_stride": getattr(likelihood, "slq_probing_stride", None),
+                "lanczos_steps": getattr(likelihood, "slq_lanczos_steps", None),
+                "seed": getattr(likelihood, "slq_seed", None),
+            }
+            if evidence == "slq"
+            else None
+        ),
         "block_size": getattr(likelihood, "block_size", None),
         "solver": solver,
         "lens_light_regularization": getattr(likelihood, "lens_light_regularization", None),
@@ -334,6 +357,8 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         "sampling": sampling,
         "upstream": dict(upstream or {}),
     }
+    if evidence == "slq" and source.regularization_type == "second-order" and source.n > 6:
+        record["evidence_slq"]["factorization"] = "cyclic_reduction_qr_fallback"
     record = _json_value(record)
     return {**record, "fingerprint": artifact_fingerprint(record)}
 

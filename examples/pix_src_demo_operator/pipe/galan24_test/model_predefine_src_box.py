@@ -970,7 +970,7 @@ def build_stage_m1_likelihood(
     stage_a: StagePosterior, position_likelihood, log_lambda_fixed: float,
     fixed_source_bbox, circular_mask=None,
     *, source_interpolation=None,
-    evidence_logdet="overlap", evidence_block_size=10,
+    evidence_logdet="overlap", evidence_block_size=10, **evidence_kwargs,
 ):
     """Build M1 mass inference on the fixed stage-A source grid."""
     epl, shear = _epl_mass_from_stage(stage_a)
@@ -1010,6 +1010,7 @@ def build_stage_m1_likelihood(
         solver_type=SOLVER_TYPE,
         fixed_source_bbox=fixed_source_bbox,
         **_pnpg_kwargs(),
+        **evidence_kwargs,
     )
 
 

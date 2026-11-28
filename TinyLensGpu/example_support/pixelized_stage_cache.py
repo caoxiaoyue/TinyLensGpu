@@ -1,5 +1,7 @@
 """Recovery checks for pixelized survey stages and their reference producers."""
 
+from numbers import Integral
+
 from .adaptation import artifact_fingerprint, recover_source_reference
 
 
@@ -56,8 +58,66 @@ def plot_cached_pixelized_stage(
             record = package["reference_provenance"]
             score = record["producer_evidence_logdet"]
             tile = record.get("producer_evidence_block_size") or likelihood.evidence_block_size
-            if (score, tile) != (likelihood.evidence_logdet, likelihood.evidence_block_size):
-                likelihood = build(evidence_logdet=score, evidence_block_size=tile)
+            slq = record.get("producer_evidence_slq")
+            if score == "slq":
+                fields_ok = isinstance(slq, dict) and all(
+                    isinstance(slq.get(field), Integral)
+                    and not isinstance(slq.get(field), bool)
+                    for field in ("probing_stride", "lanczos_steps", "seed")
+                )
+                if (
+                    not fields_ok
+                    or slq["probing_stride"] <= 0
+                    or slq["lanczos_steps"] <= 0
+                    or slq["seed"] < 0
+                ):
+                    raise ValueError(
+                        "Missing or invalid saved SLQ settings; "
+                        "cannot reproduce producer plot."
+                    )
+            current_slq = (
+                {
+                    "probing_stride": getattr(likelihood, "slq_probing_stride", None),
+                    "lanczos_steps": getattr(likelihood, "slq_lanczos_steps", None),
+                    "seed": getattr(likelihood, "slq_seed", None),
+                }
+                if likelihood.evidence_logdet == "slq"
+                else None
+            )
+            if (score, tile, slq) != (
+                likelihood.evidence_logdet,
+                likelihood.evidence_block_size,
+                current_slq,
+            ):
+                kwargs = {"evidence_logdet": score, "evidence_block_size": tile}
+                if score == "slq":
+                    kwargs.update({
+                        "slq_probing_stride": slq["probing_stride"],
+                        "slq_lanczos_steps": slq["lanczos_steps"],
+                        "slq_seed": slq["seed"],
+                    })
+                likelihood = build(**kwargs)
+                if likelihood.evidence_logdet != score:
+                    raise ValueError(
+                        f"Producer builder did not preserve saved evidence method: "
+                        f"expected {score!r}, got {likelihood.evidence_logdet!r}"
+                    )
+                if score == "slq":
+                    rebuilt_slq = {
+                        "probing_stride": getattr(likelihood, "slq_probing_stride", None),
+                        "lanczos_steps": getattr(likelihood, "slq_lanczos_steps", None),
+                        "seed": getattr(likelihood, "slq_seed", None),
+                    }
+                    if rebuilt_slq != slq:
+                        raise ValueError(
+                            f"Producer builder did not preserve saved SLQ settings: "
+                            f"expected {slq}, got {rebuilt_slq}"
+                        )
+                elif score == "overlap" and likelihood.evidence_block_size != tile:
+                    raise ValueError(
+                        f"Producer builder did not preserve saved overlap block size: "
+                        f"expected {tile}, got {likelihood.evidence_block_size}"
+                    )
         plot(f"stage-{tag.upper()}", likelihood, medians, names, str(path))
     except InvalidReconstructionError:
         raise

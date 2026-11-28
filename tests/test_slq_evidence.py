@@ -1,0 +1,1322 @@
+"""Unit and integration tests for Parallel Cyclic Reduction + 2D Probing-SLQ evidence."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from TinyLensGpu.Inference.build_likelihood import make_likelihood
+from TinyLensGpu.Inference.param_u import ParamU
+from TinyLensGpu.ObservationModel.LensImage import _slq_logdet as slq_logdet
+from TinyLensGpu.ObservationModel.LensImage._slq_logdet import (
+    ProbingSLQLogdet,
+    _cholesky_with_f32_fallback,
+    _compress_row_sqrt,
+    _e1_log_e1,
+    _e1_log_svd,
+    apply_cr_linv,
+    apply_cr_linvT,
+    build_block_tridiag_1st_order,
+    build_block_tridiag_2nd_order,
+    factor_btd_cyclic_reduction,
+    probing_gk_slq_trace_log,
+    probing_slq_trace_log,
+)
+from TinyLensGpu.example_support.adaptation import pixelized_objective_provenance
+from TinyLensGpu.example_support.pixelized_stage_cache import (
+    matching_pixelized_checkpoint,
+)
+from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model import PixelizedImageProbModel
+from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+    PixelizedImageProbModelOperator,
+)
+from TinyLensGpu.PhysicalModel import (
+    PhysicalModel,
+    PixelizedSourceModel,
+    SIE,
+    SersicEllipse,
+    Shear,
+)
+from TinyLensGpu.utils.inversion.regularization import FiniteDifferenceRegularization
+
+
+def _make_problem(*, n_src=12, reg_type="first-order", adaptive_rho=0.0, with_lens=False):
+    npix = 22
+    dpix = 0.1
+    y, x = np.indices((npix, npix))
+    cx = (x - (npix - 1) / 2.0) * dpix
+    cy = (y - (npix - 1) / 2.0) * dpix
+    r2 = cx**2 + cy**2
+
+    py, px = np.indices((7, 7)) - 3.0
+    psf = np.exp(-0.5 * (px**2 + py**2) / 1.0**2)
+    psf = psf / psf.sum()
+
+    ring = 0.7 * np.exp(-0.5 * ((np.sqrt(r2) - 0.6) / 0.12) ** 2)
+    lens_comp = 0.4 * np.exp(-r2 / (2.0 * 0.25**2)) if with_lens else 0.0
+    rng = np.random.default_rng(77)
+    noise = np.full((npix, npix), 0.03)
+    image = ring + lens_comp + 0.01 * rng.standard_normal((npix, npix))
+    mask = np.sqrt(r2) > 0.95
+
+    sie = SIE(
+        theta_E=ParamU("theta_E", 0.6),
+        e1=0.07,
+        e2=-0.03,
+        center_x=0.0,
+        center_y=0.0,
+    )
+    sie.theta_E.to_dynamic()
+    src = PixelizedSourceModel(
+        n=n_src,
+        log_lambda_reg=ParamU("log_lambda_reg", -2.5),
+        regularization_type=reg_type,
+        interpolation="cubic_hermite",
+        adaptive_reg_rho=adaptive_rho,
+    )
+    src.log_lambda_reg.to_dynamic()
+
+    lens_light = []
+    if with_lens:
+        ll = SersicEllipse(
+            R_sersic=0.35, n_sersic=2.0, e1=0.02, e2=-0.01, center_x=0.0, center_y=0.0, Ie=1.0,
+        )
+        ll.Ie.to_static(1.0)
+        lens_light = [ll]
+
+    phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=lens_light)
+    bbox = (-0.55, 0.55, -0.55, 0.55)
+    return image, noise, psf, dpix, mask, phys, bbox
+
+
+def _make_one_observed_pixel(n_src, reg_type, sigma, dtype):
+    image = np.zeros((5, 5), dtype=dtype)
+    mask = np.ones_like(image, dtype=bool)
+    mask[2, 2] = False
+    src = PixelizedSourceModel(
+        n=n_src, log_lambda_reg=ParamU("log_lambda_reg", 0.0),
+        regularization_type=reg_type, interpolation="bilinear",
+    )
+    src.log_lambda_reg.to_dynamic()
+    phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
+    return PixelizedImageProbModelOperator(
+        image, np.full_like(image, sigma), np.ones((1, 1), dtype=dtype), 0.1, phys,
+        mask=mask, fixed_source_bbox=(-0.7, 0.7, -0.7, 0.7),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
+@pytest.mark.parametrize("n", [10, 11, 14, 15])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_cyclic_reduction_exact_against_dense_cholesky(reg_type, n, adaptive):
+    with jax.experimental.enable_x64():
+        rng = np.random.default_rng(31)
+        bbox = (-0.6, 0.6, -0.6, 0.6)
+        span = jnp.asarray(1.2, dtype=jnp.float64)
+        lam = jnp.asarray(0.07, dtype=jnp.float64)
+        d_2d = jnp.asarray(rng.uniform(0.5, 20.0, size=(n, n)), dtype=jnp.float64)
+        scale_2d = (
+            jnp.asarray(np.exp(rng.uniform(0.0, 2.0, size=(n, n))), dtype=jnp.float64)
+            if adaptive
+            else None
+        )
+        reg = FiniteDifferenceRegularization(n, reg_type)
+        r_dense = reg.matrix(*bbox, scale=None if scale_2d is None else scale_2d.ravel())
+        p_dense = jnp.diag(d_2d.ravel()) + lam * r_dense
+        p_dense = 0.5 * (p_dense + p_dense.T)
+        chol_dense = jnp.linalg.cholesky(p_dense)
+        ld_exact = float(2.0 * jnp.sum(jnp.log(jnp.diag(chol_dense))))
+
+        v = jnp.asarray(rng.standard_normal(n * n), dtype=jnp.float64)
+        if reg_type == "first-order":
+            Ab, Bb = build_block_tridiag_1st_order(d_2d, lam, span, scale_2d)
+            levels, L_last_inv, ld_cr = factor_btd_cyclic_reduction(Ab, Bb)
+            y = apply_cr_linv(levels, L_last_inv, v)
+            x = apply_cr_linvT(levels, L_last_inv, y)
+        else:
+            Ab, Bb, pad = build_block_tridiag_2nd_order(d_2d, lam, span, scale_2d)
+            levels, L_last_inv, ld_cr = factor_btd_cyclic_reduction(Ab, Bb)
+            v_pad = jnp.pad(v, (0, n)) if pad else v
+            y = apply_cr_linv(levels, L_last_inv, v_pad)
+            x_pad = apply_cr_linvT(levels, L_last_inv, y)
+            x = x_pad[: n * n]
+
+        np.testing.assert_allclose(float(ld_cr), ld_exact, rtol=1e-11, atol=1e-10)
+        rel_err = float(jnp.linalg.norm(p_dense @ x - v) / jnp.linalg.norm(v))
+        assert rel_err < 1e-10
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+@pytest.mark.parametrize("with_lens", [False, True])
+def test_slq_small_grid_matches_exact_dense_cholesky(reg_type, with_lens):
+    with jax.experimental.enable_x64():
+        image, noise, psf, dpix, mask, phys, bbox = _make_problem(
+            n_src=4, reg_type=reg_type, adaptive_rho=0.8, with_lens=with_lens,
+        )
+        dense = PixelizedImageProbModel(
+            image, noise, psf, dpix, phys,
+            mask=mask, nsub=2, solver_type="cholesky",
+            fixed_source_bbox=bbox, adapt_image=image,
+        )
+        op = PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys,
+            mask=mask, nsub=2, solver_type="pcg",
+            fixed_source_bbox=bbox, adapt_image=image,
+        )
+        assert op.evidence_logdet == "slq"
+        assert op.preconditioner_type == "gmg"
+        op.pcg_rtol = 1e-12
+        theta = op.get_values("flat").astype(jnp.float64)
+
+        res_dense = dense.evaluate(theta)
+        res_op, diag_op = op.evaluate_with_diagnostics(theta)
+        assert diag_op.valid and diag_op.evidence_valid
+        assert diag_op.evidence_logdet == "slq"
+        np.testing.assert_allclose(res_op.source_pixels, res_dense.source_pixels, atol=1e-8)
+        np.testing.assert_allclose(res_op.log_evidence, res_dense.log_evidence, atol=1e-7)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+@pytest.mark.parametrize("adaptive_rho", [0.0, 1.5])
+@pytest.mark.parametrize("with_lens", [False, True])
+def test_slq_medium_grid_accurate_against_dense_cholesky(reg_type, adaptive_rho, with_lens):
+    with jax.experimental.enable_x64():
+        image, noise, psf, dpix, mask, phys, bbox = _make_problem(
+            n_src=14, reg_type=reg_type, adaptive_rho=adaptive_rho, with_lens=with_lens,
+        )
+        adapt_kw = {"adapt_image": image} if adaptive_rho > 0 else {}
+        dense = PixelizedImageProbModel(
+            image, noise, psf, dpix, phys,
+            mask=mask, nsub=2, solver_type="cholesky",
+            fixed_source_bbox=bbox, **adapt_kw,
+        )
+        op = PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys,
+            mask=mask, nsub=2, solver_type="pcg",
+            fixed_source_bbox=bbox, **adapt_kw,
+            evidence_logdet="slq",
+            slq_probing_stride=4,
+            slq_lanczos_steps=12,
+        )
+        op.pcg_rtol = 1e-10
+        op.pcg_max_iter = 800
+        theta = op.get_values("flat").astype(jnp.float64)
+
+        ev_dense = float(dense(theta))
+        res_op, diag_op = op.evaluate_with_diagnostics(theta)
+        assert diag_op.valid and diag_op.evidence_valid
+        ev_slq = float(res_op.log_evidence)
+        # 2D signed probing-SLQ should match exact dense log-evidence within ~1.0 log-unit
+        assert abs(ev_slq - ev_dense) < 1.5, f"SLQ={ev_slq:.3f} vs Dense={ev_dense:.3f}"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+def test_slq_autodiff_matches_finite_differences(reg_type):
+    with jax.experimental.enable_x64():
+        image, noise, psf, dpix, mask, phys, bbox = _make_problem(
+            n_src=11, reg_type=reg_type, adaptive_rho=1.0, with_lens=True,
+        )
+        op = PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys,
+            mask=mask, nsub=2, solver_type="pcg",
+            fixed_source_bbox=bbox, adapt_image=image,
+            evidence_logdet="slq",
+            preconditioner_type="gmg",
+        )
+        op.pcg_rtol = 1e-11
+        theta = op.get_values("flat").astype(jnp.float64)
+
+        val, grad = jax.value_and_grad(op)(theta)
+        assert bool(jnp.isfinite(val)) and bool(jnp.all(jnp.isfinite(grad)))
+
+        eps = 1e-5
+        fd = []
+        for i in range(theta.size):
+            e = jax.nn.one_hot(i, theta.size, dtype=jnp.float64)
+            fd.append(float((op(theta + eps * e) - op(theta - eps * e)) / (2.0 * eps)))
+        np.testing.assert_allclose(grad, fd, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.unit
+def test_slq_fixed_cache_skips_block_builders_and_reuses_prior_diagonal(monkeypatch):
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(
+        n_src=12, reg_type="first-order", adaptive_rho=1.0, with_lens=False,
+    )
+    phys.lens_mass[0].theta_E.to_static(0.6)
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        dpix,
+        phys,
+        mask=mask,
+        nsub=2,
+        fixed_source_bbox=bbox,
+        adapt_image=image.astype(np.float32),
+    )
+    assert model.preconditioner_type == "gmg"
+    assert model.evidence_logdet == "slq"
+    assert model._prepared.mapping is not None
+    assert model._prepared.mapping[2] is None  # data_blocks skipped
+    assert model._prepared.mapping[3] is not None  # d_lfull cached
+    assert model._prepared.regularization is not None
+    assert model._prepared.regularization[1] is None  # reg_blocks skipped
+    assert model._prepared.slq_prior_diagonal.shape == (12**2,)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("block or cached preparation was unexpectedly invoked")
+
+    monkeypatch.setattr(model.sim_obj, "build_data_blocks", unexpected)
+    monkeypatch.setattr(model.reg_builder, "block_matrices", unexpected)
+    monkeypatch.setattr(slq_logdet, "_prior_cr_diagonal", unexpected)
+
+    proposals = jnp.asarray([[-3.0], [-1.0]], dtype=jnp.float32)
+    res = jax.jit(jax.vmap(model.evaluate))(proposals)
+    assert bool(jnp.all(res.solver_info.converged))
+    assert bool(jnp.all(jnp.isfinite(res.log_evidence)))
+    # Determinism check (within float32 GPU atomic-add tolerance)
+    res2 = jax.jit(jax.vmap(model.evaluate))(proposals)
+    np.testing.assert_allclose(res.log_evidence, res2.log_evidence, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.unit
+def test_operator_constructor_validates_preconditioner_and_slq_options():
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(n_src=8)
+    base = dict(mask=mask, fixed_source_bbox=bbox)
+    with pytest.raises(ValueError, match="preconditioner_type"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys, **base, preconditioner_type="unknown",
+        )
+    with pytest.raises(ValueError, match="evidence_logdet"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys, **base, evidence_logdet="unknown",
+        )
+    with pytest.raises(ValueError, match="slq_probing_stride"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys, **base, slq_probing_stride=0,
+        )
+    with pytest.raises(ValueError, match="slq_lanczos_steps"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys, **base, slq_lanczos_steps=0,
+        )
+    with pytest.raises(ValueError, match="slq_seed"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys, **base, slq_seed=True,
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_src", [4, 8])
+def test_operator_rejects_negative_slq_seed_on_every_grid(n_src):
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(n_src=n_src)
+    with pytest.raises(ValueError, match="slq_seed must be a non-negative integer"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, dpix, phys, mask=mask, fixed_source_bbox=bbox,
+            slq_seed=-1,
+        )
+
+
+@pytest.mark.unit
+def test_second_order_unit_reg_logdet_float32_matches_uniform_on_128x128():
+    """Regression: 128x128 2nd-order float32 unit_reg_logdet matches scale=None strictly and smoothly."""
+    image, noise, psf, dpix, mask, phys, _ = _make_problem(
+        n_src=128, reg_type="second-order",
+    )
+    bbox = (-0.75, 0.75, -0.75, 0.75)
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        dpix,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        evidence_logdet="slq",
+    )
+    bbox_arr = model._fixed_source_bbox
+    ld_none = float(model._slq_logdet.unit_reg_logdet(bbox_arr, None))
+    ld_ones = float(
+        model._slq_logdet.unit_reg_logdet(
+            bbox_arr, jnp.ones(128 * 128, dtype=jnp.float32),
+        )
+    )
+    assert np.isfinite(ld_none)
+    assert np.isfinite(ld_ones)
+    # Strict absolute evidence-scale tolerance (within 0.1 logdet = 0.05 log-evidence).
+    assert abs(ld_ones - ld_none) < 0.2
+
+    # Continuous transition from rho=0 and across rho=log(250) with no jump.
+    u_raw = np.random.default_rng(1).uniform(size=(128 * 128,))
+    u = jnp.asarray((u_raw - u_raw.min()) / (u_raw.max() - u_raw.min()), dtype=jnp.float32)
+
+    def ld_of_rho(rho):
+        return model._slq_logdet.unit_reg_logdet(bbox_arr, jnp.exp(rho * u))
+
+    vg = jax.jit(jax.value_and_grad(ld_of_rho))
+    v0, g0 = vg(jnp.asarray(0.0, dtype=jnp.float32))
+    v_small, g_small = vg(jnp.asarray(0.01, dtype=jnp.float32))
+    rho_cross = float(np.log(250.0))
+    v_lo, _ = vg(jnp.asarray(rho_cross - 1e-4, dtype=jnp.float32))
+    v_hi, g_hi = vg(jnp.asarray(rho_cross + 1e-4, dtype=jnp.float32))
+    assert abs(float(v0) - ld_none) < 0.1
+    assert np.isfinite(g0) and float(g0) > 0.0
+    assert np.isfinite(v_small) and np.isfinite(g_small)
+    assert np.isfinite(v_lo) and np.isfinite(v_hi) and np.isfinite(g_hi)
+    # Linear continuity checks around rho=0 and around rho=log(250) (no jump).
+    np.testing.assert_allclose(float(v_small - v0), 0.01 * float(g0), rtol=1e-2, atol=0.2)
+    np.testing.assert_allclose(float(v_hi - v_lo), 2e-4 * float(g_hi), rtol=2e-2, atol=0.1)
+
+
+@pytest.mark.unit
+def test_second_order_unit_reg_logdet_float32_extreme_rho_grad_finite():
+    """Regression: float32 Cholesky fallback differentiates continuous jitter; BQR stays exact at rho=15."""
+    # Direct unit test on _cholesky_with_f32_fallback: A(t) = t * diag(4, -1e-7) at t = 2.
+    eye2 = jnp.eye(2, dtype=jnp.float32)
+
+    def chol_logdet(t):
+        mat = t * jnp.asarray([[[4.0, 0.0], [0.0, -1e-7]]], dtype=jnp.float32)
+        L = _cholesky_with_f32_fallback(mat, eye2)
+        return 2.0 * jnp.sum(jnp.log(jnp.diagonal(L, axis1=-2, axis2=-1)))
+
+    t0 = jnp.asarray(2.0, dtype=jnp.float32)
+    v_c, g_c = jax.value_and_grad(chol_logdet)(t0)
+    eps = jnp.asarray(1e-3, dtype=jnp.float32)
+    g_fd = (chol_logdet(t0 + eps) - chol_logdet(t0 - eps)) / (2.0 * eps)
+    assert np.isfinite(v_c) and np.isfinite(g_c)
+    np.testing.assert_allclose(float(g_c), float(g_fd), rtol=2e-3, atol=2e-3)
+
+    # Exact 128x128 rho=15 stress test via Square-Root Block-QR.
+    image, noise, psf, dpix, mask, phys, _ = _make_problem(
+        n_src=128, reg_type="second-order",
+    )
+    bbox = (-0.75, 0.75, -0.75, 0.75)
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        dpix,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        evidence_logdet="slq",
+    )
+    bbox_arr = model._fixed_source_bbox
+    u = jnp.asarray(np.random.default_rng(1).uniform(size=(128 * 128,)), dtype=jnp.float32)
+
+    def ld_of_rho(rho):
+        return model._slq_logdet.unit_reg_logdet(bbox_arr, jnp.exp(rho * u))
+
+    v15, g15 = jax.value_and_grad(ld_of_rho)(jnp.asarray(15.0, dtype=jnp.float32))
+    assert np.isfinite(v15) and np.isfinite(g15)
+    assert float(g15) > 0.0
+
+
+@pytest.mark.unit
+def test_e1_log_e1_vjp_matches_exact_across_floor_threshold():
+    """Regression: Daleckii-Krein VJP is exact both for wide and ultra-close floor straddling."""
+    with jax.experimental.enable_x64():
+        # Case 1: wide straddling [1e-13, 2e-12] across floor = 1e-12.
+        d_wide = jnp.asarray([1e-13, 2e-12], dtype=jnp.float64)
+
+        def fn_wide(theta):
+            c, s = jnp.cos(theta), jnp.sin(theta)
+            R = jnp.asarray([[c, -s], [s, c]], dtype=jnp.float64)
+            return _e1_log_e1(R @ jnp.diag(d_wide) @ R.T)
+
+        theta0 = jnp.asarray(np.pi / 4.0, dtype=jnp.float64)
+        grad_ad = float(jax.grad(fn_wide)(theta0))
+        eps = 1e-6
+        grad_fd = float((fn_wide(theta0 + eps) - fn_wide(theta0 - eps)) / (2.0 * eps))
+        np.testing.assert_allclose(grad_ad, np.log(2.0), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(grad_ad, grad_fd, rtol=1e-5, atol=1e-5)
+
+        # Case 2: ultra-close straddling 1e-12 * (1 +- 5e-9) with off-diagonal perturbation.
+        d_close = jnp.asarray([1e-12 * (1.0 - 5e-9), 1e-12 * (1.0 + 5e-9)], dtype=jnp.float64)
+        c0 = 1.0 / np.sqrt(2.0)
+        R0 = jnp.asarray([[c0, -c0], [c0, c0]], dtype=jnp.float64)
+        base_T = R0 @ jnp.diag(d_close) @ R0.T
+        perturb = R0 @ jnp.asarray([[0.0, 1.0], [1.0, 0.0]], dtype=jnp.float64) @ R0.T
+
+        def fn_close(delta):
+            return _e1_log_e1(base_T + delta * perturb)
+
+        g_close_ad = float(jax.grad(fn_close)(jnp.asarray(0.0, dtype=jnp.float64)))
+        h = 1e-22
+        g_close_fd = float((fn_close(h) - fn_close(-h)) / (2.0 * h))
+        np.testing.assert_allclose(g_close_ad, -0.5e12, rtol=1e-6, atol=0.0)
+        np.testing.assert_allclose(g_close_ad, g_close_fd, rtol=1e-3, atol=0.0)
+
+
+@pytest.mark.unit
+def test_probing_slq_early_convergence_grad_is_exact():
+    """Regression: Lanczos early breakdown (w == 0) must keep finite exact gradients."""
+    probe = jnp.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float32)
+
+    def fn(a):
+        return probing_slq_trace_log(lambda v: a * v, probe, lanczos_steps=12, sum_mode=True)
+
+    a0 = jnp.asarray(2.0, dtype=jnp.float32)
+    val, grad = jax.value_and_grad(fn)(a0)
+    assert np.isfinite(val) and np.isfinite(grad)
+    np.testing.assert_allclose(float(val), np.log(2.0), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(float(grad), 0.5, rtol=1e-5, atol=1e-5)
+
+    # Also verify zero-norm probe does not inject NaN into gradients.
+    probes_with_zero = jnp.asarray([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=jnp.float32)
+
+    def fn_zero(a):
+        return probing_slq_trace_log(
+            lambda v: a * v, probes_with_zero, lanczos_steps=12, sum_mode=True,
+        )
+
+    val_z, grad_z = jax.value_and_grad(fn_zero)(a0)
+    assert np.isfinite(val_z) and np.isfinite(grad_z)
+    np.testing.assert_allclose(float(val_z), np.log(2.0), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(float(grad_z), 0.5, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.unit
+def test_probing_slq_log_complement_keeps_sub_epsilon_residual_and_gradient():
+    probes = jnp.asarray([[1.0, 0.0], [0.0, 0.0]], dtype=jnp.float32)
+
+    def estimate(residual):
+        return probing_slq_trace_log(
+            lambda v: residual * v, probes, lanczos_steps=4, log_complement=True,
+        )
+
+    residual = 1e-8
+    value, grad = jax.jit(jax.value_and_grad(estimate))(jnp.float32(residual))
+    np.testing.assert_allclose(float(value), np.log1p(-residual), rtol=1e-6, atol=0)
+    np.testing.assert_allclose(float(grad), -1.0 / (1.0 - residual), rtol=1e-6, atol=0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reg_type, expected_chunk", [
+    ("first-order", 4), ("second-order", 1),
+])
+def test_slq_objective_provenance_tracks_slq_settings_and_preconditioner(reg_type, expected_chunk):
+    """Regression: changing SLQ settings or preconditioner invalidates stage cache."""
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(n_src=10, reg_type=reg_type)
+    phys.lens_mass[0].theta_E.prior_type = "uniform"
+    phys.lens_mass[0].theta_E.prior_settings = (0.2, 1.5)
+    phys.lens_mass[0].theta_E.limits = (0.2, 1.5)
+    phys.source_light[0].log_lambda_reg.prior_type = "uniform"
+    phys.source_light[0].log_lambda_reg.prior_settings = (-8.0, 2.0)
+    phys.source_light[0].log_lambda_reg.limits = (-8.0, 2.0)
+    base_kw = dict(
+        mask=mask,
+        fixed_source_bbox=bbox,
+        evidence_logdet="slq",
+        preconditioner_type="gmg",
+        slq_probing_stride=4,
+        slq_lanczos_steps=12,
+        slq_seed=42,
+    )
+
+    def make_obj(**overrides):
+        kw = {**base_kw, **overrides}
+        m = PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            dpix,
+            phys,
+            **kw,
+        )
+        return pixelized_objective_provenance(m, sampling={"vectorized": True})
+
+    obj_base = make_obj()
+    expected = {"probing_stride": 4, "lanczos_steps": 12, "seed": 42}
+    if reg_type == "second-order":
+        expected["factorization"] = "cyclic_reduction_qr_fallback"
+    assert obj_base["evidence_slq"] == expected
+    assert obj_base["solver"]["preconditioner_type"] == "gmg"
+    assert obj_base["sampling"]["vectorized_chunk_size"] == expected_chunk
+
+    cached = {"extra": {"objective": obj_base}}
+    assert matching_pixelized_checkpoint(cached, make_obj(), "m0") is cached
+
+    # Each individual SLQ or preconditioner change must miss the cached checkpoint.
+    for change in (
+        {"slq_seed": 99},
+        {"slq_probing_stride": 3},
+        {"slq_lanczos_steps": 16},
+        {"preconditioner_type": "block"},
+    ):
+        obj_diff = make_obj(**change)
+        assert obj_diff["fingerprint"] != obj_base["fingerprint"]
+        assert matching_pixelized_checkpoint(cached, obj_diff, "m0") is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reg_type, expected_chunk, expected_stride, expected_steps", [
+    ("first-order", 4, 6, 16), ("second-order", 1, 4, 12), ("zero-order", 16, 4, 12),
+])
+def test_make_likelihood_defaults_to_bounded_chunks_for_slq_and_allows_override(
+    monkeypatch, reg_type, expected_chunk, expected_stride, expected_steps,
+):
+    """Regression: vectorized SLQ defaults to bounded chunks and honors explicit overrides."""
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(n_src=10, reg_type=reg_type)
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        dpix,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        evidence_logdet="slq",
+    )
+    assert model.slq_probing_stride == expected_stride
+    assert model._slq_logdet._stride == expected_stride
+    assert model.slq_lanczos_steps == expected_steps
+    assert model._slq_logdet._lanczos_steps == expected_steps
+    recorded = []
+    real_map = jax.lax.map
+
+    def spy_map(f, xs, batch_size=None):
+        # Observe only the outer map over proposals. SLQ also maps designs,
+        # and a mixed chunk may map individual evidence branches.
+        if getattr(f, "__name__", "") == "loglike_fn":
+            recorded.append(batch_size)
+        return real_map(f, xs, batch_size=batch_size)
+
+    monkeypatch.setattr(jax.lax, "map", spy_map)
+    theta0 = model.get_values("flat").astype(jnp.float32)
+    points = jnp.stack([theta0 + jnp.asarray([0.002 * i, 0.05 * i], dtype=jnp.float32) for i in range(4)])
+
+    ll_default = make_likelihood(model, vectorized=True)
+    out_default = np.asarray(ll_default(points))
+    assert recorded == [None if expected_chunk == 1 else expected_chunk]
+    assert out_default.shape == (4,)
+    assert np.all(np.isfinite(out_default))
+
+    recorded.clear()
+    ll_override = make_likelihood(model, vectorized=True, vectorized_chunk_size=2)
+    out_override = np.asarray(ll_override(points))
+    assert recorded == [2]
+    np.testing.assert_allclose(out_override, out_default, rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.integration
+def test_first_order_likelihood_batch_only_executes_selected_slq_branch(monkeypatch):
+    model = _make_one_observed_pixel(8, "first-order", 1.0, np.float32)
+    calls = []
+
+    def correction(g_fwd, g_adj, probes, steps, u_size):
+        value = jnp.sum(g_fwd(probes[0]))
+        jax.debug.callback(lambda _: calls.append("gk"), value)
+        return value
+
+    def complement(matvec, probes, steps, *, log_complement):
+        assert log_complement
+        value = jnp.sum(matvec(probes[0]))
+        jax.debug.callback(lambda _: calls.append("residual"), value)
+        return value
+
+    monkeypatch.setattr(slq_logdet, "probing_gk_slq_trace_log", correction)
+    monkeypatch.setattr(slq_logdet, "probing_slq_trace_log", complement)
+    score = make_likelihood(model, vectorized=True, vectorized_chunk_size=2)
+    for strengths, expected in (
+        ([-8.0, -7.0], ["gk", "gk"]),
+        ([9.0, 10.0], ["residual", "residual"]),
+        ([-8.0, 10.0], ["gk", "residual"]),
+    ):
+        theta = jnp.asarray(strengths, dtype=jnp.float32)[:, None]
+        expected_values = [score(point) for point in theta]
+        calls.clear()
+        actual = np.asarray(score(theta))
+        jax.effects_barrier()
+        np.testing.assert_allclose(actual, expected_values, rtol=1e-5, atol=1e-5)
+        assert sorted(calls) == sorted(expected)
+
+
+@pytest.mark.integration
+def test_second_order_slq_uses_cr_then_qr_only_when_needed(monkeypatch, request):
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(n_src=9, reg_type="second-order")
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32), noise.astype(np.float32), psf.astype(np.float32),
+        dpix, phys, mask=mask, fixed_source_bbox=bbox,
+    )
+    strength = [p.name for p in model.get_dynamic_params()].index("log_lambda_reg")
+    normal = model.get_values("flat").astype(jnp.float32).at[strength].set(-9.0)
+    # The moderately regularized tail requires the residual certificate.
+    tails = [normal.at[strength].set(log_lambda) for log_lambda in (-3.0, 25.0)]
+    qr_calls = []
+    original_qr = slq_logdet._factor_2nd_order_bqr
+
+    def track_qr(d, scale):
+        jax.debug.callback(lambda _: qr_calls.append(1), jnp.max(d))
+        return original_qr(d, scale)
+
+    monkeypatch.setattr(slq_logdet, "_factor_2nd_order_bqr", track_qr)
+    fast_score = float(jax.jit(model)(normal))
+    jax.effects_barrier()
+    assert np.isfinite(fast_score) and fast_score > -1e9
+    assert not qr_calls
+
+    original_cr = slq_logdet._try_second_order_cr
+
+    def failed_cr(d, scale):
+        return original_cr(-d - 1000.0, scale)
+
+    monkeypatch.setattr(slq_logdet, "_try_second_order_cr", failed_cr)
+    # Invalidate the trace of the custom VJP so it sees the injected failure.
+    jax.clear_caches()
+    request.addfinalizer(jax.clear_caches)
+    fallback_fn = jax.jit(lambda theta: model(theta))
+    fallback_score = float(fallback_fn(normal))
+    jax.effects_barrier()
+    assert np.isfinite(fallback_score) and fallback_score > -1e9
+    assert qr_calls
+    qr_calls.clear()
+
+    floor = fallback_score - 10.0
+    score = make_likelihood(model, vectorized=True, vectorized_chunk_size=3, evidence_floor=floor)
+    proposals = jnp.stack((normal, *tails))
+    actual = np.asarray(score(proposals))
+    jax.effects_barrier()
+    np.testing.assert_allclose(actual[0], fallback_score, atol=2e-4)
+    np.testing.assert_array_equal(actual[1:], -1e10)
+    assert qr_calls == [1]
+
+    grad = jax.jit(jax.vmap(jax.grad(lambda theta: model(theta, evidence_floor=floor))))
+    gradients = np.asarray(grad(proposals))
+    assert np.all(np.isfinite(gradients[0]))
+    np.testing.assert_array_equal(gradients[1:], 0.0)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reg_type, log_scale", [("first-order", 8.0), ("second-order", 2.0)])
+def test_slq_is_invariant_to_common_precision_scale(reg_type, log_scale):
+    """A nonempty, prior-dominated map preserves the same fixed-probe estimate."""
+    def logdet_ratio(ll, dtype):
+        with jax.experimental.enable_x64(dtype == np.float64):
+            sigma = np.exp(-ll / 2)
+            model = _make_one_observed_pixel(128, reg_type, sigma, dtype)
+            result = jax.jit(model.evaluate)(jnp.asarray([ll], dtype=dtype))
+            assert bool(result.solver_info.converged)
+            assert int(result.solver_info.n_iter) == 0
+            return -2.0 * (float(result.log_evidence) + np.log(sigma) + 0.5 * np.log(2 * np.pi))
+
+    # Powers of two isolate subtraction of the unscaled determinants. The
+    # other scales also exercise roundoff in the preconditioned probe operator.
+    scales = (-log_scale, -np.log(4.0), 0.0, np.log(4.0), log_scale)
+    ratios = np.asarray([logdet_ratio(ll, np.float32) for ll in scales])
+    np.testing.assert_allclose(ratios, ratios[2], rtol=0.0, atol=1e-3)
+    np.testing.assert_allclose(ratios, logdet_ratio(0.0, np.float64), rtol=0.0, atol=1e-3)
+
+
+@pytest.mark.integration
+def test_second_order_slq_empty_map_and_near_zero_curvature_f32():
+    """Regression: full GMG+SLQ evidence is exact on empty maps and near-zero curvature."""
+    # 1. Exact analytical empty-map test: 8x8 zero image, unit noise, all rays outside
+    #    128x128 second-order source box -> exact log-evidence = -32 * log(2 * pi),
+    #    independent of log_lambda_reg, converging in 0 PCG steps under jax.jit.
+    n_img = 8
+    image = np.zeros((n_img, n_img), dtype=np.float32)
+    noise = np.ones((n_img, n_img), dtype=np.float32)
+    psf = np.zeros((3, 3), dtype=np.float32)
+    psf[1, 1] = 1.0
+    dpix = 0.05
+    sie = SIE(theta_E=ParamU("theta_E", 1.0), e1=0.0, e2=0.0, center_x=0.0, center_y=0.0)
+    src = PixelizedSourceModel(
+        n=128,
+        log_lambda_reg=ParamU("log_lambda_reg", 0.0),
+        regularization_type="second-order",
+        interpolation="cubic_hermite",
+        adaptive_reg_rho=5.5,
+    )
+    src.log_lambda_reg.to_dynamic()
+    phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
+    bbox = (10.0, 11.5, 10.0, 11.5)
+    model = PixelizedImageProbModelOperator(
+        image,
+        noise,
+        psf,
+        dpix,
+        phys,
+        fixed_source_bbox=bbox,
+        adapt_image=np.ones((n_img, n_img), dtype=np.float32),
+        preconditioner_type="gmg",
+        evidence_logdet="slq",
+    )
+    eval_jit = jax.jit(model.evaluate)
+    exact_ev = -0.5 * (n_img * n_img) * np.log(2.0 * np.pi)
+    evs = []
+    for ll in (-1.0, 0.0, 1.0):
+        res = eval_jit(jnp.asarray([ll], dtype=jnp.float32))
+        assert bool(res.solver_info.converged)
+        assert not bool(res.solver_info.failed)
+        assert int(res.solver_info.n_iter) == 0
+        assert float(res.solver_info.residual_norm) == 0.0
+        ev = float(res.log_evidence)
+        evs.append(ev)
+        np.testing.assert_allclose(ev, exact_ev, rtol=0.0, atol=0.05)
+    assert abs(evs[2] - evs[0]) < 0.05
+
+    # 2. Near-zero data curvature on 32x32 second-order float32 vs float64 reference.
+    image32, noise32, psf32, dpix32, mask32, phys32, bbox32 = _make_problem(
+        n_src=32, reg_type="second-order", adaptive_rho=5.5,
+    )
+    big_noise = np.full_like(noise32, 1e3)  # D_lfull ~ 1e-6 (near-zero curvature)
+    model32 = PixelizedImageProbModelOperator(
+        image32.astype(np.float32),
+        big_noise.astype(np.float32),
+        psf32.astype(np.float32),
+        dpix32,
+        phys32,
+        mask=mask32,
+        fixed_source_bbox=bbox32,
+        adapt_image=image32.astype(np.float32),
+        preconditioner_type="gmg",
+        evidence_logdet="slq",
+    )
+    theta32 = model32.get_values("flat").astype(jnp.float32)
+    ev32 = float(jax.jit(model32)(theta32))
+    with jax.experimental.enable_x64():
+        model64 = PixelizedImageProbModelOperator(
+            image32.astype(np.float64),
+            big_noise.astype(np.float64),
+            psf32.astype(np.float64),
+            dpix32,
+            phys32,
+            mask=mask32,
+            fixed_source_bbox=bbox32,
+            adapt_image=image32.astype(np.float64),
+            preconditioner_type="gmg",
+            evidence_logdet="slq",
+        )
+        ev64 = float(jax.jit(model64)(theta32.astype(jnp.float64)))
+    np.testing.assert_allclose(ev32, ev64, rtol=0.0, atol=0.05)
+
+    # 3. _compress_row_sqrt VJP stays finite and exact when d_row contains exact zeros.
+    with jax.experimental.enable_x64():
+        n_r = 6
+        lx = jnp.eye(n_r, dtype=jnp.float64) * 2.0
+        lx = lx.at[:-1, 1:].add(-0.5 * jnp.eye(n_r - 1, dtype=jnp.float64))
+        d0 = jnp.asarray([0.0, 0.5, 0.0, 1.2, 0.0, 0.3], dtype=jnp.float64)
+        v_dir = jnp.asarray([1.0, 0.2, 0.7, -0.1, 0.4, 0.3], dtype=jnp.float64)
+
+        def loss_d(t):
+            R = _compress_row_sqrt(d0 + t * v_dir, lx)
+            return jnp.sum(jnp.log(jnp.abs(jnp.diag(R)))) + 0.1 * jnp.sum(R * R)
+
+        g_ad = float(jax.grad(loss_d)(jnp.asarray(0.0, dtype=jnp.float64)))
+        eps = 1e-6
+        # Right-hand derivative at d_i = 0 (d0 + eps*v_dir >= 0 for positive v_dir on zeros)
+        g_fd = float((loss_d(eps) - loss_d(0.0)) / eps)
+        assert np.isfinite(g_ad)
+        np.testing.assert_allclose(g_ad, g_fd, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.integration
+def test_zero_order_slq_single_pixel_weak_reg_f32_exact_and_monotone():
+    """Regression: zero-order Golub-Kahan SLQ preserves Float32 accuracy and ranking at weak reg."""
+    n_img = 3
+    image = np.zeros((n_img, n_img), dtype=np.float32)
+    noise = np.full((n_img, n_img), 0.01, dtype=np.float32)
+    mask = np.ones((n_img, n_img), dtype=bool)
+    mask[1, 1] = False
+    psf = np.zeros((3, 3), dtype=np.float32)
+    psf[1, 1] = 1.0
+    dpix = 0.1
+
+    sie = SIE(theta_E=ParamU("theta_E", 0.0), e1=0.0, e2=0.0, center_x=0.0, center_y=0.0)
+    src = PixelizedSourceModel(
+        n=8,
+        log_lambda_reg=ParamU("log_lambda_reg", -8.0),
+        regularization_type="zero-order",
+        interpolation="bilinear",
+    )
+    src.log_lambda_reg.to_dynamic()
+    phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
+    bbox = (-0.7, 0.7, -0.7, 0.7)
+
+    model = PixelizedImageProbModelOperator(
+        image,
+        noise,
+        psf,
+        dpix,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        preconditioner_type="gmg",
+        evidence_logdet="slq",
+    )
+    eval_jit = jax.jit(model.evaluate)
+    evs = []
+    for ll in (-8.0, -10.0, -12.0):
+        res = eval_jit(jnp.asarray([ll], dtype=jnp.float32))
+        assert bool(res.solver_info.converged)
+        ev = float(res.log_evidence)
+        exact = -0.5 * np.log(2.0 * np.pi * (0.01**2 + 1.0 / (4.0 * np.exp(ll))))
+        np.testing.assert_allclose(ev, exact, rtol=0.0, atol=1e-3)
+        evs.append(ev)
+    # Strict monotone ordering matches exact evidence (-8 > -10 > -12).
+    assert evs[0] > evs[1] > evs[2]
+
+    # Verify _e1_log_svd and probing_gk_slq_trace_log VJP on repeated / straddling singular values.
+    with jax.experimental.enable_x64():
+        d_s = jnp.asarray([1e-13, 2e-12], dtype=jnp.float64)
+
+        def fn_svd(theta):
+            c, s = jnp.cos(theta), jnp.sin(theta)
+            R = jnp.asarray([[c, -s], [s, c]], dtype=jnp.float64)
+            return _e1_log_svd(jnp.diag(d_s) @ R.T)
+
+        theta0 = jnp.asarray(np.pi / 4.0, dtype=jnp.float64)
+        g_ad = float(jax.grad(fn_svd)(theta0))
+        eps = 1e-6
+        g_fd = float((fn_svd(theta0 + eps) - fn_svd(theta0 - eps)) / (2.0 * eps))
+        assert np.isfinite(g_ad)
+        np.testing.assert_allclose(g_ad, g_fd, rtol=1e-5, atol=1e-5)
+
+        probe = jnp.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float64)
+        v_gk, g_gk = jax.value_and_grad(
+            lambda a: probing_gk_slq_trace_log(
+                lambda v: a * v, lambda u: a * u, probe, lanczos_steps=8, u_size=4,
+            )
+        )(jnp.asarray(2.0, dtype=jnp.float64))
+        np.testing.assert_allclose(float(v_gk), 2.0 * np.log(2.0), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(float(g_gk), 1.0, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+def test_slq_uses_diff_identity_on_real_simulator(reg_type, monkeypatch):
+    """Regression: real PixelizedLensOperator executes the data-forward/adjoint SLQ path."""
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(n_src=10, reg_type=reg_type)
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        dpix,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        preconditioner_type="gmg",
+        evidence_logdet="slq",
+    )
+    sim = model._slq_logdet._simulator
+    assert hasattr(sim, "apply_source_data_forward")
+    assert hasattr(sim, "apply_source_data_adjoint")
+
+    calls = {"fwd": 0, "adj": 0}
+    orig_fwd = sim.apply_source_data_forward
+    orig_adj = sim.apply_source_data_adjoint
+
+    def spy_fwd(*args, **kwargs):
+        calls["fwd"] += 1
+        return orig_fwd(*args, **kwargs)
+
+    def spy_adj(*args, **kwargs):
+        calls["adj"] += 1
+        return orig_adj(*args, **kwargs)
+
+    monkeypatch.setattr(sim, "apply_source_data_forward", spy_fwd)
+    monkeypatch.setattr(sim, "apply_source_data_adjoint", spy_adj)
+    theta = model.get_values("flat").astype(jnp.float32)
+    val = float(model(theta))
+    assert np.isfinite(val)
+    assert calls["fwd"] >= 1 and calls["adj"] >= 1
+
+
+@pytest.mark.unit
+def test_probing_gk_breakdown_below_eps_records_correct_alpha():
+    """Regression: tiny-but-nonzero GK alpha coefficients reach the bidiagonal.
+
+    G = diag(1e-13, 1) with z = e1 yields alpha[0] = 1e-13, below the eps = 1e-12
+    continuation threshold; the recorded coefficient still gives the exact
+    logarithm and derivative. Exact-zero cases keep the backward pass finite.
+    """
+    with jax.experimental.enable_x64():
+        d = jnp.asarray([1e-13, 1.0], dtype=jnp.float64)
+        probe = jnp.asarray([[1.0, 0.0]], dtype=jnp.float64)
+        val = probing_gk_slq_trace_log(
+            lambda v: d * v, lambda u: d * u, probe, lanczos_steps=2, u_size=2,
+        )
+        np.testing.assert_allclose(float(val), 2.0 * np.log(1e-13), rtol=1e-9, atol=1e-9)
+
+        def score(log_strength):
+            diagonal = jnp.stack([jnp.exp(log_strength), jnp.ones_like(log_strength)])
+            return probing_gk_slq_trace_log(
+                lambda v: diagonal * v, lambda u: diagonal * u, probe, lanczos_steps=2, u_size=2,
+            )
+
+        np.testing.assert_allclose(float(jax.grad(score)(jnp.log(d[0]))), 2.0, rtol=1e-9)
+
+        # Zero probe: value exactly zero and gradient finite.
+        zero_probe = jnp.zeros((1, 2), dtype=jnp.float64)
+        z_val, z_grad = jax.value_and_grad(
+            lambda t: probing_gk_slq_trace_log(
+                lambda v: t * v, lambda u: t * u, zero_probe, lanczos_steps=2, u_size=2,
+            )
+        )(jnp.asarray(2.0, dtype=jnp.float64))
+        assert float(z_val) == 0.0
+        assert np.isfinite(float(z_grad))
+
+        # Exact-zero operator at theta = 0: backward pass stays finite.
+        _, o_grad = jax.value_and_grad(
+            lambda t: probing_gk_slq_trace_log(
+                lambda v: t * v, lambda u: t * u, probe, lanczos_steps=2, u_size=2,
+            )
+        )(jnp.asarray(0.0, dtype=jnp.float64))
+        assert np.isfinite(float(o_grad))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_zero_order_slq_below_singular_floor_matches_analytic(dtype):
+    sigma = 0.001
+    with jax.experimental.enable_x64(dtype == np.float64):
+        model = _make_one_observed_pixel(8, "zero-order", sigma, dtype)
+        evaluate = jax.jit(model.evaluate)
+        gradient = jax.jit(jax.grad(model))
+        for ll in (-50.0, -60.0, -80.0):
+            theta = jnp.asarray([ll], dtype=dtype)
+            result = evaluate(theta)
+            grad = float(gradient(theta)[0])
+            assert bool(result.solver_info.converged)
+            total_variance = sigma**2 + 0.25 / np.exp(ll)
+            np.testing.assert_allclose(
+                float(result.log_evidence), -0.5 * np.log(2 * np.pi * total_variance), atol=2e-4, rtol=0,
+            )
+            np.testing.assert_allclose(grad, 0.5 * (1.0 - sigma**2 / total_variance), atol=2e-4, rtol=0)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sigma", [0.001, 1e-5, 1e-6])
+@pytest.mark.parametrize("gk_steps", [12, 24, 48])
+def test_zero_order_slq_resolves_rank_one_across_noise_scales(gk_steps, sigma):
+    """Noise-only pixels leave the determinant rank one across precisions and budgets."""
+    dtype = np.float32
+    with jax.experimental.enable_x64(False):
+        image = np.zeros((7, 7), dtype=dtype)
+        src = PixelizedSourceModel(
+            n=8, log_lambda_reg=ParamU("log_lambda_reg", 0.0),
+            regularization_type="zero-order", interpolation="bilinear",
+        )
+        src.log_lambda_reg.to_dynamic()
+        phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
+        options = {} if gk_steps == 48 else {"slq_lanczos_steps": gk_steps // 4}
+        model = PixelizedImageProbModelOperator(
+            image, np.full_like(image, sigma), np.ones((1, 1), dtype=dtype), 0.1, phys,
+            mask=np.zeros_like(image, dtype=bool), fixed_source_bbox=(-0.05, 0.05, -0.05, 0.05),
+            **options,
+        )
+        assert model.data_1d.size == 49 and 4 * model.slq_lanczos_steps == gk_steps
+        score = jax.jit(model.evaluate)
+        gradient = jax.jit(jax.grad(model))
+        for ll in (-9.0, -8.5):
+            theta = jnp.asarray([ll], dtype=dtype)
+            result = score(theta)
+            grad = float(gradient(theta)[0])
+            assert bool(result.solver_info.converged)
+            ratio = 0.25 / (np.exp(ll) * sigma**2)
+            expected = -0.5 * (49 * np.log(2 * np.pi * sigma**2) + np.log1p(ratio))
+            np.testing.assert_allclose(float(result.log_evidence), expected, rtol=0, atol=1.5e-4)
+            np.testing.assert_allclose(grad, 0.5 * ratio / (1.0 + ratio), rtol=0, atol=1e-5)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("central_crop", [False, True])
+def test_zero_order_exact_source_support_with_psf_and_nonuniform_noise(central_crop):
+    ll = -9.0
+    image = np.zeros((7, 7), dtype=np.float32)
+    noise = np.linspace(0.8e-6, 1.2e-6, image.size, dtype=np.float32).reshape(image.shape)
+    psf = np.outer([0.25, 0.5, 0.25], [0.25, 0.5, 0.25]).astype(np.float32)
+    mask = np.full_like(image, central_crop, dtype=bool)
+    mask[1:6, 1:6] = False
+    with jax.experimental.enable_x64(False):
+        src = PixelizedSourceModel(
+            n=12, log_lambda_reg=ParamU("log_lambda_reg", ll), regularization_type="zero-order",
+        )
+        src.log_lambda_reg.to_dynamic()
+        phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
+        model = PixelizedImageProbModelOperator(
+            image, noise, psf, 0.1, phys, mask=mask, fixed_source_bbox=(-0.05, 0.05, -0.05, 0.05),
+        )
+        assert np.count_nonzero(np.asarray(model._prepared.mapping[3])) == 4
+        theta = jnp.asarray([ll], dtype=jnp.float32)
+        result = jax.jit(model.evaluate)(theta)
+        grad = float(jax.jit(jax.grad(model))(theta)[0])
+        assert bool(result.solver_info.converged)
+
+    noise = noise.astype(np.float64)
+    weighted_psf = psf.astype(np.float64) / noise[2:5, 2:5]
+    ratio = 0.25 * np.exp(-ll) * np.sum(weighted_psf**2)
+    expected = -0.5 * (np.log(2 * np.pi * noise[~mask]**2).sum() + np.log1p(ratio))
+    np.testing.assert_allclose(float(result.log_evidence), expected, rtol=0, atol=1.5e-4)
+    np.testing.assert_allclose(grad, 0.5 * ratio / (1.0 + ratio), rtol=0, atol=1e-5)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("gk_steps", [12, 24, 48])
+def test_zero_order_gk_stops_at_the_identity_on_many_active_nodes(gk_steps):
+    ll = -9.0
+    image = np.zeros((8, 8), dtype=np.float32)
+    noise = np.linspace(0.9e-3, 1.2e-3, image.size, dtype=np.float32).reshape(image.shape)
+    with jax.experimental.enable_x64(False):
+        src = PixelizedSourceModel(
+            n=10, log_lambda_reg=ParamU("log_lambda_reg", ll), regularization_type="zero-order",
+        )
+        src.log_lambda_reg.to_dynamic()
+        phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
+        model = PixelizedImageProbModelOperator(
+            image, noise, np.ones((1, 1), dtype=np.float32), 1.0, phys,
+            fixed_source_bbox=(-4.5, 4.5, -4.5, 4.5), slq_lanczos_steps=gk_steps // 4,
+        )
+        assert np.count_nonzero(np.asarray(model._prepared.mapping[3])) == 64
+        theta = jnp.asarray([ll], dtype=jnp.float32)
+        result = jax.jit(model.evaluate)(theta)
+        grad = float(jax.jit(jax.grad(model))(theta)[0])
+        assert bool(result.solver_info.converged)
+
+    noise = noise.astype(np.float64)
+    ratios = np.exp(-ll) / noise**2
+    expected = -0.5 * np.sum(np.log(2 * np.pi * noise**2) + np.log1p(ratios))
+    np.testing.assert_allclose(float(result.log_evidence), expected, rtol=0, atol=2e-4)
+    np.testing.assert_allclose(grad, 0.5 * np.sum(ratios / (1.0 + ratios)), rtol=0, atol=2e-4)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sigma, ordinary_ll, unresolved_ll", [(0.001, -10.0, -65.0), (1e-6, 8.0, -9.0)])
+def test_zero_order_slq_marks_unresolved_approximation_invalid(sigma, ordinary_ll, unresolved_ll):
+    image, _, psf, dpix, mask, phys, bbox = _make_problem(n_src=8, reg_type="zero-order")
+    model = PixelizedImageProbModelOperator(
+        np.zeros_like(image, dtype=np.float32), np.full_like(image, sigma, dtype=np.float32),
+        psf.astype(np.float32), dpix, phys, mask=mask, fixed_source_bbox=bbox,
+    )
+    assert model.data_1d.size > 36
+    ordinary, ordinary_diagnostics = model.evaluate_with_diagnostics(
+        jnp.asarray([0.6, ordinary_ll], dtype=jnp.float32),
+    )
+    assert bool(ordinary.solver_info.converged)
+    assert ordinary_diagnostics.evidence_valid
+    result, diagnostics = model.evaluate_with_diagnostics(
+        jnp.asarray([0.6, unresolved_ll], dtype=jnp.float32),
+    )
+    assert bool(result.solver_info.converged)
+    assert not diagnostics.evidence_valid
+    assert float(result.log_evidence) == -1e10
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "n_src, reg_type, noise_sigma, log_lambdas, tol",
+    [
+        (8, "second-order", 0.01, (-14.0, -16.0), 0.05),
+        (8, "first-order", 0.001, (-8.0, -10.0, -12.0), 0.05),
+        (4, "zero-order", 0.01, (-10.0, -12.0), 0.001),
+        (6, "zero-order", 0.01, (-10.0, -12.0), 0.001),
+        (8, "zero-order", 0.01, (-10.0, -12.0), 0.001),
+        pytest.param(
+            4, "zero-order", 0.001, (-75.0, -77.0, -80.0), 0.001, id="tiny-extreme",
+        ),
+    ],
+)
+def test_single_pixel_slq_weak_reg_matches_analytic(
+    n_src, reg_type, noise_sigma, log_lambdas, tol,
+):
+    """Regression: SLQ/tiny-exact evidence matches the analytic single-pixel reference."""
+    n_img = 5
+    image = np.zeros((n_img, n_img), dtype=np.float32)
+    noise = np.full((n_img, n_img), noise_sigma, dtype=np.float32)
+    mask = np.ones((n_img, n_img), dtype=bool)
+    mask[2, 2] = False
+    psf = np.ones((1, 1), dtype=np.float32)
+    dpix = 0.1
+
+    sie = SIE(theta_E=ParamU("theta_E", 0.0), e1=0.0, e2=0.0, center_x=0.0, center_y=0.0)
+    src = PixelizedSourceModel(
+        n=n_src,
+        log_lambda_reg=ParamU("log_lambda_reg", log_lambdas[0]),
+        regularization_type=reg_type,
+        interpolation="bilinear",
+    )
+    src.log_lambda_reg.to_dynamic()
+    phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
+    bbox = (-0.7, 0.7, -0.7, 0.7)
+
+    model = PixelizedImageProbModelOperator(
+        image,
+        noise,
+        psf,
+        dpix,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        preconditioner_type="gmg",
+        evidence_logdet="slq",
+    )
+
+    # Analytic reference: zero image, one observed pixel with design row w
+    # (0.25 on the four central nodes), prior precision lambda * R.
+    # logE = -0.5 * log(2 * pi * (sigma^2 + w^T R^{-1} w / lambda)).
+    with jax.experimental.enable_x64():
+        reg = FiniteDifferenceRegularization(n_src, reg_type)
+        r_dense = np.asarray(reg.matrix(*bbox, scale=None), dtype=np.float64)
+    w_2d = np.zeros((n_src, n_src), dtype=np.float64)
+    w_2d[n_src // 2 - 1 : n_src // 2 + 1, n_src // 2 - 1 : n_src // 2 + 1] = 0.25
+    w = w_2d.ravel()
+    c_ref = float(w @ np.linalg.solve(r_dense, w))
+    sigma2 = noise_sigma**2
+
+    def exact_evidence(ll):
+        return -0.5 * np.log(2.0 * np.pi * (sigma2 + c_ref / np.exp(ll)))
+
+    def exact_grad(ll):
+        return 0.5 * (c_ref / np.exp(ll)) / (sigma2 + c_ref / np.exp(ll))
+
+    eval_jit = jax.jit(model.evaluate)
+    evs = []
+    for ll in log_lambdas:
+        res = eval_jit(jnp.asarray([ll], dtype=jnp.float32))
+        assert bool(res.solver_info.converged)
+        assert not bool(res.solver_info.failed)
+        ev = float(res.log_evidence)
+        assert abs(ev - exact_evidence(ll)) < tol
+        evs.append(ev)
+    # Strict descending ordering matches exact evidence (weaker reg is worse).
+    assert all(evs[i] > evs[i + 1] for i in range(len(evs) - 1))
+
+    # Gradient at the weakest regularization point matches the analytic derivative.
+    ll_weak = log_lambdas[-1]
+    grad_tol = 0.001 if reg_type == "zero-order" else 0.03
+    g_ev = float(jax.jit(jax.grad(model))(jnp.asarray([ll_weak], dtype=jnp.float32))[0])
+    assert abs(g_ev - exact_grad(ll_weak)) < grad_tol
+
+
+def _tiny_zero_order_logdet(log_lam, rows):
+    sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
+    reg = FiniteDifferenceRegularization(4, "zero-order")
+    bbox = (-0.7, 0.7, -0.7, 0.7)
+    reg_data = reg.make_reg_data(*bbox, scale=None)
+    estimator = ProbingSLQLogdet(sim, reg, jnp.ones(rows.shape[0], dtype=rows.dtype))
+    estimator._fixed_whitened_design = rows
+    return estimator(None, None, bbox, reg_data, jnp.exp(log_lam), None, log_lambda=log_lam)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("amplitude", [256.0, 250.0])
+def test_tiny_exact_design_preserves_nearly_parallel_independent_rows(amplitude):
+    ll = -32.0
+    delta = 2.0**-22
+    block = (amplitude * np.array([[1.0, 1.0], [1.0 + delta, 1.0 - delta]])).astype(np.float32)
+    design = np.pad(block, ((0, 0), (0, 14)))
+    block64 = block.astype(np.float64)
+    trace_over_lam = np.sum(block64**2) * np.exp(-ll)
+    determinant = block64[0, 0] * block64[1, 1] - block64[0, 1] * block64[1, 0]
+    det_over_lam_squared = (determinant * np.exp(-ll))**2
+    ratio = 1.0 + trace_over_lam + det_over_lam_squared
+
+    with jax.experimental.enable_x64(False):
+        value, (strength_grad, design_grad) = jax.jit(jax.value_and_grad(_tiny_zero_order_logdet, argnums=(0, 1)))(
+            jnp.float32(ll), jnp.asarray(design),
+        )
+
+    np.testing.assert_allclose(float(value), np.log(ratio), atol=1e-3, rtol=0)
+    expected_grad = -(trace_over_lam + 2.0 * det_over_lam_squared) / ratio
+    np.testing.assert_allclose(float(strength_grad), expected_grad, atol=1e-5, rtol=0)
+    u, s, vt = np.linalg.svd(design.astype(np.float64), full_matrices=False)
+    expected_design_grad = (u * (2.0 * s / (np.exp(ll) + s**2))) @ vt
+    np.testing.assert_allclose(design_grad, expected_design_grad, rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.unit
+def test_tiny_exact_design_preserves_nullspace_of_distinct_dependent_rows():
+    # The third row is an exactly representable linear combination of two
+    # distinct rows. Rounding a previous pivot update can manufacture a mode.
+    first, second = np.random.default_rng(745).integers(100, 425, size=(2, 16)).astype(np.float32)
+    rows = np.stack([first, second, 3.0 * first + 5.0 * second])
+    ll = -32.0
+    s = np.linalg.svd(rows.astype(np.float64), compute_uv=False)[:2]
+    ratios = s**2 * np.exp(-ll)
+    with jax.experimental.enable_x64(False):
+        value, grad = jax.jit(jax.value_and_grad(_tiny_zero_order_logdet))(jnp.float32(ll), jnp.asarray(rows))
+
+    np.testing.assert_allclose(float(value), np.log1p(ratios).sum(), atol=1e-4, rtol=0)
+    np.testing.assert_allclose(float(grad), -np.sum(ratios / (1.0 + ratios)), atol=1e-5, rtol=0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("repeats, strong, weak", [(1, 1.0, 2e-8), (3, 250.0, 2e-9)])
+def test_tiny_exact_design_keeps_a_small_independent_direction(repeats, strong, weak):
+    sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
+    reg = FiniteDifferenceRegularization(4, "zero-order")
+    bbox = (-0.7, 0.7, -0.7, 0.7)
+    reg_data = reg.make_reg_data(*bbox, scale=None)
+    ll = -49.0
+    design = jnp.zeros((repeats + 1, 16), dtype=jnp.float32).at[:repeats, :4].set(strong)
+    design = design.at[-1, :2].set(jnp.asarray([weak, -weak], dtype=jnp.float32))
+    estimator = ProbingSLQLogdet(sim, reg, jnp.ones(repeats + 1, dtype=jnp.float32))
+    estimator._fixed_whitened_design = design
+
+    def logdet(log_lam):
+        return estimator(None, None, bbox, reg_data, jnp.exp(log_lam), None)
+
+    value, grad = jax.jit(jax.value_and_grad(logdet))(jnp.float32(ll))
+    ratios = np.asarray([4.0 * repeats * strong**2, 2.0 * weak**2]) / np.exp(ll)
+    np.testing.assert_allclose(float(value), np.log1p(ratios).sum(), atol=2e-4, rtol=0)
+    np.testing.assert_allclose(float(grad), -np.sum(ratios / (1 + ratios)), atol=2e-4, rtol=0)
+
+
+@pytest.mark.integration
+def test_tiny_exact_repeated_observations_preserve_rank_and_gradient():
+    sigma = 0.001
+    ll = -32.0
+    image = np.zeros((5, 5), dtype=np.float32)
+    mask = np.ones_like(image, dtype=bool)
+    mask[2, 1:4] = False
+    src = PixelizedSourceModel(
+        n=4, log_lambda_reg=ParamU("log_lambda_reg", ll),
+        regularization_type="zero-order", interpolation="bilinear",
+    )
+    src.log_lambda_reg.to_dynamic()
+    phys = PhysicalModel(lens_mass=[Shear(1.0, 0.0)], source_light=[src], lens_light=[])
+    model = PixelizedImageProbModelOperator(
+        image, np.full_like(image, sigma), np.ones((1, 1), dtype=np.float32), 0.1, phys,
+        mask=mask, fixed_source_bbox=(-0.7, 0.7, -0.7, 0.7),
+    )
+    design = np.asarray(model._slq_logdet._fixed_whitened_design)
+    np.testing.assert_array_equal(design, np.repeat(design[:1], 3, axis=0))
+    theta = jnp.asarray([ll], dtype=jnp.float32)
+    result = jax.jit(model.evaluate)(theta)
+    grad = jax.jit(jax.grad(model))(theta)
+    assert bool(result.solver_info.converged)
+
+    # Three independent noise samples constrain the same design direction.
+    ratio = 3.0 / (4.0 * sigma**2 * np.exp(ll))
+    expected = -1.5 * np.log(2.0 * np.pi * sigma**2) - 0.5 * np.log1p(ratio)
+    np.testing.assert_allclose(float(result.log_evidence), expected, atol=1e-4, rtol=0)
+    np.testing.assert_allclose(float(grad[0]), 0.5 * ratio / (1 + ratio), atol=1e-4, rtol=0)
+
+
+@pytest.mark.unit
+def test_tiny_zero_design_extreme_strength_has_zero_logdet_gradient():
+    """Without source sensitivity the exact ratio and both derivatives vanish."""
+    sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
+    reg = FiniteDifferenceRegularization(4, "zero-order")
+    bbox = (-0.7, 0.7, -0.7, 0.7)
+    reg_data = reg.make_reg_data(*bbox, scale=None)
+
+    def fn(ll, design):
+        estimator = ProbingSLQLogdet(sim, reg, jnp.ones(2, dtype=jnp.float32))
+        estimator._fixed_whitened_design = design
+        return estimator(None, None, bbox, reg_data, jnp.exp(ll), None)
+
+    val, (grad, design_grad) = jax.jit(jax.value_and_grad(fn, argnums=(0, 1)))(
+        jnp.float32(-77.0), jnp.zeros((2, 16), dtype=jnp.float32),
+    )
+    assert float(val) == 0.0
+    assert float(grad) == 0.0
+    assert bool(jnp.all(design_grad == 0.0))

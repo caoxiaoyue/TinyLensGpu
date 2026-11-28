@@ -1312,6 +1312,7 @@ def build_stage_m1_likelihood(
     circular_mask=None,
     *, source_interpolation=None,
     evidence_logdet=EVIDENCE_LOGDET, evidence_block_size=EVIDENCE_BLOCK_SIZE,
+    **evidence_kwargs,
 ):
     """Build M1: SIE+shear free, source lambda constrained around M0."""
     sie, shear = _sie_mass_from_stage(stage_a)
@@ -1352,6 +1353,7 @@ def build_stage_m1_likelihood(
         evidence_block_size=evidence_block_size,
         source_bbox_padding=SOURCE_BBOX_PADDING,
         fixed_source_bbox=source_bbox,
+        **evidence_kwargs,
     )
 
 

@@ -18,14 +18,31 @@ import jax.scipy.linalg as jsl
 from jax import Array, lax
 
 from TinyLensGpu.utils.curvature_operator import CurvatureOperator
+from TinyLensGpu.utils.gmg_preconditioner import GMGPreconditioner, apply_gmg
+
+
+class FastBlockDiagPreconditioner(NamedTuple):
+    """Uniform stacked block-diagonal preconditioner with pre-inverted ``L^{-1}``."""
+
+    block_chols: Array
+    block_linvs: Array
+    block_masks: Array
 
 
 class BlockSchurPreconditioner(NamedTuple):
-    """Cholesky data for an arrowhead source/lens-light preconditioner."""
-    source_chols: Array | list[Array]
-    source_masks: Array | list[Array]
+    """Cholesky or general-source data for an arrowhead source/lens preconditioner.
+
+    ``source_masks is None`` signals a general source preconditioner (such as
+    :class:`GMGPreconditioner` or :class:`FastBlockDiagPreconditioner`) stored
+    in ``source_chols``. Optional ``inv_cross`` (``B^{-1} C``) and
+    ``schur_linv`` (``L_S^{-1}``) enable single-solve SPD Schur application.
+    """
+    source_chols: Any
+    source_masks: Array | list[Array] | None
     cross: Array
     schur_chol: Array
+    inv_cross: Array | None = None
+    schur_linv: Array | None = None
 
 
 class MaskedPreconditioner(NamedTuple):
@@ -45,12 +62,23 @@ class MaskedBlockSchurPreconditioner(NamedTuple):
     remaining guaranteed SPD on the free subspace by congruence.
     """
 
-    source_chols: Array | list[Array]
-    source_masks: Array | list[Array]
+    source_chols: Any
+    source_masks: Array | list[Array] | None
     cross: Array
     sub_schur_chol: Array
     free_s: Array
     free_l: Array
+    sub_schur_linv: Array | None = None
+
+
+def prepare_schur_factor_inverse(chol: Array) -> Array | None:
+    """Cache the inverse lower factor for scalar or Float64 Schur blocks."""
+    # Float32 joint fits with collinear lens bases are sensitive to rounding
+    # in the preconditioner. Keep triangular solves for multi-basis blocks.
+    if chol.shape[0] > 1 and chol.dtype != jnp.float64:
+        return None
+    eye = jnp.eye(chol.shape[0], dtype=chol.dtype)
+    return jsl.solve_triangular(chol, eye, lower=True)
 
 
 def build_masked_preconditioner(
@@ -60,7 +88,10 @@ def build_masked_preconditioner(
 ):
     """Build an SPD preconditioner restricted to the free mask ``free`` (0/1 float)."""
     if use_exact_schur and isinstance(preconditioner, BlockSchurPreconditioner):
-        source_chols, source_masks, cross, schur_chol = preconditioner
+        source_chols = preconditioner.source_chols
+        source_masks = preconditioner.source_masks
+        cross = preconditioner.cross
+        schur_chol = preconditioner.schur_chol
         n_source = cross.shape[0]
         free_s = free[:n_source]
         free_l = free[n_source:]
@@ -97,6 +128,7 @@ def build_masked_preconditioner(
             sub_schur_chol=sub_chol,
             free_s=free_s,
             free_l=free_l,
+            sub_schur_linv=prepare_schur_factor_inverse(sub_chol),
         )
     return MaskedPreconditioner(preconditioner, free)
 
@@ -117,8 +149,11 @@ class PrincipalBlockPreconditioner(NamedTuple):
     inverse_chols: Array | None = None
 
 
-def _chol_solve(chol: Array, rhs: Array) -> Array:
-    """Solve ``chol @ chol.T @ x = rhs`` for a lower Cholesky factor."""
+def _chol_solve(chol: Array, rhs: Array, *, inverse_chol: Array | None = None) -> Array:
+    """Solve with a lower Cholesky factor, using its cached inverse when available."""
+    if inverse_chol is not None:
+        work = jnp.matmul(inverse_chol, rhs, precision="highest")
+        return jnp.matmul(inverse_chol.T, work, precision="highest")
     work = jsl.solve_triangular(chol, rhs, lower=True)
     return jsl.solve_triangular(chol.T, work, lower=False)
 
@@ -143,6 +178,28 @@ def solve_source_blocks(
     return jnp.zeros_like(rhs).at[block_masks].set(solved)
 
 
+def apply_source_preconditioner(source_chols, source_masks, rhs: Array) -> Array:
+    """Apply the source preconditioner component of a Block-Schur preconditioner."""
+    if source_masks is None:
+        return apply_preconditioner(source_chols, rhs)
+    return solve_source_blocks(source_chols, source_masks, rhs)
+
+
+def _source_preconditioner_diagonal(source_chols, source_masks, n_source: int) -> Array:
+    """Recover the diagonal of the source component of a Block-Schur preconditioner."""
+    if source_masks is None:
+        return preconditioner_diagonal(source_chols, n_source)
+    if isinstance(source_chols, (list, tuple)):
+        source_diagonal = jnp.zeros(n_source, dtype=source_chols[0].dtype)
+        for chol, mask in zip(source_chols, source_masks):
+            source_diagonal = source_diagonal.at[mask].set(jnp.sum(chol**2, axis=1))
+        return source_diagonal
+    source_diagonal_blocks = jnp.sum(source_chols**2, axis=2)
+    return jnp.zeros(n_source, dtype=source_chols.dtype).at[source_masks].set(
+        source_diagonal_blocks
+    )
+
+
 def apply_preconditioner(preconditioner, rhs: Array) -> Array:
     """Apply any preconditioner representation accepted by :func:`pcg_solve`.
 
@@ -151,6 +208,16 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
     The Python type dispatch happens while tracing; all numerical work remains
     in JAX arrays and is accelerator compatible.
     """
+    if isinstance(preconditioner, GMGPreconditioner):
+        return apply_gmg(preconditioner, rhs)
+
+    if isinstance(preconditioner, FastBlockDiagPreconditioner):
+        _, block_linvs, block_masks = preconditioner
+        blocks = rhs[block_masks]
+        work = jnp.einsum("bij,bj->bi", block_linvs, blocks, precision="highest")
+        solved = jnp.einsum("bji,bj->bi", block_linvs, work, precision="highest")
+        return jnp.zeros_like(rhs).at[block_masks].set(solved, unique_indices=True)
+
     if isinstance(preconditioner, MaskedPreconditioner):
         base, mask = preconditioner
         return (
@@ -159,16 +226,22 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
         )
 
     if isinstance(preconditioner, MaskedBlockSchurPreconditioner):
-        source_chols, source_masks, cross, sub_chol, free_s, free_l = preconditioner
+        source_chols = preconditioner.source_chols
+        source_masks = preconditioner.source_masks
+        cross = preconditioner.cross
+        sub_chol = preconditioner.sub_schur_chol
+        free_s = preconditioner.free_s
+        free_l = preconditioner.free_l
+        sub_linv = preconditioner.sub_schur_linv
         n_source = cross.shape[0]
         rhs_source = rhs[:n_source]
         rhs_lens = rhs[n_source:]
-        u_s = free_s * solve_source_blocks(
+        u_s = free_s * apply_source_preconditioner(
             source_chols, source_masks, free_s * rhs_source,
         )
         schur_rhs = free_l * (rhs_lens - cross.T @ u_s)
-        z_l = free_l * _chol_solve(sub_chol, schur_rhs)
-        z_s = free_s * solve_source_blocks(
+        z_l = free_l * _chol_solve(sub_chol, schur_rhs, inverse_chol=sub_linv)
+        z_s = free_s * apply_source_preconditioner(
             source_chols, source_masks, free_s * (rhs_source - cross @ z_l),
         )
         out_s = z_s + (1.0 - free_s) * rhs_source
@@ -189,18 +262,25 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
         return jnp.zeros_like(rhs).at[indices].add(solved * valid)
 
     if isinstance(preconditioner, BlockSchurPreconditioner):
-        source_chols, source_masks, cross, schur_chol = preconditioner
+        source_chols = preconditioner.source_chols
+        source_masks = preconditioner.source_masks
+        cross = preconditioner.cross
+        schur_chol = preconditioner.schur_chol
+        inv_cross = preconditioner.inv_cross
+        schur_linv = preconditioner.schur_linv
         n_source = cross.shape[0]
         rhs_source = rhs[:n_source]
         rhs_lens = rhs[n_source:]
-        source_inverse_rhs = solve_source_blocks(
-            source_chols, source_masks, rhs_source,
-        )
-        schur_rhs = rhs_lens - cross.T @ source_inverse_rhs
-        lens_solution = _chol_solve(schur_chol, schur_rhs)
-        source_solution = solve_source_blocks(
-            source_chols, source_masks,
-            rhs_source - cross @ lens_solution,
+        u_s = apply_source_preconditioner(source_chols, source_masks, rhs_source)
+        if inv_cross is not None:
+            schur_rhs = rhs_lens - inv_cross.T @ rhs_source
+            lens_solution = _chol_solve(schur_chol, schur_rhs, inverse_chol=schur_linv)
+            source_solution = u_s - inv_cross @ lens_solution
+            return jnp.concatenate([source_solution, lens_solution])
+        schur_rhs = rhs_lens - cross.T @ u_s
+        lens_solution = _chol_solve(schur_chol, schur_rhs, inverse_chol=schur_linv)
+        source_solution = apply_source_preconditioner(
+            source_chols, source_masks, rhs_source - cross @ lens_solution,
         )
         return jnp.concatenate([source_solution, lens_solution])
 
@@ -213,6 +293,15 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
 
 def preconditioner_diagonal(preconditioner, size: int) -> Array:
     """Recover the diagonal of the SPD matrix represented by a preconditioner."""
+    if isinstance(preconditioner, GMGPreconditioner):
+        return preconditioner.diag_flat
+
+    if isinstance(preconditioner, FastBlockDiagPreconditioner):
+        block_chols, _, block_masks = preconditioner
+        return jnp.zeros(size, dtype=block_chols.dtype).at[block_masks].set(
+            jnp.sum(block_chols**2, axis=2)
+        )
+
     if isinstance(preconditioner, PrincipalBlockPreconditioner):
         chols, indices, valid = (
             preconditioner.chols,
@@ -224,29 +313,24 @@ def preconditioner_diagonal(preconditioner, size: int) -> Array:
         )
 
     if isinstance(preconditioner, BlockSchurPreconditioner):
-        source_chols, source_masks, cross, schur_chol = preconditioner
-        if isinstance(source_chols, (list, tuple)):
-            source_diagonal = jnp.zeros(
-                cross.shape[0], dtype=source_chols[0].dtype
-            )
-            for chol, mask in zip(source_chols, source_masks):
-                source_diagonal = source_diagonal.at[mask].set(
-                    jnp.sum(chol ** 2, axis=1)
-                )
-        else:
-            source_diagonal_blocks = jnp.sum(source_chols ** 2, axis=2)
-            source_diagonal = jnp.zeros(
-                cross.shape[0], dtype=source_chols.dtype
-            ).at[source_masks].set(source_diagonal_blocks)
-        inverse_cross = jax.vmap(
-            lambda column: solve_source_blocks(
-                source_chols, source_masks, column,
-            ),
-            in_axes=1,
-            out_axes=1,
-        )(cross)
+        source_chols = preconditioner.source_chols
+        source_masks = preconditioner.source_masks
+        cross = preconditioner.cross
+        schur_chol = preconditioner.schur_chol
+        inv_cross = preconditioner.inv_cross
+        source_diagonal = _source_preconditioner_diagonal(
+            source_chols, source_masks, cross.shape[0],
+        )
+        if inv_cross is None:
+            inv_cross = jax.vmap(
+                lambda column: apply_source_preconditioner(
+                    source_chols, source_masks, column,
+                ),
+                in_axes=1,
+                out_axes=1,
+            )(cross)
         schur_diagonal = jnp.sum(schur_chol ** 2, axis=1)
-        lens_diagonal = schur_diagonal + jnp.sum(cross * inverse_cross, axis=0)
+        lens_diagonal = schur_diagonal + jnp.sum(cross * inv_cross, axis=0)
         return jnp.concatenate([source_diagonal, lens_diagonal])
 
     if isinstance(preconditioner, tuple):
@@ -274,9 +358,13 @@ def _equilibration_diagonal(preconditioner, size: int) -> Array:
         base, mask = preconditioner
         return mask * _equilibration_diagonal(base, size) + (1.0 - mask)
     if isinstance(preconditioner, MaskedBlockSchurPreconditioner):
-        source_chols, source_masks, cross, sub_chol, free_s, free_l = preconditioner
-        mask = jnp.concatenate([free_s, free_l])
-        base = BlockSchurPreconditioner(source_chols, source_masks, cross, sub_chol)
+        mask = jnp.concatenate([preconditioner.free_s, preconditioner.free_l])
+        base = BlockSchurPreconditioner(
+            preconditioner.source_chols,
+            preconditioner.source_masks,
+            preconditioner.cross,
+            preconditioner.sub_schur_chol,
+        )
         return mask * preconditioner_diagonal(base, size) + (1.0 - mask)
     return preconditioner_diagonal(preconditioner, size)
 
@@ -339,17 +427,18 @@ def pcg_solve(
     N = b.shape[0]
     dtype = b.dtype
 
-    x = jnp.zeros(N, dtype=dtype) if x0 is None else jnp.asarray(x0, dtype=dtype)
-
     def _A_vec(s: Array) -> Array:
         return operator.matvec(s)
 
-    r = b - _A_vec(x)
+    if x0 is None:
+        x = jnp.zeros(N, dtype=dtype)
+        r = b
+    else:
+        x = jnp.asarray(x0, dtype=dtype)
+        r = b - _A_vec(x)
+
     z = apply_preconditioner(preconditioner, r)
     p = z
-    rz_old = jnp.dot(r, z)
-
-    tol = rtol * jnp.linalg.norm(b) + atol
 
     # Also check diagonally equilibrated (D^{-1/2}) and preconditioned (P^{-1})
     # residual norms so high-curvature blocks (e.g. bright unit lens-light bases)
@@ -362,28 +451,45 @@ def pcg_solve(
         lax.rsqrt(jnp.maximum(diag_p, tiny)),
         jnp.ones_like(diag_p),
     )
-    scaled_tol = rtol * jnp.linalg.norm(inv_sqrt_diag * b) + atol
 
-    rz_b = (
-        rz_old
-        if x0 is None
-        else jnp.dot(b, apply_preconditioner(preconditioner, b))
-    )
+    # Fuse initial norms and inner products into one reduction.
+    b_scaled = inv_sqrt_diag * b
+    if x0 is None:
+        init_stats = jnp.sum(
+            jnp.stack([b * b, b_scaled * b_scaled, r * z], axis=0), axis=1
+        )
+        b_norm2, b_sc2, rz_old = init_stats[0], init_stats[1], init_stats[2]
+        r_norm2, r_sc2, rz_b = b_norm2, b_sc2, rz_old
+    else:
+        r_scaled = inv_sqrt_diag * r
+        z_b = apply_preconditioner(preconditioner, b)
+        init_stats = jnp.sum(
+            jnp.stack(
+                [b * b, b_scaled * b_scaled, r * r, r_scaled * r_scaled, r * z, b * z_b],
+                axis=0,
+            ),
+            axis=1,
+        )
+        b_norm2, b_sc2, r_norm2, r_sc2, rz_old, rz_b = (
+            init_stats[0], init_stats[1], init_stats[2],
+            init_stats[3], init_stats[4], init_stats[5],
+        )
+
+    tol = rtol * jnp.sqrt(b_norm2) + atol
+    scaled_tol = rtol * jnp.sqrt(b_sc2) + atol
     precond_tol = (rtol * rtol) * jnp.maximum(rz_b, 0.0) + atol * atol
 
-    def _is_converged(r_vec: Array, r_norm: Array, rz_val: Array) -> Array:
-        scaled_r_norm = jnp.linalg.norm(inv_sqrt_diag * r_vec)
+    def _is_converged(r_norm: Array, scaled_r_norm: Array, rz_val: Array) -> Array:
         return (
             (r_norm <= tol)
             & (scaled_r_norm <= scaled_tol)
             & (rz_val <= precond_tol)
         )
 
-    init_r_norm = jnp.linalg.norm(r)
     init_state = PCGState(
         x=x, r=r, z=z, p=p, rz_old=rz_old,
         k=jnp.array(0, dtype=jnp.int32),
-        converged=_is_converged(r, init_r_norm, rz_old),
+        converged=_is_converged(jnp.sqrt(r_norm2), jnp.sqrt(r_sc2), rz_old),
         failed=jnp.array(False, dtype=bool),
     )
 
@@ -406,13 +512,21 @@ def pcg_solve(
         r_new = state.r - alpha * Ap
 
         z_new = apply_preconditioner(preconditioner, r_new)
-        rz_new = jnp.dot(r_new, z_new)
+
+        # Single fused reduction for (r·z, ||r||^2, ||D^{-1/2} r||^2).
+        r_scaled = inv_sqrt_diag * r_new
+        stats = jnp.sum(
+            jnp.stack([r_new * z_new, r_new * r_new, r_scaled * r_scaled], axis=0),
+            axis=1,
+        )
+        rz_new, r_norm2_new, r_sc2_new = stats[0], stats[1], stats[2]
 
         beta = jnp.where(state.rz_old > 0, rz_new / state.rz_old, 0.0)
         p_new = z_new + beta * state.p
 
-        r_norm = jnp.linalg.norm(r_new)
-        converged = _is_converged(r_new, r_norm, rz_new)
+        r_norm = jnp.sqrt(r_norm2_new)
+        scaled_r_norm = jnp.sqrt(r_sc2_new)
+        converged = _is_converged(r_norm, scaled_r_norm, rz_new)
         failed = (
             broken
             | (~jnp.isfinite(r_norm))
@@ -505,6 +619,8 @@ __all__ = [
     "pcg_solve_with_implicit_grad", "MaskedPreconditioner",
     "MaskedBlockSchurPreconditioner", "build_masked_preconditioner",
     "pcg_solve", "PCGInfo", "PCGState", "BlockSchurPreconditioner",
-    "solve_source_blocks", "apply_preconditioner", "preconditioner_diagonal",
+    "FastBlockDiagPreconditioner", "GMGPreconditioner",
+    "solve_source_blocks", "apply_source_preconditioner",
+    "apply_preconditioner", "preconditioner_diagonal",
     "PrincipalBlockPreconditioner",
 ]

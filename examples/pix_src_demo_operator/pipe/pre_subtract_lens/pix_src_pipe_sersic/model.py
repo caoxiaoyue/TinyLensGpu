@@ -596,6 +596,7 @@ def build_stage_m1_likelihood(
     ls_img, noise_map, psf_kernel, feature_mask,
     stage_a, position_likelihood, log_lam_fixed, circular_mask=None,
     *, source_interpolation=None, evidence_logdet="overlap", evidence_block_size=10,
+    **evidence_kwargs,
 ):
     epl, shear = _epl_mass_from_stage(stage_a)
     log_lam = ParamU("log_lambda_reg", float(log_lam_fixed), prior_type="truncated_gaussian",
@@ -616,7 +617,7 @@ def build_stage_m1_likelihood(
         dpix=DPIX, nsub=NSUB_PIX, phys_model=phys, mask=cm,
         position_likelihood=position_likelihood, solver_type=SOLVER_TYPE,
         evidence_logdet=evidence_logdet, evidence_block_size=evidence_block_size,
-        source_bbox_padding=SOURCE_BBOX_PADDING, **_pnpg_kwargs(),
+        source_bbox_padding=SOURCE_BBOX_PADDING, **_pnpg_kwargs(), **evidence_kwargs,
     )
 
 

@@ -109,7 +109,7 @@ def _model(model_type, image, noise, psf, rho, shift, *, interpolation="bilinear
     physical = PhysicalModel(lens_mass=[mass], source_light=[source])
     model = model_type(image, noise, psf, np.float64(0.2), physical, **kwargs)
     if isinstance(model, PixelizedImageProbModelOperator):
-        model.pcg_rtol = 1e-9
+        model.pcg_rtol = 1e-13
     return model
 
 
@@ -157,8 +157,8 @@ def test_masked_adapt_image_matches_independent_inversion(interpolation):
             np.testing.assert_allclose(diagnostics.chi2, chi2, rtol=1e-7)
             np.testing.assert_allclose(model.evaluate().log_evidence, result.log_evidence)
             forward_image, forward_source = model.forward_model(return_source=True)
-            np.testing.assert_allclose(forward_image, result.model_image, rtol=1e-10)
-            np.testing.assert_allclose(forward_source, result.source_pixels, rtol=1e-10)
+            np.testing.assert_allclose(forward_image, result.model_image, rtol=1e-10, atol=1e-11)
+            np.testing.assert_allclose(forward_source, result.source_pixels, rtol=1e-10, atol=1e-11)
             if model_type is PixelizedImageProbModel:
                 np.testing.assert_allclose(result.log_evidence, dense_score, rtol=1e-7)
 

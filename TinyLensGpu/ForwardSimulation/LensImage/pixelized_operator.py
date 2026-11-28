@@ -20,10 +20,13 @@ from jax import Array
 from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import (
     PSFData,
     PixelizedPSFResponse,
+    prepare_permuted_stencil,
     psf_adjoint,
     psf_forward,
     render_source,
     render_source_adjoint,
+    render_source_adjoint_permuted,
+    render_source_permuted,
 )
 from TinyLensGpu.ForwardSimulation.LensImage.config import SimulatorConfig
 from TinyLensGpu.ForwardSimulation.LensImage.parametric import bin_image_general
@@ -55,6 +58,8 @@ class LensOperatorData(NamedTuple):
     """Precomputed data for lens mapping operator matvec / rmatvec.
 
     Stencils are ordered by render subpixel, including the PSF footprint.
+    ``w_perm`` and ``i_perm`` store pre-grouped native-pixel stencils with
+    unsupported rays redirected to sentinel ``n_source``.
     """
     weights: Array       # (N_render_sub, stencil_width) interpolation weights
     indices: Array       # (N_render_sub, stencil_width) flat source-pixel indices
@@ -63,6 +68,8 @@ class LensOperatorData(NamedTuple):
     render_parents: Array | None
     n_render: int
     render_subpixel_groups: Array | None = None
+    w_perm: Array | None = None
+    i_perm: Array | None = None
 
 
 class SourceCurvatureData(NamedTuple):
@@ -76,6 +83,8 @@ class SourceCurvatureData(NamedTuple):
     regularization: RegData
     lambda_reg: Array
     render_subpixel_groups: Array | None = None
+    w_perm: Array | None = None
+    i_perm: Array | None = None
 
 
 class SourceCurvatureSpec(NamedTuple):
@@ -138,15 +147,25 @@ def _joint_curvature_kernel(
     return jnp.concatenate([source_out, lens_out])
 
 
+def _source_native_render(
+    source: Array,
+    data: SourceCurvatureData,
+    spec: SourceCurvatureSpec,
+) -> Array:
+    if data.w_perm is not None and data.i_perm is not None:
+        return render_source_permuted(source, data.w_perm, data.i_perm)
+    return render_source(
+        source, data.weights, data.indices, data.render_parents, spec.nsub, spec.n_render,
+        data.render_subpixel_groups,
+    )
+
+
 def _source_data_forward(
     source: Array,
     data: SourceCurvatureData,
     spec: SourceCurvatureSpec,
 ) -> Array:
-    brightness = render_source(
-        source, data.weights, data.indices, data.render_parents, spec.nsub, spec.n_render,
-        data.render_subpixel_groups,
-    )
+    brightness = _source_native_render(source, data, spec)
     return psf_forward(brightness, data.psf, spec.psf_shape)
 
 
@@ -155,8 +174,13 @@ def _source_data_adjoint(
     data: SourceCurvatureData,
     spec: SourceCurvatureSpec,
 ) -> Array:
+    brightness_adj = psf_adjoint(weighted_active, data.psf, spec.psf_shape)
+    if data.w_perm is not None and data.i_perm is not None:
+        return render_source_adjoint_permuted(
+            brightness_adj, data.w_perm, data.i_perm, spec.n_source,
+        )
     return render_source_adjoint(
-        psf_adjoint(weighted_active, data.psf, spec.psf_shape),
+        brightness_adj,
         data.weights, data.indices, data.render_parents, spec.nsub, spec.n_source,
     )
 
@@ -450,7 +474,7 @@ class PixelizedLensOperator:
         data_mesh = jnp.stack(
             [jnp.ravel(beta_x_sub), jnp.ravel(beta_y_sub)], axis=1
         )
-        weights, indices, _ = lens_mapping_operator_from(
+        weights, indices, support = lens_mapping_operator_from(
             data_mesh,
             source_x_axis[0],
             source_x_axis[-1],
@@ -458,6 +482,15 @@ class PixelizedLensOperator:
             source_y_axis[-1],
             self.source_n,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
+        )
+        w_perm, i_perm = prepare_permuted_stencil(
+            weights,
+            indices,
+            support,
+            self._psf_response.render_subpixel_groups,
+            self._psf_response.n_render,
+            self.nsub,
+            self.n_source_pixels,
         )
         return LensOperatorData(
             weights=weights,
@@ -467,6 +500,8 @@ class PixelizedLensOperator:
             render_parents=self._psf_response.render_parents,
             n_render=self._psf_response.n_render,
             render_subpixel_groups=self._psf_response.render_subpixel_groups,
+            w_perm=w_perm,
+            i_perm=i_perm,
         )
 
     # ------------------------------------------------------------------
@@ -480,11 +515,15 @@ class PixelizedLensOperator:
         """Render, convolve and select the native fitted pixels."""
         if op_data is None:
             op_data = self.precompute_operator_data(xmin, xmax, ymin, ymax)
-        brightness = render_source(
-            jnp.asarray(s), op_data.weights, op_data.indices,
-            op_data.render_parents, op_data.nsub, op_data.n_render,
-            op_data.render_subpixel_groups,
-        )
+        s_arr = jnp.asarray(s)
+        if op_data.w_perm is not None and op_data.i_perm is not None:
+            brightness = render_source_permuted(s_arr, op_data.w_perm, op_data.i_perm)
+        else:
+            brightness = render_source(
+                s_arr, op_data.weights, op_data.indices,
+                op_data.render_parents, op_data.nsub, op_data.n_render,
+                op_data.render_subpixel_groups,
+            )
         return self._psf_response.forward(brightness)
 
     def build_lens_light_matrix(self) -> Array:
@@ -596,6 +635,61 @@ class PixelizedLensOperator:
     def _effective_noise_weights(self, noise_1d):
         return self._psf_response.precision_diagonal(1.0 / noise_1d**2)
 
+    def prepare_lumped_weights(self, noise_1d: Array) -> Array:
+        """Precompute Cauchy-Schwarz lumped render precision weights."""
+        return self._psf_response.lumped_precision_weights(1.0 / jnp.asarray(noise_1d) ** 2)
+
+    def compute_lumped_data_diagonal(
+        self,
+        op_data: LensOperatorData,
+        lumped_noise_weights: Array,
+    ) -> Array:
+        """Compute the Cauchy-Schwarz lumped source data diagonal ``D_lfull``.
+
+        Satisfies ``diag(D_lfull) >= M^T C_n^{-1} M`` in Loewner order by
+        bounding both the PSF Gram and the interpolation stencil via row-sum
+        absolute-weight lumping.
+        """
+        if op_data.w_perm is not None and op_data.i_perm is not None:
+            abs_w = jnp.abs(op_data.w_perm)
+            row_sum = jnp.sum(abs_w, axis=1, keepdims=True)
+            contrib = (abs_w * row_sum * lumped_noise_weights[:, None]).ravel()
+            return jnp.zeros(op_data.n_source, dtype=contrib.dtype).at[
+                op_data.i_perm.ravel()
+            ].add(contrib, mode="drop")
+        abs_w = jnp.abs(op_data.weights) / (op_data.nsub * op_data.nsub)
+        parents = op_data.render_parents
+        w_sub = lumped_noise_weights if parents is None else lumped_noise_weights[parents]
+        row_sum = jnp.sum(abs_w, axis=1, keepdims=True) * (op_data.nsub * op_data.nsub)
+        contrib = (abs_w * row_sum * w_sub[:, None]).ravel()
+        return jnp.zeros(op_data.n_source, dtype=contrib.dtype).at[
+            op_data.indices.ravel()
+        ].add(contrib, mode="drop")
+
+    def compute_data_diagonal(
+        self,
+        op_data: LensOperatorData,
+        noise_weights: Array,
+    ) -> Array:
+        """Compute an equilibration-scale source data diagonal using PSF precision diagonal."""
+        if op_data.w_perm is not None and op_data.i_perm is not None:
+            if op_data.nsub == 1:
+                contrib = ((op_data.w_perm ** 2) * noise_weights[:, None]).ravel()
+            else:
+                abs_w = jnp.abs(op_data.w_perm)
+                row_sum = jnp.sum(abs_w, axis=1, keepdims=True)
+                contrib = (abs_w * row_sum * noise_weights[:, None]).ravel()
+            return jnp.zeros(op_data.n_source, dtype=contrib.dtype).at[
+                op_data.i_perm.ravel()
+            ].add(contrib, mode="drop")
+        w = op_data.weights / (op_data.nsub * op_data.nsub)
+        parents = op_data.render_parents
+        w_sub = noise_weights if parents is None else noise_weights[parents]
+        contrib = ((w ** 2) * w_sub[:, None]).ravel()
+        return jnp.zeros(op_data.n_source, dtype=contrib.dtype).at[
+            op_data.indices.ravel()
+        ].add(contrib, mode="drop")
+
     def build_rhs(
         self,
         data_1d: Array,
@@ -613,6 +707,10 @@ class PixelizedLensOperator:
         if image_adjoint is None:
             weighted = jnp.asarray(data_1d) / jnp.asarray(noise_1d)**2
             image_adjoint = self._psf_response.adjoint(weighted)
+        if op_data.w_perm is not None and op_data.i_perm is not None:
+            return render_source_adjoint_permuted(
+                image_adjoint, op_data.w_perm, op_data.i_perm, op_data.n_source,
+            )
         return render_source_adjoint(
             image_adjoint, op_data.weights, op_data.indices,
             op_data.render_parents, op_data.nsub, op_data.n_source,
@@ -648,6 +746,8 @@ class PixelizedLensOperator:
             regularization=reg_data,
             lambda_reg=jnp.asarray(lambda_reg),
             render_subpixel_groups=op_data.render_subpixel_groups,
+            w_perm=op_data.w_perm,
+            i_perm=op_data.i_perm,
         )
         return CurvatureOperator(
             data=data,
@@ -655,6 +755,24 @@ class PixelizedLensOperator:
             spec=self._source_curvature_spec,
             size=self.n_source_pixels,
         )
+
+    def apply_source_data_forward(
+        self,
+        source: Array,
+        data: SourceCurvatureData,
+    ) -> Array:
+        """Apply the source data forward operator without exposing mapping internals."""
+        return _source_data_forward(
+            jnp.asarray(source), data, self._source_curvature_spec,
+        )
+
+    def apply_source_native_render(self, source: Array, data: SourceCurvatureData) -> Array:
+        """Apply the source interpolation and integration before PSF convolution."""
+        return _source_native_render(jnp.asarray(source), data, self._source_curvature_spec)
+
+    def apply_source_native_psf(self, brightness: Array, data: SourceCurvatureData) -> Array:
+        """Apply the same PSF and fitted-pixel crop to native render vectors."""
+        return psf_forward(brightness, data.psf, self._source_curvature_spec.psf_shape)
 
     def apply_source_data_adjoint(
         self,
@@ -689,7 +807,7 @@ class PixelizedLensOperator:
             noise_weights = self._effective_noise_weights(jnp.asarray(noise_1d))
         x, y = self._render_native_coords
         beta_x, beta_y = self.phys_model.deflection(x=x, y=y)
-        weights, indices, _ = lens_mapping_operator_from(
+        weights, indices, support = lens_mapping_operator_from(
             jnp.stack([beta_x.ravel(), beta_y.ravel()], axis=1),
             xmin,
             xmax,
@@ -698,6 +816,37 @@ class PixelizedLensOperator:
             self.source_n,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
+
+        bs = int(block_size)
+        if bs < 1:
+            raise ValueError("block_size must be positive")
+        if self.source_n % bs == 0:
+            n = self.source_n
+            nb = n // bs
+            n_blocks = nb * nb
+            bp = bs * bs
+            iy = indices // n
+            ix = indices % n
+            bid = (iy // bs) * nb + (ix // bs)
+            lid = (iy % bs) * bs + (ix % bs)
+            same = (bid[:, :, None] == bid[:, None, :]) & support[:, None, None]
+            target_bid = jnp.where(same, jnp.broadcast_to(bid[:, :, None], same.shape), n_blocks)
+            rows = jnp.broadcast_to(lid[:, :, None], same.shape)
+            cols = jnp.broadcast_to(lid[:, None, :], same.shape)
+            values = (
+                weights[:, :, None] * weights[:, None, :] * noise_weights[:, None, None]
+            )
+            blocks = jnp.zeros((n_blocks, bp, bp), dtype=weights.dtype).at[
+                target_bid.ravel(), rows.ravel(), cols.ravel()
+            ].add(values.astype(weights.dtype).ravel(), mode="drop")
+            axis = jnp.arange(bs, dtype=jnp.int32)
+            by = jnp.arange(nb, dtype=jnp.int32) * bs
+            bx = jnp.arange(nb, dtype=jnp.int32) * bs
+            pixels = (
+                (by[:, None, None, None] + axis[None, None, :, None]) * n
+                + (bx[None, :, None, None] + axis[None, None, None, :])
+            ).reshape(n_blocks, bp)
+            return blocks, pixels
 
         def build(x, xe, y, ye, pixels):
             local = -jnp.ones(self.n_source_pixels, dtype=jnp.int32)
@@ -716,7 +865,7 @@ class PixelizedLensOperator:
                 jnp.where(valid, cols, 0).ravel(),
             ].add(values.astype(block.dtype).ravel(), mode="drop")
 
-        return map_source_blocks(self.source_n, block_size, build)
+        return map_source_blocks(self.source_n, bs, build)
 
     def build_block_diag_preconditioner(
         self,

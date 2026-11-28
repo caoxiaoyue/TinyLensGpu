@@ -762,7 +762,7 @@ def build_stage_m1_likelihood(
     stage_a: StagePosterior, position_likelihood, log_lambda_fixed: float,
     circular_mask=None,
     *, source_interpolation=None,
-    evidence_logdet="overlap", evidence_block_size=10,
+    evidence_logdet="overlap", evidence_block_size=10, **evidence_kwargs,
 ):
     """Build M1: EPL+shear free, source lambda as truncated Gaussian around M0."""
     epl, shear = _epl_mass_from_stage(stage_a)
@@ -803,6 +803,7 @@ def build_stage_m1_likelihood(
         source_bbox_padding=SOURCE_BBOX_PADDING,
         source_bbox_outlier_frac=SOURCE_BBOX_OUTLIER_FRAC,
         **_pnpg_kwargs(),
+        **evidence_kwargs,
     )
 
 

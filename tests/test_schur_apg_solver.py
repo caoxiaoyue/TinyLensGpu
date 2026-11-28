@@ -128,6 +128,7 @@ def test_masked_block_schur_preconditioner_factor_and_spd():
 
     masked = build_masked_preconditioner(precond, free, use_exact_schur=True)
     assert isinstance(masked, MaskedBlockSchurPreconditioner)
+    assert masked.sub_schur_linv is None
 
     # Check sub_schur_chol reproduces exact masked Schur complement
     S_exact = precond.schur_chol @ precond.schur_chol.T
