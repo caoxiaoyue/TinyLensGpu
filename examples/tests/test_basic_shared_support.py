@@ -172,7 +172,9 @@ def test_source_export_to_adaptive_stage_and_plot(
     np.testing.assert_allclose(rendered[4], expected_scale, rtol=2e-5)
 
 
-@pytest.mark.parametrize("interpolation", [None, "cubic_hermite"])
+@pytest.mark.parametrize(
+    "interpolation", [pytest.param(None, marks=pytest.mark.slow), "cubic_hermite"]
+)
 def test_simple_fit_launch_and_legacy_artifacts(
     examples_dir, tmp_path, monkeypatch, interpolation,
 ):

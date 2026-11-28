@@ -207,6 +207,7 @@ def test_slq_prior_cache_dtype_matches_runtime_d_lfull_under_x64_mixed_psf(
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_slq_prior_state_lazy_init_skips_forward_model_and_is_jit_tracer_safe(monkeypatch):
     """P2.2: SecondOrderPriorState is lazy, skipped by forward_model, and tracer-safe under jit."""
     prepare_calls = []
@@ -295,6 +296,7 @@ def test_prepared_replace_compatibility_with_adaptive_lazy_slq_prior():
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_coarse_low_skips_solve_source_and_preserves_mixed_vmap_and_outer_grad(monkeypatch):
     """P0.4: coarse_low skips _solve_source; vmap(grad) and grad(sum(vmap)) stay exact & NaN-free."""
     model = _build_second_order_operator(n=7)
@@ -409,6 +411,7 @@ def test_coarse_low_skips_solve_source_and_preserves_mixed_vmap_and_outer_grad(m
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_coarse_low_mixed_dynamic_mass_outer_grad_and_recon_grad():
     """P0.4: dynamic-mass mixed grad(sum(vmap)) and direct source_pixels grad stay exact."""
     model = _build_second_order_operator(n=7, dynamic_mass=True)

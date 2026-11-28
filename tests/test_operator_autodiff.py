@@ -164,6 +164,7 @@ def _build_overlap_model(solver, joint):
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("solver,joint", [("pcg", False), ("pcg", True), ("pnpg", True)])
 def test_hermite_overlap_derivatives_follow_mass_and_adaptive_strengths(solver, joint):
     with jax.experimental.enable_x64():

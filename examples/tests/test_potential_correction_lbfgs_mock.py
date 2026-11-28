@@ -40,6 +40,7 @@ def _configuration():
     }
 
 
+@pytest.mark.slow
 def test_matched_mock_compares_and_round_trips_both_backends(tmp_path):
     from examples.potential_correction.mock.lbfgs.run import run_lbfgs_mock
     from examples.potential_correction.shared.result_products import load_result

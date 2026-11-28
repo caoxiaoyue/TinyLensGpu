@@ -86,6 +86,7 @@ class _DummySampler:
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_run_sampling_uses_model_default_chunk_size_for_batch_sort_param(capsys, monkeypatch):
     """P2.4b: batch_sort_param works when vectorized_chunk_size=None if model supplies a default."""
     import TinyLensGpu.Inference.build_likelihood as build_likelihood_mod

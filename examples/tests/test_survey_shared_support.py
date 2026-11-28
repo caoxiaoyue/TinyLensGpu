@@ -97,6 +97,7 @@ def test_survey_rejects_late_stage_conflicts_before_any_restore(
         module.main(skip_done=True)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("requested", [None, "cubic_hermite"], ids=["legacy", "hermite"])
 def test_slacs_saves_and_resumes_one_source_model(requested, tmp_path, monkeypatch):
     module = load_case(CASES[0], monkeypatch)

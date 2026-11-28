@@ -1095,6 +1095,7 @@ def test_operator_schur_apg_matches_dense_nnls_and_skips_external_pcg(monkeypatc
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_operator_schur_apg_vmap_and_implicit_jacobian_float64():
     """Verify batched vmap evaluation and finite-difference-checked implicit Jacobian."""
     with jax.experimental.enable_x64():
@@ -1461,6 +1462,7 @@ def test_schur_apg_refactored_stage_helpers_direct():
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 @pytest.mark.parametrize("lens_mode", ["none", "sersic", "mge"])
 def test_schur_apg_second_order_gmg_convergence_and_vjp(lens_mode):
     """2nd-order biharmonic GMG systems with negative sidelobes converge fast + exact VJP."""
@@ -1546,6 +1548,7 @@ def test_schur_apg_second_order_gmg_convergence_and_vjp(lens_mode):
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_schur_apg_stage3_mge20_tight_polish_anti_oscillation(monkeypatch):
     """Collinear MGE-20 under rtol=1e-4 auto-polish converges without active-set cycling."""
     n_grid = 12
@@ -1638,6 +1641,7 @@ def test_schur_apg_stage3_mge20_tight_polish_anti_oscillation(monkeypatch):
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("mge", [False, True])
 def test_operator_schur_apg_second_order_convergence_and_vmap(mge):
     """End-to-end 2nd-order PixelizedImageProbModelOperator convergence + vmap + Float64 FD grad."""

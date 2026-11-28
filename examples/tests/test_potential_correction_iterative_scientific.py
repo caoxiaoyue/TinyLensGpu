@@ -90,7 +90,9 @@ def _configuration():
     return config
 
 
-@pytest.mark.parametrize("mode", [None, "cubic_hermite"])
+@pytest.mark.parametrize(
+    "mode", [None, pytest.param("cubic_hermite", marks=pytest.mark.slow)]
+)
 def test_iterative_scientific_pair_exports_node_initialization_none_linear_and_history(
     tmp_path, mode,
 ):

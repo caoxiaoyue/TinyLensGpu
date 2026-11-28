@@ -505,5 +505,6 @@ def _run_nested_comparison():
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_iterative_direct_matches_independent_scan_and_bounds_recovery_effect():
     _run_nested_comparison()

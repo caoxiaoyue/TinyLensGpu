@@ -247,6 +247,7 @@ def test_slq_medium_grid_accurate_against_dense_cholesky(reg_type, adaptive_rho,
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
 def test_slq_autodiff_matches_finite_differences(reg_type):
     with jax.experimental.enable_x64():
@@ -275,6 +276,7 @@ def test_slq_autodiff_matches_finite_differences(reg_type):
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_slq_fixed_cache_skips_block_builders_and_reuses_prior_diagonal(monkeypatch):
     image, noise, psf, dpix, mask, phys, bbox = _make_problem(
         n_src=12, reg_type="first-order", adaptive_rho=1.0, with_lens=False,
@@ -401,6 +403,7 @@ def test_second_order_bqr_prior_logdet_float32_matches_uniform_on_128x128():
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_second_order_bqr_prior_logdet_float32_extreme_rho_grad_finite():
     """Regression: float32 Cholesky fallback differentiates continuous jitter; BQR stays exact at rho=15."""
     # Direct unit test on _cholesky_with_f32_fallback: A(t) = t * diag(4, -1e-7) at t = 2.
@@ -591,7 +594,9 @@ def test_slq_objective_provenance_tracks_slq_settings_and_preconditioner(reg_typ
 
 @pytest.mark.integration
 @pytest.mark.parametrize("reg_type, expected_chunk, expected_stride, expected_steps", [
-    ("first-order", 4, 6, 16), ("second-order", 1, 4, 12), ("zero-order", 4, 4, 12),
+    ("first-order", 4, 6, 16),
+    ("second-order", 1, 4, 12),
+    pytest.param("zero-order", 4, 4, 12, marks=pytest.mark.slow),
 ])
 def test_make_likelihood_defaults_to_bounded_chunks_for_slq_and_allows_override(
     monkeypatch, reg_type, expected_chunk, expected_stride, expected_steps,
@@ -674,6 +679,7 @@ def test_first_order_likelihood_batch_only_executes_selected_slq_branch(monkeypa
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_second_order_slq_uses_cr_then_qr_only_when_needed(monkeypatch, request):
     image, noise, psf, dpix, mask, phys, bbox = _make_problem(n_src=9, reg_type="second-order")
     model = PixelizedImageProbModelOperator(
@@ -729,6 +735,7 @@ def test_second_order_slq_uses_cr_then_qr_only_when_needed(monkeypatch, request)
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("reg_type, log_scale", [("first-order", 8.0), ("second-order", 2.0)])
 def test_slq_is_invariant_to_common_precision_scale(reg_type, log_scale):
     """A nonempty, prior-dominated map preserves the same fixed-probe estimate."""
@@ -750,6 +757,7 @@ def test_slq_is_invariant_to_common_precision_scale(reg_type, log_scale):
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_second_order_slq_empty_map_and_near_zero_curvature_f32():
     """Regression: full GMG+SLQ evidence is exact on empty maps and near-zero curvature."""
     # 1. Exact analytical empty-map test: 8x8 zero image, unit noise, all rays outside
@@ -1148,7 +1156,7 @@ def test_zero_order_slq_marks_unresolved_approximation_invalid(sigma, ordinary_l
 @pytest.mark.parametrize(
     "n_src, reg_type, noise_sigma, log_lambdas, tol",
     [
-        (8, "second-order", 0.01, (-14.0, -16.0), 0.05),
+        pytest.param(8, "second-order", 0.01, (-14.0, -16.0), 0.05, marks=pytest.mark.slow),
         (8, "first-order", 0.001, (-8.0, -10.0, -12.0), 0.05),
         (4, "zero-order", 0.01, (-10.0, -12.0), 0.001),
         (6, "zero-order", 0.01, (-10.0, -12.0), 0.001),
@@ -1357,6 +1365,7 @@ def test_tiny_zero_design_extreme_strength_has_zero_logdet_gradient():
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_second_order_float32_128x128_prior_dominated_matches_float64():
     """Regression (Bug A): conditioning guard routes 128x128 f32 prior-dominated ratios to matched-pivot BQR."""
     with jax.experimental.enable_x64(False):
@@ -1433,6 +1442,7 @@ def _make_dense_ring_problem(*, n_src: int, rho: float, log_lambda: float):
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "n_src, rho, log_lambda",
     [
@@ -1528,6 +1538,7 @@ def test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds(
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("n_src, rho", [(80, 5.5), (128, 3.0)])
 def test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64(
     monkeypatch, n_src, rho,
@@ -1702,6 +1713,7 @@ def test_checked_second_order_cr_rejects_overflowed_inverse_factors(
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad(monkeypatch, request):
     """Regression (Issue 2): 1x GK/BQR in scalar value_and_grad, 0x unused CR VJP, fast vmap(grad)."""
     gk_calls = []
@@ -1813,6 +1825,7 @@ def test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad(monkeypatch,
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_zero_order_vmap_skips_supported_logdet_and_handles_mixed_chunks(monkeypatch, request):
     """Regression (P1-2): zero-order vmap skips unused branches and matches scalar val+grad."""
     n_img = 10
@@ -1973,6 +1986,7 @@ def test_zero_order_vmap_skips_supported_logdet_and_handles_mixed_chunks(monkeyp
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_second_order_vmap_skips_cr_when_near_identity_and_handles_mixed_chunks(
     monkeypatch, request,
 ):
@@ -2330,6 +2344,7 @@ def test_prepare_prior_state_returns_concrete_arrays_inside_jit_without_jax_bqr(
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_second_order_cr_guard_accepts_sparse_einstein_ring_and_matches_float64(monkeypatch):
     """P1.2a: sparse Einstein ring (~15-20% coverage, exterior D=0) takes fast CR (0 BQR) and matches f64."""
     npix = 40
@@ -2418,6 +2433,7 @@ def test_second_order_cr_guard_accepts_sparse_einstein_ring_and_matches_float64(
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("adaptive_rho", [0.0, 1.5])
 def test_second_order_near_identity_reuses_cached_prior_with_zero_bqr_and_exact_grad(
     monkeypatch, adaptive_rho,
@@ -2487,6 +2503,7 @@ def test_second_order_near_identity_reuses_cached_prior_with_zero_bqr_and_exact_
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_second_order_dynamic_adaptive_cr_prior_uses_cr_and_falls_back_to_bqr(
     monkeypatch, request,
 ):

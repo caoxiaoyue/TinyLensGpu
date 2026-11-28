@@ -12,6 +12,7 @@ from TinyLensGpu.Inference import StagePosterior
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
 def test_pixelized_fit_reaches_m3_from_mock_fits(examples_dir, tmp_path, monkeypatch, interpolation):
     script = examples_dir / "pix_src_demo_operator/pipe/no_lens_light/pix_src_fit.py"

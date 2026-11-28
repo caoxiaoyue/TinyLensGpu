@@ -260,6 +260,7 @@ def test_iterative_consumes_saved_dataset_with_provenance(
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_lbfgs_consumes_saved_dataset_with_provenance(
     tmp_path, saved_dataset, monkeypatch
 ):

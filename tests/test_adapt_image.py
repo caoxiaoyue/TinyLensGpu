@@ -522,6 +522,7 @@ def test_operator_small_grid_uses_single_block_and_larger_uses_gmg():
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_operator_evidence_floor_validation_eager_and_jit_safe():
     from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import GaussianEllipse
 
@@ -726,6 +727,7 @@ def test_operator_joint_block_evidence_with_gmg_reuses_cross_and_lens_block(monk
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_operator_wires_slq_prepare_prior_state_and_single_floor_dispatch(monkeypatch):
     from TinyLensGpu.ObservationModel.LensImage._slq_logdet import ProbingSLQLogdet
 
@@ -805,6 +807,7 @@ def test_operator_wires_slq_prepare_prior_state_and_single_floor_dispatch(monkey
 
 
 @pytest.mark.unit
+@pytest.mark.slow
 def test_operator_evidence_floor_nan_slq_and_ad_invariants(monkeypatch):
     image, noise, _, mask, psf = _fixture()
     bbox = (-0.49, 0.49, -0.49, 0.49)

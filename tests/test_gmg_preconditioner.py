@@ -290,7 +290,9 @@ def test_one_solve_block_schur_matches_legacy_two_solve():
 
 @pytest.mark.integration
 @pytest.mark.parametrize("lens_mode, x64, cached", [
-    ("sersic", False, True), ("mge", False, False), ("mge", True, True),
+    pytest.param("sersic", False, True, marks=pytest.mark.slow),
+    ("mge", False, False),
+    pytest.param("mge", True, True, marks=pytest.mark.slow),
 ])
 def test_joint_pcg_prepares_inverse_schur_factor(monkeypatch, lens_mode, x64, cached):
     with jax.experimental.enable_x64(x64):
@@ -378,6 +380,7 @@ def test_gmg_matches_block_preconditioner_across_solvers(solver_type, lens_mode)
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
 def test_gmg_pcg_vmap_and_implicit_grad(reg_type):
     with jax.experimental.enable_x64():
@@ -727,7 +730,7 @@ def test_extreme_rho_float32_stencils_and_grad_do_not_overflow(reg_type):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("nsub", [1, 2])
+@pytest.mark.parametrize("nsub", [1, pytest.param(2, marks=pytest.mark.slow)])
 @pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
 def test_compute_data_diagonal_consistent_across_nsub_and_stencil_paths(nsub, interpolation):
     """compute_data_diagonal matches exact diag(S^T diag(w) S) across all stencil paths."""
@@ -1276,6 +1279,7 @@ def test_gmg_keys_cubic_cauchy_schwarz_loewner_bound_1d_and_2d(n):
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_gmg_mge20_second_order_cross_scale_healthy_and_fast_pcg(monkeypatch):
     """Regression: MGE-20 + 2nd-order GMG keeps cross_scale=1.0 and converges cleanly."""
     npix = 48
