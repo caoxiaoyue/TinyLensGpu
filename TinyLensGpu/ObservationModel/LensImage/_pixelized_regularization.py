@@ -51,8 +51,6 @@ def adaptive_reg_scale(projected_brightness, rho):
 def prepare_adapt_image(adapt_image, image_data, noise_map, simulator, rho, fixed_source_bbox):
     """Validate the reference and normalize its active native pixels once."""
     enabled = adaptive_reg_enabled(rho)
-    if enabled and fixed_source_bbox is None:
-        raise ValueError("adaptive regularization requires fixed_source_bbox.")
     if adapt_image is None:
         if enabled:
             raise ValueError("adaptive regularization requires adapt_image.")

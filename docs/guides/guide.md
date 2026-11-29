@@ -187,11 +187,11 @@ Run the complete example from its own directory so its relative data paths resol
     evidence penalty.
   - Both pixelized models accept `adapt_image`, a finite PSF-convolved source
     arc on the native observation grid with the same 2D shape as `image_data`.
-    Pass the producer's square `fixed_source_bbox` with the reference and set
-    `adaptive_reg_rho` on `PixelizedSourceModel`. Fixed rho below `1e-10`
-    uses uniform regularization and permits an inferred grid. A positive fixed
-    rho at or above the cutoff or a rho with dynamic or unresolved dependencies
-    requires both inputs, including a sampled rho initialized at zero.
+    Set `adaptive_reg_rho` on `PixelizedSourceModel`. Fixed rho below `1e-10`
+    uses uniform regularization. A positive fixed rho at or above the cutoff
+    or a rho with dynamic or unresolved dependencies requires `adapt_image`.
+    The reference is projected onto the current nodes with the proposal's
+    interpolation stencil. The box may be fixed or inferred from `source_seed_mask`.
   - The observation mask selects pixels after PSF convolution. Both backends
     ray-trace any native pixel in the cutout whose light can reach the fitted
     pixels through a nonzero PSF tap. The cutout is zero-extended and the
@@ -323,6 +323,11 @@ Run the complete example from its own directory so its relative data paths resol
 
   - Both the dense and operator backends support the three finite-difference
     regularization types (`"zero-order"`, `"first-order"`, `"second-order"`).
+    `PixelizedSourceModel(regularization_units="angular")` uses the physical
+    node spacing by default. Choose `regularization_units="pixel"` to use
+    unit node spacing in the precision and evidence, including on an inferred
+    grid. The imaging operator uses the physical box for interpolation.
+    Calibrate `log_lambda_reg` in the selected units.
     A standalone Gaussian-process regularization utility remains available for
     direct use outside the pixelized-source model backends:
 
@@ -541,7 +546,10 @@ mode and boundary in the existing `extra` dictionary.
 Use `export_source_package(..., record_adapt_image=True)` to package the
 producer's PSF-convolved native source component as `adapt_image`. The same
 package stores `source_image` as the source-plane raster, `source_pixels`,
-the fitted square grid, and reference provenance. In Euclid, M1 exports this
+the fitted square grid, and reference provenance. For the same source grid
+dimension `n` and interpolation mode, use
+`adapt_image_kwargs(..., use_reference_bbox=False)` to reuse the image with
+an independently specified or inferred source bbox. In Euclid, M1 exports this
 package, M2 fixes the M1 mass to calibrate `log_lambda_reg` and
 `adaptive_reg_rho`, and M3 fixes those strengths while varying mass on the
 same grid and reference. Workflows with an M0 reference producer export the

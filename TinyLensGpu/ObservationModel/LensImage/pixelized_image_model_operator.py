@@ -260,15 +260,13 @@ class PixelizedImageProbModelOperator(ck.Module):
     slq_seed : int, optional
         Non-negative random seed for signed sublattice probes (default: 42).
     fixed_source_bbox : tuple, optional
-        Fixed square ``(xmin, xmax, ymin, ymax)`` source-plane bbox. It keeps
-        the source grid invariant under mass proposals and is required for
-        adaptive regularization.
+        Fixed square ``(xmin, xmax, ymin, ymax)`` source-plane bbox. When
+        omitted, each evaluation infers a bbox from seed rays.
     adapt_image : array_like, optional
         Fixed, PSF-convolved reference source arc on the native image grid.
-        The active subpixel rays project its brightness onto the fixed source
-        nodes at each mass proposal.
-        Required together with the fixed source bbox for adaptive rho,
-        including dynamic rho initialized at zero.
+        At each mass proposal the active subpixel rays project its brightness
+        onto the current source nodes. Required for adaptive rho, including
+        dynamic rho initialized at zero.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
         ``fixed_source_bbox`` is not supplied (default: 0.05 — 5% per side).
@@ -403,6 +401,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.reg_builder = FiniteDifferenceRegularization(
             source_n,
             self.reg_type,
+            regularization_units=getattr(self.source_model, "regularization_units", "angular"),
         )
         self._fixed_source_bbox = self._validate_fixed_source_bbox(fixed_source_bbox)
         self._initial_linear = None
@@ -734,7 +733,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         Returns
         -------
         RegData
-            Per-pixel adaptive ``scale`` array and physical spacing factors for
+        Per-pixel adaptive ``scale`` array and spacing factor for
             the edge-weighted regularisation term.
         """
         # Pass None through — all operator/matvec paths now handle scale=None

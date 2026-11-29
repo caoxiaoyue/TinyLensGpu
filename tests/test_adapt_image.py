@@ -168,7 +168,7 @@ _MODEL_TYPES = (PixelizedImageProbModel, PixelizedImageProbModelOperator)
 
 @pytest.mark.unit
 @pytest.mark.parametrize("model_type", _MODEL_TYPES)
-def test_adapt_image_requires_valid_native_reference_and_fixed_grid(model_type):
+def test_adapt_image_validates_reference_and_allows_inferred_grid(model_type):
     image, noise, reference, mask, psf = _fixture()
     shift = (0.055, -0.065)
     bbox = (-0.49, 0.49, -0.49, 0.49)
@@ -178,10 +178,9 @@ def test_adapt_image_requires_valid_native_reference_and_fixed_grid(model_type):
     def build(**kwargs):
         return _model(model_type, image, noise, psf, rho, shift, mask=mask, **kwargs)
 
-    with pytest.raises(ValueError, match="adapt_image"):
-        build(fixed_source_bbox=bbox)
-    with pytest.raises(ValueError, match="fixed_source_bbox"):
-        build(adapt_image=reference)
+    for geometry in ({}, {"fixed_source_bbox": bbox}):
+        with pytest.raises(ValueError, match="adapt_image"):
+            build(**geometry)
     with pytest.raises(ValueError, match="fixed_source_bbox must be square"):
         build(adapt_image=reference, fixed_source_bbox=(-1.0, 1.0, -0.49, 0.49))
     with pytest.raises(ValueError, match="adapt_image must have shape"):
@@ -194,6 +193,13 @@ def test_adapt_image_requires_valid_native_reference_and_fixed_grid(model_type):
     for removed_keyword in ("fixed_reg_template", "fixed_reg_scale"):
         with pytest.raises(TypeError, match=removed_keyword):
             build(fixed_source_bbox=bbox, adapt_image=reference, **{removed_keyword: np.ones(25)})
+
+    inferred = build(adapt_image=reference)
+    result, diagnostics = inferred.evaluate_with_diagnostics(jnp.asarray([1.4]))
+    assert diagnostics.valid and diagnostics.evidence_valid
+    assert np.isfinite(result.log_evidence)
+    assert np.ptp(diagnostics.regularization_scale) > 0.0
+    np.testing.assert_allclose(result.source_bbox, inferred.infer_source_bbox())
 
     uniform = _model(model_type, image, noise, psf, 1e-12, shift, mask=mask)
     _, diagnostics = uniform.evaluate_with_diagnostics()
@@ -411,7 +417,7 @@ def test_dense_invalid_exact_evidence_preserves_reconstruction_and_rejects_gradi
 
 @pytest.mark.unit
 @pytest.mark.parametrize("model_type", _MODEL_TYPES)
-def test_uninitialized_rho_requires_adapt_inputs_and_accepts_proposals(model_type):
+def test_uninitialized_rho_requires_reference_and_accepts_inferred_grid(model_type):
     image, noise, reference, mask, psf = _fixture()
     rho = ParamU("adaptive_reg_rho", prior_settings=[0.0, 2.0], limits=[0.0, 2.0])
     assert rho.dynamic and rho.value is None
@@ -421,11 +427,9 @@ def test_uninitialized_rho_requires_adapt_inputs_and_accepts_proposals(model_typ
     def build(**kwargs):
         return _model(model_type, image, noise, psf, rho, shift, mask=mask, **kwargs)
 
-    with pytest.raises(ValueError, match="fixed_source_bbox"):
-        build(adapt_image=reference)
     with pytest.raises(ValueError, match="adapt_image"):
         build(fixed_source_bbox=bbox)
-    model = build(adapt_image=reference, fixed_source_bbox=bbox)
+    model = build(adapt_image=reference)
     assert [param.name for param in model.get_dynamic_params()] == ["adaptive_reg_rho"]
     for strength in (0.0, 1.4):
         result, diagnostics = model.evaluate_with_diagnostics(jnp.asarray([strength]))

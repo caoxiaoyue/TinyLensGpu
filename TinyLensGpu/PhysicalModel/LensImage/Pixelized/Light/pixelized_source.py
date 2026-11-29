@@ -11,6 +11,7 @@ from jax import Array
 from TinyLensGpu.Inference.param_u import ParamU
 from TinyLensGpu.utils.inversion.regularization import (
     VALID_REGULARIZATION_TYPES,
+    VALID_REGULARIZATION_UNITS,
 )
 from TinyLensGpu.utils.lensing.mapping import (
     build_lens_mapping_matrix,
@@ -35,6 +36,9 @@ class PixelizedSourceModel(ck.Module):
     regularization_type : str, optional
         Regularization family. Supported values are ``"zero-order"``,
         ``"first-order"``, and ``"second-order"``.
+    regularization_units : str, optional
+        ``"angular"`` (default) scales finite differences by the angular node
+        spacing. ``"pixel"`` uses unit node spacing, independent of the box size.
     adaptive_reg_rho : float or ParamU, optional
         Galan-style adaptive regularization strength. ``0.0`` (default)
         disables adaptation and recovers uniform regularization. Larger
@@ -52,6 +56,7 @@ class PixelizedSourceModel(ck.Module):
         *,
         log_lambda_reg: float | ParamU | None = None,
         regularization_type: str = "second-order",
+        regularization_units: str = "angular",
         adaptive_reg_rho: float | ParamU = 0.0,
         adaptive_reg_alpha: float | ParamU | None = None,
         adaptive_reg_floor: float | ParamU | None = None,
@@ -67,6 +72,8 @@ class PixelizedSourceModel(ck.Module):
 
         if regularization_type not in VALID_REGULARIZATION_TYPES:
             raise ValueError(f"Unsupported regularization_type: {regularization_type}")
+        if regularization_units not in VALID_REGULARIZATION_UNITS:
+            raise ValueError(f"Unsupported regularization_units: {regularization_units!r}.")
 
         n_int = int(n)
         if n_int < 2:
@@ -78,6 +85,7 @@ class PixelizedSourceModel(ck.Module):
 
         object.__setattr__(self, "n", n_int)
         object.__setattr__(self, "regularization_type", regularization_type)
+        object.__setattr__(self, "_regularization_units", regularization_units)
         object.__setattr__(self, "is_pixelized_source", True)
         object.__setattr__(
             self, "_interpolation", validate_source_interpolation(interpolation)
@@ -99,6 +107,11 @@ class PixelizedSourceModel(ck.Module):
     def interpolation(self) -> str:
         """Interpolation selected at construction; legacy models use bilinear."""
         return getattr(self, "_interpolation", "bilinear")
+
+    @property
+    def regularization_units(self) -> str:
+        """Finite-difference units selected at construction."""
+        return getattr(self, "_regularization_units", "angular")
 
     @staticmethod
     def _validate_adaptive_reg_rho(adaptive_reg_rho: float | ParamU) -> None:

@@ -94,10 +94,9 @@ class PixelizedImageProbModel(ck.Module):
         or grid settings.
     adapt_image : array_like, optional
         Fixed, PSF-convolved reference source arc on the native image grid.
-        With a fixed source bbox, the active subpixel rays project its
-        brightness onto the source nodes at each mass proposal.
-        Required together with the fixed source bbox for adaptive rho,
-        including dynamic rho initialized at zero.
+        At each mass proposal the active subpixel rays project its brightness
+        onto the current source nodes. Required for adaptive rho, including
+        dynamic rho initialized at zero.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
         ``fixed_source_bbox`` is not supplied (default: 0.05 — 5% per side).
@@ -165,6 +164,7 @@ class PixelizedImageProbModel(ck.Module):
         self.reg_builder = FiniteDifferenceRegularization(
             source_n,
             self.reg_type,
+            regularization_units=getattr(self.source_model, "regularization_units", "angular"),
         )
 
         # Keep dense index-space preparation outside proposal tracing.

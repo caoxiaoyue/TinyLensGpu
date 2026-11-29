@@ -37,6 +37,28 @@ from TinyLensGpu.utils.inversion.gp_regularization import (
 )
 
 
+@pytest.mark.parametrize("reg_type,exponent", [("first-order", 2), ("second-order", 4)])
+def test_pixel_units_apply_to_dense_and_matrix_free_precision(reg_type, exponent):
+    n = 5
+    bbox = (-0.4, 0.4, -0.4, 0.4)
+    moved_bbox = (0.1, 0.5, -0.2, 0.2)
+    scale = jnp.linspace(1.0, 3.0, n**2)
+    source = jnp.linspace(0.0, 1.0, n**2)
+    pixel = FiniteDifferenceRegularization(n, reg_type, regularization_units="pixel")
+    angular = FiniteDifferenceRegularization(n, reg_type)
+
+    # Compare the operator with full float32 dense arithmetic on CUDA.
+    with jax.default_matmul_precision("float32"):
+        matrix = pixel.matrix(*bbox, scale=scale)
+        pitch = (bbox[1] - bbox[0]) / (n - 1)
+        np.testing.assert_allclose(matrix, angular.matrix(*bbox, scale=scale) * pitch**exponent, rtol=1e-6)
+        np.testing.assert_array_equal(pixel.matrix(*moved_bbox, scale=scale), matrix)
+        np.testing.assert_allclose(pixel.matvec_free(source, *moved_bbox, scale=scale), matrix @ source, atol=4e-6)
+    np.testing.assert_allclose(pixel.diag_R(*moved_bbox, scale=scale), np.diag(matrix), rtol=1e-6)
+    np.testing.assert_allclose(pixel.block_matrices(*moved_bbox, scale=scale, block_size=n)[0], matrix, rtol=1e-6)
+    assert float(pixel.make_reg_data(*moved_bbox, scale=scale).scale_factor) == 1.0
+
+
 @pytest.fixture
 def small_source_grid_shape():
     """Return a small source grid dimension for regularization tests."""
@@ -670,8 +692,8 @@ class TestRetiredAdaptiveRegPath:
                 **kwarg,
             )
 
-    def test_dense_backend_requires_fixed_inputs_for_adaptive_reg(self):
-        with pytest.raises(ValueError, match="fixed_source_bbox"):
+    def test_dense_backend_requires_reference_for_adaptive_reg(self):
+        with pytest.raises(ValueError, match="requires adapt_image"):
             _dense_prob(n=5, rho=1.0)
 
     def test_dense_backend_has_no_freeze_api(self):

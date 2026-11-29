@@ -462,6 +462,33 @@ def _raw_source_package(n=3):
 
 
 @pytest.mark.unit
+def test_adapt_image_kwargs_without_reference_bbox_still_validates_grid():
+    from TinyLensGpu.example_support import adapt_image_kwargs, export_source_package
+
+    model = _small_source_export_model()
+    medians = {
+        param.name: float(np.asarray(param.value)) for param in model.get_dynamic_params()
+    }
+    n = model.source_model.n
+    package = export_source_package(
+        model, medians, list(medians), n=n, record_adapt_image=True,
+    )
+
+    kwargs = adapt_image_kwargs(
+        package, expected_n=n, source_interpolation="bilinear", use_reference_bbox=False,
+    )
+    assert set(kwargs) == {"adapt_image"}
+    np.testing.assert_array_equal(kwargs["adapt_image"], package["adapt_image"])
+
+    with pytest.raises(ValueError, match="Source grid dimension"):
+        adapt_image_kwargs(package, expected_n=n + 1, use_reference_bbox=False)
+    with pytest.raises(ValueError, match="uses source interpolation"):
+        adapt_image_kwargs(
+            package, expected_n=n, source_interpolation="cubic_hermite", use_reference_bbox=False,
+        )
+
+
+@pytest.mark.unit
 def test_shared_source_helpers_importable():
     from TinyLensGpu.example_support import (
         draw_image_panel, export_source_package, require_valid_reconstruction,

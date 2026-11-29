@@ -37,6 +37,8 @@ VALID_REGULARIZATION_TYPES: frozenset[str] = frozenset({
 })
 """All supported regularization type names."""
 
+VALID_REGULARIZATION_UNITS: frozenset[str] = frozenset({"angular", "pixel"})
+
 
 def _normalize_source_template(
     source_pixels: "jax.Array",
@@ -162,7 +164,7 @@ class RegData(NamedTuple):
     """Compact finite-difference regularisation data for matrix-free matvec / logdet.
 
     The operator backend uses **edge-weighted** finite-difference
-    regularisation with a single physical scaling factor ``scale_factor``
+    regularisation with a single spacing factor ``scale_factor``
     (since the source grid and bbox are square, ``dx == dy``).
     ``scale`` is the per-pixel adaptive factor from which edge
     weights are derived as geometric means; ``edge_weights`` optionally holds
@@ -172,7 +174,7 @@ class RegData(NamedTuple):
     Only finite-difference types are supported.
     """
     scale: "jax.Array | None"  # (Ns,) per-pixel adaptive scale; None = uniform
-    scale_factor: "jax.Array"  # scalar physical scaling factor (1/dx^2 or 1/dx^4)
+    scale_factor: "jax.Array"  # scalar spacing factor, unity in pixel units
     edge_weights: "AdaptiveEdgeWeights | None" = None
 
 
@@ -186,6 +188,9 @@ class FiniteDifferenceRegularization:
     regularization_type : str
         Regularization family. Supported values are ``"zero-order"``,
         ``"first-order"``, and ``"second-order"``.
+    regularization_units : str, optional
+        ``"angular"`` (default) uses the source-plane spacing for finite
+        differences. ``"pixel"`` uses unit spacing on the node grid.
 
     Raises
     ------
@@ -199,6 +204,8 @@ class FiniteDifferenceRegularization:
         self,
         n: int,
         regularization_type: str,
+        *,
+        regularization_units: str = "angular",
     ) -> None:
         self.n = int(n)
         if self.n < 2:
@@ -209,6 +216,9 @@ class FiniteDifferenceRegularization:
 
         if self.regularization_type not in self._VALID_TYPES:
             raise ValueError(f"Unsupported regularization_type: {regularization_type!r}.")
+        if regularization_units not in VALID_REGULARIZATION_UNITS:
+            raise ValueError(f"Unsupported regularization_units: {regularization_units!r}.")
+        self.regularization_units = regularization_units
 
         self._identity = None
         self._dx_operator = self._dy_operator = None
@@ -345,7 +355,7 @@ class FiniteDifferenceRegularization:
         """Dense edge-weighted first-order regularisation matrix."""
         scale_2d = self._scale_to_2d(scale)
         w_x, w_y = self._edge_weights_first_order(scale_2d)
-        scale_factor = ((self.n - 1) / (xmax - xmin)) ** 2
+        scale_factor = self._spacing_factor(xmin, xmax)
 
         wx_full = jnp.ones(self.n_pixels, dtype=w_x.dtype)
         wy_full = jnp.ones(self.n_pixels, dtype=w_y.dtype)
@@ -367,7 +377,7 @@ class FiniteDifferenceRegularization:
         """Dense edge-weighted second-order regularisation matrix."""
         scale_2d = self._scale_to_2d(scale)
         w_x2, w_y2, w_x2_near, w_y2_near = self._edge_weights_second_order(scale_2d)
-        scale_factor = ((self.n - 1) / (xmax - xmin)) ** 4
+        scale_factor = self._spacing_factor(xmin, xmax)
 
         wlx_full = jnp.ones(self.n_pixels, dtype=w_x2.dtype)
         wly_full = jnp.ones(self.n_pixels, dtype=w_y2.dtype)
@@ -1204,25 +1214,20 @@ class FiniteDifferenceRegularization:
     # Block-diagonal R  (used by block-diagonal preconditioner)
     # ------------------------------------------------------------------
 
-    def _get_scale(self, xmin: float, xmax: float, ymin: float, ymax: float) -> "jax.Array":
-        """Return the physical spacing factor for the current FD type.
+    def _spacing_factor(self, xmin, xmax):
+        """Use the same spacing convention in dense and compact precision."""
+        reg_type = self.regularization_type
+        if getattr(self, "regularization_units", "angular") == "pixel" or reg_type == "zero-order":
+            return 1.0
+        exponent = 2 if reg_type == "first-order" else 4
+        return ((self.n - 1) / (xmax - xmin)) ** exponent
 
-        - zero-order  : ``1.0``
-        - first-order : ``1/dx^2`` (= 1/dy^2 for square grid/bbox)
-        - second-order: ``1/dx^4`` (= 1/dy^4 for square grid/bbox)
-        """
+    def _get_scale(self, xmin: float, xmax: float, ymin: float, ymax: float) -> "jax.Array":
+        """Return the spacing factor as a typed scalar for the operator paths."""
         # Python bounds keep the historical float32 compact representation;
         # explicitly typed bounds opt into their requested precision.
         dtype = jnp.result_type(xmin, xmax, ymin, ymax, jnp.float32)
-        inv_dx = (self.n - 1) / (xmax - xmin)
-
-        if self.regularization_type == "zero-order":
-            return jnp.array(1.0, dtype=dtype)
-        if self.regularization_type == "first-order":
-            return jnp.array(inv_dx ** 2, dtype=dtype)
-        if self.regularization_type == "second-order":
-            return jnp.array(inv_dx ** 4, dtype=dtype)
-        raise RuntimeError(f"Unhandled type: {self.regularization_type!r}")
+        return jnp.asarray(self._spacing_factor(xmin, xmax), dtype=dtype)
 
     def block_diag_R(
         self,
@@ -1386,7 +1391,7 @@ class FiniteDifferenceRegularization:
     ) -> RegData:
         """Return a compact :class:`RegData` tuple for the operator backend.
 
-        Carries the per-pixel adaptive ``scale`` array, the physical spacing
+        Carries the per-pixel adaptive ``scale`` array, the spacing
         factor, and (for adaptive first/second-order priors) precomputed edge
         weights so iterative matvecs avoid repeated ``log``/``exp`` evaluations.
         """
@@ -1501,4 +1506,7 @@ class FiniteDifferenceRegularization:
 
         return lx_operator, ly_operator
 
-__all__ = ["FiniteDifferenceRegularization", "RegData", "VALID_REGULARIZATION_TYPES"]
+__all__ = [
+    "FiniteDifferenceRegularization", "RegData",
+    "VALID_REGULARIZATION_TYPES", "VALID_REGULARIZATION_UNITS",
+]

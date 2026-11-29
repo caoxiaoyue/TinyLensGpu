@@ -1529,6 +1529,67 @@ def test_adapt_image_map_matches_across_backends(reg_type, dense_solver, op_solv
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("reg_type,n", [("first-order", 5), ("second-order", 8)])
+def test_dynamic_adaptive_pixel_prior_uses_the_proposal_grid(reg_type, n):
+    """Both backends preserve a source similarity and reproject a deformation."""
+    class AffineMass(ck.Module):
+        def __init__(self):
+            super().__init__()
+            self.kappa = ParamU("kappa", 0.0)
+            self.stretch = ParamU("stretch", 0.0)
+            self.kappa.to_dynamic()
+            self.stretch.to_dynamic()
+
+        @ck.forward
+        def deriv(self, x, y, kappa=None, stretch=None):
+            return kappa * (x - 0.25) + stretch * x, kappa * (y + 0.125)
+
+    rho = ParamU("adaptive_reg_rho", 0.0, prior_type="uniform", prior_settings=[0.0, 3.0])
+    rho.to_dynamic()
+    source = PixelizedSourceModel(
+        n=n, log_lambda_reg=0.0, regularization_type=reg_type,
+        regularization_units="pixel", adaptive_reg_rho=rho,
+    )
+    phys = PhysicalModel(lens_mass=[AffineMass()], source_light=[source])
+    cfg = SimulatorConfig(dpix=0.125, npix=10, psf_kernel=_blur_psf(), nsub=2)
+    x, y = cfg.xgrid, cfg.ygrid
+    reference = jnp.exp(-8.0 * ((x - 0.1)**2 + 2.0 * (y + 0.2)**2))
+    kwargs = dict(
+        image_data=reference + 0.025, noise_map=jnp.full_like(reference, 0.1),
+        psf_kernel=cfg.psf_kernel, dpix=cfg.dpix, phys_model=phys, nsub=cfg.nsub,
+        source_seed_mask=(jnp.abs(x) > 0.4) | (jnp.abs(y) > 0.4),
+        adapt_image=reference, source_bbox_padding=0.125,
+    )
+    dense = PixelizedImageProbModel(**kwargs)
+    operator = PixelizedImageProbModelOperator(**kwargs)
+    scales = []
+
+    for model in (dense, operator):
+        def evaluate(kappa, stretch):
+            params = {"kappa": kappa, "stretch": stretch, "adaptive_reg_rho": 2.0}
+            values = jnp.asarray([params[param.name] for param in model.get_dynamic_params()])
+            result, diagnostics = model.evaluate_with_diagnostics(values)
+            assert diagnostics.valid and diagnostics.evidence_valid
+            return result, np.asarray(diagnostics.regularization_scale)
+
+        reference_result, reference_scale = evaluate(0.0, 0.0)
+        scaled_result, scaled_scale = evaluate(0.5, 0.0)
+        _, deformed_scale = evaluate(0.5, 0.25)
+        np.testing.assert_allclose(
+            np.asarray(scaled_result.source_bbox),
+            0.5 * np.asarray(reference_result.source_bbox) + np.array([0.125, 0.125, -0.0625, -0.0625]),
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(scaled_scale, reference_scale, rtol=2e-6)
+        np.testing.assert_allclose(scaled_result.model_image, reference_result.model_image, atol=3e-5)
+        np.testing.assert_allclose(scaled_result.log_evidence, reference_result.log_evidence, rtol=0, atol=3e-4)
+        assert not np.allclose(deformed_scale, reference_scale)
+        scales.append(deformed_scale)
+
+    np.testing.assert_allclose(scales[0], scales[1], rtol=2e-6)
+
+
+@pytest.mark.integration
 def test_operator_pnpg_joint_forward_model_jits_end_to_end():
     """The constrained joint forward path should compile and return components."""
     image, noise, phys = _make_joint_test_data()

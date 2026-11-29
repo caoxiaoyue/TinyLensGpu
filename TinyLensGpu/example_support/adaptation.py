@@ -193,12 +193,20 @@ def _validate_reference(package, expected_n, source_interpolation=None):
     return record
 
 
-def adapt_image_kwargs(package, *, expected_n, source_interpolation=None):
-    """Validate a source package and return the two adaptive constructor inputs."""
+def adapt_image_kwargs(
+    package, *, expected_n, source_interpolation=None, use_reference_bbox=True,
+):
+    """Validate the native reference and optionally reuse its fitted box.
+
+    ``use_reference_bbox=False`` returns only the image. The package must
+    still match ``expected_n`` and any supplied ``source_interpolation``.
+    """
     record = _validate_reference(package, expected_n, source_interpolation)
     arc = _native_arc(package.get("adapt_image"), record["observation"]["image_shape"])
     if record.get("adapt_image") != array_fingerprint(arc):
         raise ValueError("adapt_image differs from its reference provenance.")
+    if not use_reference_bbox:
+        return {"adapt_image": arc}
     bbox_dtype = record.get("source_bbox_dtype", record["source_dtype"])
     bbox = np.asarray(record["grid"]["source_bbox"], dtype=np.dtype(bbox_dtype))
     return {"adapt_image": arc, "fixed_source_bbox": tuple(bbox)}
@@ -207,8 +215,8 @@ def adapt_image_kwargs(package, *, expected_n, source_interpolation=None):
 def require_reference_observation(likelihood, package, *, check_seed_mask=False):
     """Check the observation and sampling used to render the reference.
 
-    A source seed mask also matters when replaying an inferred producer grid.
-    Adaptive consumers use the fitted grid directly.
+    Matching the seed mask is needed when replaying an inferred producer
+    grid. Adaptive consumers can reuse the reference image with their own box.
     """
     observed = pixelized_observation_provenance(likelihood)
     recorded = package["reference_provenance"]["observation"]
@@ -357,6 +365,9 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         "sampling": sampling,
         "upstream": dict(upstream or {}),
     }
+    units = getattr(source, "regularization_units", "angular")
+    if units != "angular":
+        record["regularization_units"] = units
     if evidence == "slq" and source.regularization_type == "second-order" and source.n > 6:
         record["evidence_slq"]["factorization"] = "cyclic_reduction_qr_fallback"
     record = _json_value(record)

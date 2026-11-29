@@ -3,6 +3,13 @@
 **Status:** ready-for-agent
 **State:** resolved
 
+> **Superseded public input requirement.** For both ordinary pixelized image
+> probability models, an active adaptive `rho` requires a valid native
+> `adapt_image`. Callers can supply a square `fixed_source_bbox` or infer the
+> current box from `source_seed_mask`. This replaces the mandatory fixed-box
+> requirement in Implementation Decisions 1 and 2. The fixed-grid requirements
+> below describe fits that explicitly use that geometry. [Current guide](../../docs/guides/guide.md)
+
 ## Problem Statement
 
 A lens modeler wants the regions of weak source regularization to follow the arcs when a mass proposal moves their source-plane locations. The current dense and operator image probability models take a fixed source-plane template. Its brightness pattern stays at the original grid nodes as the mass changes, even when the image suggests that the source should move on that grid.
