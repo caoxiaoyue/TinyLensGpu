@@ -5,7 +5,7 @@
 **Blocked by:** None (can start immediately)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 **Spec:** [Parent specification](../spec.md)
 
@@ -18,3 +18,5 @@
 - [ ] Compiled HLO/workspace checks verify bounded chromatic channel dimensions ($p^2 \ll n^2$ on large grids) and the absence of image-wide dense PSF, full image-by-source design, and global source curvature allocations; `forward_model` continues to skip score-only determinants.
 
 ## Comments
+
+- Claimed on `integration/fast-slq-chromatic-overlap` (assigned to implementer 03 worktree).

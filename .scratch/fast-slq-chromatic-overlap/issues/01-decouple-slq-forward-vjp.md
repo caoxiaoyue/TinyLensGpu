@@ -5,7 +5,7 @@
 **Blocked by:** None (can start immediately)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 **Spec:** [Parent specification](../spec.md)
 
@@ -16,3 +16,5 @@
 - [ ] `make_likelihood` preserves scalar/batched parity and bounded device memory during forward and gradient execution across SLQ regressions.
 
 ## Comments
+
+- Claimed on `integration/fast-slq-chromatic-overlap` (assigned to implementer 01 worktree).
