@@ -1,7 +1,7 @@
 # FastSLQ and ChromaticOverlap Operator Evidence Acceleration
 
 **Status:** ready-for-agent
-**State:** open
+**State:** resolved
 
 ## Problem Statement
 
@@ -125,3 +125,4 @@ Accelerate both `"slq"` (`FastSLQ`) and `"overlap"` (`ChromaticOverlap`) under t
 - Implementation target builds on repository commit `3876e63`.
 - Governing ADRs: [Use block-Schur preconditioning for joint operator inversion](../../docs/adr/0001-use-block-schur-for-joint-operator-inversion.md) and [Require unit-amplitude lens-light bases in joint inversion](../../docs/adr/0002-require-unit-amplitude-lens-light-bases.md).
 - Related specifications and technical background: [Image-driven adaptive source regularization and Overlap evidence specification](../adaptive-image-overlap-evidence/spec.md), [FastSLQ and ChromaticOverlap Bayesian evidence acceleration technical note](../../docs/technical-notes/fast-slq-and-chromatic-overlap-evidence.md), and the self-contained prototype scripts under [experiments/](experiments/). All prototype speed and accuracy numbers remain attributed to their documented RTX 5080 Float32 `40×40` and `80×80` mock configurations.
+- Completion status: Implemented, qualified on RTX 5080, and two-axis code-reviewed on `integration/fast-slq-chromatic-overlap` with all 5 tickets (`01`–`05`) resolved. See [FastSLQ and ChromaticOverlap GPU qualification](../../docs/validation/fast-slq-and-chromatic-overlap-qualification.md) and [docs/guides/guide.md](../../docs/guides/guide.md).
