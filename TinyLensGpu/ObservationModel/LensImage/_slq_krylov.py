@@ -12,8 +12,79 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array, lax
 
+from ._jax_dispatch import is_inexact_leaf
+
 GK_BREAKDOWN_TOL = 1e-12
 GK_RELATIVE_TOL_FACTOR = 4.0
+
+
+def _reduce_probe_tangent(leaf):
+    """Sum inexact per-probe cotangents; collapse non-inexact/float0 leaves."""
+    if is_inexact_leaf(leaf):
+        return jnp.sum(leaf, axis=0)
+    if hasattr(leaf, "shape"):
+        return np.zeros(leaf.shape[1:], dtype=jax.dtypes.float0)
+    return leaf
+
+
+def _evaluate_probing_trace_log(
+    one_probe,
+    probes: Array,
+    lanczos_steps: int,
+    *,
+    sum_mode: bool = True,
+) -> Array:
+    """Evaluate probes in parallel via ``vmap`` forward and checkpointed ``lax.map`` VJP.
+
+    Hoists all closed-over JAX tracers (including non-inexact ``int``/``bool``
+    index tracers under ``vmap``) into explicit ``custom_vjp`` arguments so
+    forward evaluation retains only the inputs required for recomputation
+    instead of per-probe Krylov basis tensors, while reverse-mode AD recomputes
+    per-probe VJPs in bounded checkpointed chunks.
+    """
+    probes_arr = jnp.asarray(probes)
+    k = int(lanczos_steps)
+    n_probes = probes_arr.shape[0]
+    bwd_batch = 2 if k >= 24 else 4
+
+    closed_jaxpr = jax.make_jaxpr(one_probe)(
+        jax.ShapeDtypeStruct(probes_arr.shape[1:], probes_arr.dtype)
+    )
+    jaxpr = closed_jaxpr.jaxpr
+    consts = closed_jaxpr.consts
+    traced_mask = tuple(isinstance(c, jax.core.Tracer) for c in consts)
+    traced_consts = tuple(c for c, is_t in zip(consts, traced_mask) if is_t)
+    static_consts = tuple(c for c, is_t in zip(consts, traced_mask) if not is_t)
+
+    def eval_one(z: Array, dyn_consts) -> Array:
+        it_d = iter(dyn_consts)
+        it_s = iter(static_consts)
+        all_consts = [next(it_d) if is_t else next(it_s) for is_t in traced_mask]
+        return jax.core.eval_jaxpr(jaxpr, all_consts, z)[0]
+
+    @jax.custom_vjp
+    def _run(probes_in: Array, dyn_consts) -> Array:
+        ests = jax.vmap(lambda z: eval_one(z, dyn_consts))(probes_in)
+        return jnp.sum(ests) if sum_mode else jnp.mean(ests)
+
+    def _fwd(probes_in: Array, dyn_consts):
+        return _run(probes_in, dyn_consts), (probes_in, dyn_consts)
+
+    def _bwd(res, g):
+        probes_in, dyn_consts = res
+        g_scaled = g if sum_mode else g / jnp.asarray(n_probes, dtype=g.dtype)
+
+        def probe_vjp(z: Array):
+            _, pullback = jax.vjp(eval_one, z, dyn_consts)
+            return pullback(g_scaled)
+
+        gz, gconsts = lax.map(
+            jax.checkpoint(probe_vjp), probes_in, batch_size=bwd_batch,
+        )
+        return gz, jax.tree.map(_reduce_probe_tangent, gconsts)
+
+    _run.defvjp(_fwd, _bwd)
+    return _run(probes_arr, traced_consts)
 
 
 def make_2d_probing_vectors(
@@ -181,6 +252,8 @@ def probing_slq_trace_log(
     floating-point recurrence chaos in reverse-mode AD, while the
     Daleckii-Krein custom VJP keeps ``e_1^T log(T) e_1`` smooth everywhere.
     ``log_complement`` instead estimates ``tr(log(I - M))`` for a small residual.
+    Executes all probes in parallel via ``jax.vmap`` in forward evaluation and
+    decouples reverse-mode AD through checkpointed ``lax.map`` recomputation.
     """
     k = int(lanczos_steps)
     n_vec = probes.shape[-1]
@@ -233,8 +306,7 @@ def probing_slq_trace_log(
         log_value = e1_log_one_minus(T) if log_complement else e1_log_e1(T)
         return (nrm**2) * log_value
 
-    ests = jax.vmap(one_probe)(probes)
-    return jnp.sum(ests) if sum_mode else jnp.mean(ests)
+    return _evaluate_probing_trace_log(one_probe, probes, k, sum_mode=sum_mode)
 
 
 def _log_svd_quadrature(s: Array, v0: Array) -> Array:
@@ -304,10 +376,11 @@ def probing_gk_slq_trace_log(
 
     Computes ``2 * tr(log(Sigma_G))`` without squaring ``G^T G``, extending
     Float32 dynamic range from ``1 / eps_f32 (~1e7)`` to ``1 / eps_f32^2 (~1e14)``.
-    Wraps each probe atomically in ``jax.checkpoint`` and tiles large-``k``
-    probes via ``lax.map`` so reverse-mode AD under ``vmap`` avoids VRAM OOM
-    (e.g. ``k_zero = 48``) without splitting primal/remat XLA fusion across the
-    Golub-Kahan recurrence and ``e1_log_svd``.
+    Executes all probes in parallel via ``jax.vmap`` during forward evaluation
+    without storing full Krylov basis tensors in VJP residuals, and decouples
+    reverse-mode AD via a custom VJP that recomputes per-probe derivatives
+    inside checkpointed ``lax.map`` chunks (``batch_size=2`` for ``k >= 24``,
+    ``4`` otherwise).
     """
     k = int(lanczos_steps)
     n_vec = probes.shape[-1]
@@ -386,15 +459,7 @@ def probing_gk_slq_trace_log(
             B = B + jnp.diag(betas[:-1], k=1)
         return (nrm**2) * e1_log_svd(B)
 
-    probe_ckpt = jax.checkpoint(one_probe)
-    n_probes = probes.shape[0]
-    if k >= 24 and n_probes > 2:
-        ests = lax.map(probe_ckpt, probes, batch_size=2)
-    elif k >= 12 and n_probes > 4:
-        ests = lax.map(probe_ckpt, probes, batch_size=4)
-    else:
-        ests = jax.vmap(probe_ckpt)(probes)
-    return jnp.sum(ests) if sum_mode else jnp.mean(ests)
+    return _evaluate_probing_trace_log(one_probe, probes, k, sum_mode=sum_mode)
 
 
 __all__ = [

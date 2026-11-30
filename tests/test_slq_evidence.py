@@ -2670,3 +2670,260 @@ def test_jax_dispatch_vectorized_branches_skips_cold_vmap_and_preserves_grad():
     np.testing.assert_allclose(float(rebuilt[0]), 1.5)
     assert int(rebuilt[1]) == 3
     np.testing.assert_allclose(float(rebuilt[3]), 2.5)
+
+
+def _collect_scans_and_remats(jaxpr):
+    """Recursively collect ``scan`` (length, out_shapes) and ``remat2`` counts."""
+    scans = []
+    remats = 0
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "scan":
+            scans.append((
+                eqn.params.get("length"),
+                tuple(getattr(v.aval, "shape", ()) for v in eqn.outvars),
+            ))
+        elif eqn.primitive.name == "remat2":
+            remats += 1
+        for param in eqn.params.values():
+            items = param if isinstance(param, (tuple, list)) else (param,)
+            for item in items:
+                if hasattr(item, "jaxpr"):
+                    sub_scans, sub_remats = _collect_scans_and_remats(item.jaxpr)
+                    scans.extend(sub_scans)
+                    remats += sub_remats
+                elif hasattr(item, "eqns"):
+                    sub_scans, sub_remats = _collect_scans_and_remats(item)
+                    scans.extend(sub_scans)
+                    remats += sub_remats
+    return scans, remats
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("driver", ["gk", "lanczos"])
+@pytest.mark.parametrize("k_steps, expected_bwd_batch", [(16, 4), (24, 2)])
+def test_probing_slq_decouples_forward_vmap_from_checkpointed_backward_chunking(
+    driver, k_steps, expected_bwd_batch,
+):
+    """Ticket 01: forward runs all probes via vmap without basis VJP residuals; backward uses checkpointed lax.map."""
+    with jax.experimental.enable_x64():
+        n_vec = 8
+        n_probes = 8
+        rng = np.random.default_rng(400 + k_steps)
+        Q, _ = np.linalg.qr(rng.standard_normal((n_vec, n_vec)))
+        Q_j = jnp.asarray(Q, dtype=jnp.float64)
+        base_s = jnp.linspace(0.4, 2.5, n_vec, dtype=jnp.float64)
+        probes = jnp.eye(n_vec, dtype=jnp.float64)
+
+        def loss(scale):
+            s = base_s * scale
+            G = (Q_j * s[None, :]) @ Q_j.T
+            if driver == "gk":
+                return probing_gk_slq_trace_log(
+                    lambda v: G @ v, lambda u: G.T @ u, probes, lanczos_steps=k_steps, u_size=n_vec,
+                )
+            return probing_slq_trace_log(lambda v: G @ v, probes, lanczos_steps=k_steps)
+
+        scale0 = jnp.asarray(1.5, dtype=jnp.float64)
+
+        fwd_jaxpr = jax.make_jaxpr(loss)(scale0).jaxpr
+        fwd_scans, fwd_remats = _collect_scans_and_remats(fwd_jaxpr)
+        assert fwd_remats == 0
+        assert len(fwd_scans) == 1
+        assert fwd_scans[0][0] == k_steps
+        assert (n_probes, k_steps, n_vec) in fwd_scans[0][1]
+
+        _, pullback = jax.vjp(loss, scale0)
+        assert not any(
+            k_steps in getattr(leaf, "shape", ()) for leaf in jax.tree.leaves(pullback)
+        )
+
+        vg_jaxpr = jax.make_jaxpr(jax.value_and_grad(loss))(scale0).jaxpr
+        vg_scans, vg_remats = _collect_scans_and_remats(vg_jaxpr)
+        assert vg_remats >= 1
+        expected_n_chunks = n_probes // expected_bwd_batch
+        assert any(
+            length == expected_n_chunks and (expected_n_chunks, expected_bwd_batch, n_vec) in shapes
+            for length, shapes in vg_scans
+        )
+
+        val, grad = jax.jit(jax.value_and_grad(loss))(scale0)
+        factor = 2.0 if driver == "gk" else 1.0
+        expected_val = factor * jnp.sum(jnp.log(base_s * scale0))
+        expected_grad = factor * n_vec / scale0
+        np.testing.assert_allclose(float(val), float(expected_val), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(float(grad), float(expected_grad), rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("driver", ["gk", "lanczos"])
+@pytest.mark.parametrize("sum_mode", [True, False])
+def test_probing_slq_custom_vjp_handles_mixed_closures_sum_mode_and_vmap_grad(driver, sum_mode):
+    """Ticket 01: custom VJP handles mixed float/int/bool closures, sum_mode, and grad(sum(vmap))."""
+    with jax.experimental.enable_x64():
+        n_vec = 6
+        static_weights = np.array([0.6, 0.9, 1.3, 1.7, 2.1, 2.6], dtype=np.float64)
+        rng = np.random.default_rng(701)
+        probes_9 = jnp.asarray(rng.choice([-1.0, 1.0], size=(9, n_vec)), dtype=jnp.float64)
+        probes_2 = probes_9[:2]
+
+        def make_eval(probes_arr, k_steps, sm):
+            def fn(a, perm, active_mask):
+                weights_j = jnp.asarray(static_weights, dtype=jnp.float64)
+                diag = a * weights_j[perm] * jnp.where(active_mask, 1.0, 0.5)
+                if driver == "gk":
+                    return probing_gk_slq_trace_log(
+                        lambda v: diag * v,
+                        lambda u: diag * u,
+                        probes_arr,
+                        lanczos_steps=k_steps,
+                        u_size=n_vec,
+                        sum_mode=sm,
+                    )
+                return probing_slq_trace_log(
+                    lambda v: diag * v,
+                    probes_arr,
+                    lanczos_steps=k_steps,
+                    sum_mode=sm,
+                )
+
+            return fn
+
+        a0 = jnp.asarray(1.4, dtype=jnp.float64)
+        perm0 = jnp.asarray([2, 0, 5, 1, 4, 3], dtype=jnp.int32)
+        mask0 = jnp.asarray([True, False, True, True, False, True], dtype=jnp.bool_)
+
+        a_batch = jnp.asarray([1.1, 1.7, 2.4], dtype=jnp.float64)
+        perm_batch = jnp.asarray([
+            [2, 0, 5, 1, 4, 3],
+            [0, 1, 2, 3, 4, 5],
+            [5, 4, 3, 2, 1, 0],
+        ], dtype=jnp.int32)
+        mask_batch = jnp.asarray([
+            [True, False, True, True, False, True],
+            [True, True, True, False, False, True],
+            [False, True, False, True, True, True],
+        ], dtype=jnp.bool_)
+
+        with jax.checking_leaks():
+            for k_steps in (16, 24):
+                fn = make_eval(probes_9, k_steps, sum_mode)
+                fn_sum = make_eval(probes_9, k_steps, True)
+
+                vg_scalar = jax.jit(jax.value_and_grad(fn))
+                val, grad_a = vg_scalar(a0, perm0, mask0)
+                eps = 1e-6
+                fd_a = float((fn(a0 + eps, perm0, mask0) - fn(a0 - eps, perm0, mask0)) / (2.0 * eps))
+                np.testing.assert_allclose(float(grad_a), fd_a, rtol=1e-7, atol=1e-8)
+
+                val_s, grad_s = jax.jit(jax.value_and_grad(fn_sum))(a0, perm0, mask0)
+                scale_expected = 1.0 if sum_mode else 1.0 / probes_9.shape[0]
+                np.testing.assert_allclose(
+                    float(val), float(val_s) * scale_expected, rtol=1e-12, atol=1e-12,
+                )
+                np.testing.assert_allclose(
+                    float(grad_a), float(grad_s) * scale_expected, rtol=1e-12, atol=1e-12,
+                )
+
+                v_vm, g_vm = jax.jit(jax.vmap(jax.value_and_grad(fn)))(a_batch, perm_batch, mask_batch)
+                g_sum_vm = jax.jit(
+                    jax.grad(lambda ab: jnp.sum(jax.vmap(fn)(ab, perm_batch, mask_batch)))
+                )(a_batch)
+                for i in range(a_batch.shape[0]):
+                    vi, gi = vg_scalar(a_batch[i], perm_batch[i], mask_batch[i])
+                    np.testing.assert_allclose(float(v_vm[i]), float(vi), rtol=1e-12, atol=1e-12)
+                    np.testing.assert_allclose(float(g_vm[i]), float(gi), rtol=1e-12, atol=1e-12)
+                    np.testing.assert_allclose(float(g_sum_vm[i]), float(gi), rtol=1e-12, atol=1e-12)
+
+            fn_small = make_eval(probes_2, 16, sum_mode)
+            _, grad_small = jax.jit(jax.value_and_grad(fn_small))(a0, perm0, mask0)
+            fd_small = float(
+                (fn_small(a0 + 1e-6, perm0, mask0) - fn_small(a0 - 1e-6, perm0, mask0)) / 2e-6
+            )
+            np.testing.assert_allclose(float(grad_small), fd_small, rtol=1e-7, atol=1e-8)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+def test_slq_operator_decoupled_vjp_preserves_scalar_batched_and_vmap_grad_parity(reg_type):
+    """Ticket 01: end-to-end operator SLQ preserves Float64 FD, vmap(grad), and make_likelihood parity."""
+    with jax.experimental.enable_x64():
+        image, noise, psf, dpix, mask, phys, bbox = _make_problem(
+            n_src=10, reg_type=reg_type, adaptive_rho=0.8, with_lens=False,
+        )
+        op = PixelizedImageProbModelOperator(
+            image,
+            noise,
+            psf,
+            dpix,
+            phys,
+            mask=mask,
+            nsub=2,
+            solver_type="pcg",
+            fixed_source_bbox=bbox,
+            adapt_image=image,
+            evidence_logdet="slq",
+            preconditioner_type="gmg",
+            slq_probing_stride=3,
+            slq_lanczos_steps=12,
+        )
+        op.pcg_rtol = 1e-11
+        theta = op.get_values("flat").astype(jnp.float64)
+
+        op_eval = jax.jit(op)
+        vg = jax.jit(jax.value_and_grad(op))
+        val, grad = vg(theta)
+        assert bool(jnp.isfinite(val)) and bool(jnp.all(jnp.isfinite(grad)))
+
+        eps = 1e-5
+        fd = []
+        for i in range(theta.size):
+            e = jax.nn.one_hot(i, theta.size, dtype=jnp.float64)
+            fd.append(float((op_eval(theta + eps * e) - op_eval(theta - eps * e)) / (2.0 * eps)))
+        np.testing.assert_allclose(grad, fd, rtol=1e-3, atol=1e-4)
+
+        proposals = jnp.stack([
+            theta,
+            theta + jnp.asarray([0.02, -0.3], dtype=jnp.float64),
+            theta + jnp.asarray([-0.015, 0.4], dtype=jnp.float64),
+        ])
+        vals_vm, grads_vm = jax.jit(jax.vmap(jax.value_and_grad(op)))(proposals)
+        for i in range(proposals.shape[0]):
+            vi, gi = vg(proposals[i])
+            np.testing.assert_allclose(float(vals_vm[i]), float(vi), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.asarray(grads_vm[i]), np.asarray(gi), rtol=1e-5, atol=1e-5)
+
+    with jax.experimental.enable_x64(False):
+        image32, noise32, psf32, dpix32, mask32, phys32, bbox32 = _make_problem(
+            n_src=10, reg_type=reg_type, adaptive_rho=0.8, with_lens=False,
+        )
+        op_f32 = PixelizedImageProbModelOperator(
+            image32.astype(np.float32),
+            noise32.astype(np.float32),
+            psf32.astype(np.float32),
+            dpix32,
+            phys32,
+            mask=mask32,
+            nsub=2,
+            solver_type="pcg",
+            fixed_source_bbox=bbox32,
+            adapt_image=image32.astype(np.float32),
+            evidence_logdet="slq",
+            preconditioner_type="gmg",
+            slq_probing_stride=3,
+            slq_lanczos_steps=12,
+        )
+        theta32 = op_f32.get_values("flat").astype(jnp.float32)
+        offsets = jnp.asarray([
+            [0.0, 0.0],
+            [0.01, -0.2],
+            [-0.01, 0.25],
+            [0.02, 0.1],
+            [-0.02, -0.15],
+        ], dtype=jnp.float32)
+        batch32 = theta32[None, :] + offsets
+        ll = make_likelihood(op_f32, vectorized=True)
+        batched_vals = np.asarray(ll(batch32))
+        scalar_vals = np.asarray([ll(pt) for pt in batch32], dtype=np.float32)
+        assert batched_vals.shape == (5,)
+        assert np.all(np.isfinite(batched_vals))
+        np.testing.assert_allclose(batched_vals, scalar_vals, rtol=1e-5, atol=1e-4)
