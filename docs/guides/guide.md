@@ -153,11 +153,15 @@ Run the complete example from its own directory so its relative data paths resol
 
 - **Batching**
   - Use `make_likelihood(..., vectorized=True)` to accept the sampler's
-    full proposal batch. Overlap evaluates one proposal at a time by default
-    to bound GPU workspace. Set `vectorized_chunk_size` to choose how many
-    proposals run together. The sampler's `n_batch` and the returned score
-    array keep their original size, including when the last chunk is smaller.
-    [Matched GPU timings and memory](../validation/adaptive-image-overlap-gpu.md)
+    full proposal batch. Automatic chunking bounds GPU workspace where
+    needed: `evidence_logdet="overlap"` defaults to chunks of `8` proposals
+    (`DEFAULT_OVERLAP_CHUNK_SIZE = 8`), first-order SLQ defaults to `4`,
+    second-order SLQ defaults to `2`, and zero-order SLQ defaults to `4`
+    (scaled by `n_probes * k_zero`, up to `16`). Set
+    `vectorized_chunk_size` to override how many proposals run together. The
+    sampler's `n_batch` and the returned score array keep their original size,
+    including when the last chunk is smaller.
+    [FastSLQ and ChromaticOverlap GPU qualification](../validation/fast-slq-and-chromatic-overlap-qualification.md)
 
 - **Common tuning knobs**
   - `nsub`: 1 (fast) → 3+ (high accuracy)
@@ -294,11 +298,20 @@ Run the complete example from its own directory so its relative data paths resol
     upper bound falls below this floor, the score is
     `-1e10` and the determinant calculation is skipped. By default the
     likelihood evaluates all proposals. Explicit
-    `evidence_logdet="overlap"` combines exact principal-window determinant
-    ratios with signed corrections for their intersections (`evidence_block_size`
-    defaults to 10, independent of the solver's `block_size`, and vectorized
-    calls default to chunks of 1 proposal). Both SLQ and Overlap add the exact
-    physical source–lens-light Schur determinant term for joint fits. Explicit
+    `evidence_logdet="overlap"` defaults `evidence_block_size` to `10`
+    (independent of the solver's `block_size`), and
+    `make_likelihood(..., vectorized=True)` defaults to chunks of `8` proposals
+    (`DEFAULT_OVERLAP_CHUNK_SIZE = 8`, overridable via `vectorized_chunk_size`).
+    On small grids (`n <= 2 * tile`), Overlap evaluates the exact single-window
+    full-grid determinant, and when auto-calibrated `color_stride >= n` it
+    evaluates exact unmasked full-color windows. On large grids (`p^2 << n^2`),
+    Overlap runs `ChromaticOverlap` with periodic chromatic batched FFT PSF
+    evaluation, smooth $C^1$ raised-cosine halo half-weights, automatic
+    `compact_gemm`/`masked_gemm` routing with runtime overflow detection
+    (marking evidence invalid on overflow while keeping valid primary
+    reconstructions), and 4-batch vectorized Inclusion–Exclusion Cholesky.
+    Both SLQ and Overlap add the exact physical source–lens-light Schur
+    determinant term for joint fits. Explicit
     `evidence_logdet="block"` and `preconditioner_type="block"` retain the
     historical block-diagonal preconditioner path. All evidence choices share
     the same reconstruction solve and use unconstrained curvature for the
@@ -310,13 +323,14 @@ Run the complete example from its own directory so its relative data paths resol
     rounding.
   - For a tile width of `b`, each Overlap window spans at most `2*b`
     nodes per axis. A window of `k` nodes uses `k × k` local Gram, prior
-    and posterior matrices for its determinant calculation. Fixed geometry
-    can cache the individual window Grams. When a single window spans the
-    source grid, the exact window matrices are full source size and the
-    Gram is assembled by applying the normal operator to small batches of
-    source basis vectors. The image workspace uses the column batch size
-    in that path. The GPU resource measurements used tile width 10 on an
-    80×80 source grid. [Workspace audit](../validation/adaptive-image-overlap-gpu.md)
+    and posterior matrices for its determinant calculation. `fixed_geometry`
+    caches the invariant window Grams at initialization. When a single window
+    spans the source grid (`n <= 2 * b`), the exact window matrices are full
+    source size and the Gram is assembled by applying the normal operator to
+    small batches of source basis vectors, bounding the image workspace to the
+    column batch size. On large `80×80` grids with tile width 10, `ChromaticOverlap`
+    bounds chromatic channel width (`p^2 << n^2`) and intermediate workspaces.
+    [FastSLQ and ChromaticOverlap GPU qualification](../validation/fast-slq-and-chromatic-overlap-qualification.md)
   - The retired `fixed_reg_template` and `fixed_reg_scale` observation-model
     keywords raise `TypeError`. Generate a native reference arc from the
     producer reconstruction and use `adapt_image` with its fitted grid to

@@ -140,6 +140,18 @@ def _concrete_bbox(bbox) -> tuple[float, float, float, float] | None:
     return vals
 
 
+def _clamp_grid_coords(bx: Array, by: Array, bbox, n: int) -> tuple[Array, Array]:
+    """Convert source-plane coordinates to clamped continuous source-grid indices."""
+    xmin, xmax, ymin, ymax = bbox
+    scale = float(max(n - 1, 1))
+    dx = (xmax - xmin) / scale
+    dy = (ymax - ymin) / scale
+    max_idx = float(n - 1)
+    ux_c = jnp.clip((bx - xmin) / dx, 0.0, max_idx)
+    uy_c = jnp.clip((by - ymin) / dy, 0.0, max_idx)
+    return ux_c, uy_c
+
+
 def _smooth_halo_half_weights(
     ux_c: Array,
     uy_c: Array,
@@ -323,18 +335,9 @@ class OverlapLogdet:
                 dtype = jnp.result_type(
                     mapping.weights, self._noise, self._simulator.psf_kernel,
                 )
-                Y = self._build_color_map_and_forward(mapping, dtype)
-                ux_c, uy_c = self._fit_grid_coords(mapping, bbox)
-                grams_list = []
-                overflow = jnp.asarray(False)
-                for group in self._windows:
-                    grams, group_ovf = self._assemble_group_grams(
-                        group, Y, ux_c, uy_c, dtype,
-                    )
-                    grams_list.append(grams)
-                    overflow = overflow | group_ovf
-                self._fixed_grams = tuple(grams_list)
-                self._fixed_overflow = overflow
+                self._fixed_grams, self._fixed_overflow = self._assemble_all_group_grams(
+                    mapping, bbox, dtype,
+                )
                 self._fixed_cache_key = (self._assembly, self._compact_k)
             else:
                 self._fixed_grams = (self._full_gram(bbox, mapping),)
@@ -386,10 +389,7 @@ class OverlapLogdet:
                     y=self._simulator.image_y_active,
                 )
                 if not isinstance(bx, jax.core.Tracer) and not isinstance(by, jax.core.Tracer):
-                    dx = (calib_bbox[1] - calib_bbox[0]) / float(max(n - 1, 1))
-                    dy = (calib_bbox[3] - calib_bbox[2]) / float(max(n - 1, 1))
-                    ux_c = jnp.clip((bx - calib_bbox[0]) / dx, 0.0, float(n - 1))
-                    uy_c = jnp.clip((by - calib_bbox[2]) / dy, 0.0, float(n - 1))
+                    ux_c, uy_c = _clamp_grid_coords(bx, by, calib_bbox, n)
                     max_nnz_init = self._max_active_pixels(ux_c, uy_c)
                     raw_k = max(geom_est, int(math.ceil(1.6 * max_nnz_init)))
             except Exception:
@@ -429,8 +429,6 @@ class OverlapLogdet:
 
     def _fit_grid_coords(self, mapping, bbox) -> tuple[Array, Array]:
         """Map active fitted pixels to continuous clamped source-grid coordinates."""
-        n = self._n
-        xmin, xmax, ymin, ymax = bbox
         if mapping.beta_x_active is not None and mapping.beta_y_active is not None:
             bx, by = mapping.beta_x_active, mapping.beta_y_active
         else:
@@ -438,11 +436,26 @@ class OverlapLogdet:
                 x=self._simulator.image_x_active,
                 y=self._simulator.image_y_active,
             )
-        dx = (xmax - xmin) / float(max(n - 1, 1))
-        dy = (ymax - ymin) / float(max(n - 1, 1))
-        ux_c = jnp.clip((bx - xmin) / dx, 0.0, float(n - 1))
-        uy_c = jnp.clip((by - ymin) / dy, 0.0, float(n - 1))
-        return ux_c, uy_c
+        return _clamp_grid_coords(bx, by, bbox, self._n)
+
+    def _assemble_all_group_grams(
+        self,
+        mapping,
+        bbox,
+        dtype,
+    ) -> tuple[tuple[Array, ...], Array]:
+        """Build colored forward map and assemble window Grams for all window groups."""
+        Y = self._build_color_map_and_forward(mapping, dtype)
+        ux_c, uy_c = self._fit_grid_coords(mapping, bbox)
+        grams_list = []
+        overflow = jnp.asarray(False)
+        for group in self._windows:
+            grams, group_ovf = self._assemble_group_grams(
+                group, Y, ux_c, uy_c, dtype,
+            )
+            grams_list.append(grams)
+            overflow = overflow | group_ovf
+        return tuple(grams_list), overflow
 
     def _assemble_group_grams(
         self,
@@ -528,14 +541,9 @@ class OverlapLogdet:
 
     @staticmethod
     def _principal_prior(pixels, diagonal, off_diagonals):
-        row, col = pixels[:, None], pixels[None, :]
-        first = jnp.minimum(row, col)
-        distance = jnp.abs(row - col)
-        zero = jnp.asarray(0.0, dtype=diagonal.dtype)
-        prior = jnp.where(row == col, diagonal[first], zero)
-        for offset, band in off_diagonals:
-            prior = prior + jnp.where(distance == offset, band[first], zero)
-        return prior
+        return _principal_prior_batch(
+            jnp.asarray(pixels)[None, :], diagonal, off_diagonals,
+        )[0]
 
     def __call__(
         self,
@@ -579,17 +587,9 @@ class OverlapLogdet:
             grams_per_group = self._fixed_grams
             overflow = self._fixed_overflow
         else:
-            Y = self._build_color_map_and_forward(mapping, dtype)
-            ux_c, uy_c = self._fit_grid_coords(mapping, bbox)
-            grams_list = []
-            overflow = jnp.asarray(False)
-            for group in self._windows:
-                grams, group_ovf = self._assemble_group_grams(
-                    group, Y, ux_c, uy_c, dtype,
-                )
-                grams_list.append(grams)
-                overflow = overflow | group_ovf
-            grams_per_group = tuple(grams_list)
+            grams_per_group, overflow = self._assemble_all_group_grams(
+                mapping, bbox, dtype,
+            )
 
         ratio = sum(
             _group_ie_diff(group, grams, diagonal, bands, dtype)
