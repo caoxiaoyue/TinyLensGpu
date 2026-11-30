@@ -163,6 +163,7 @@ class _EvaluationDetails(NamedTuple):
     evidence_valid: Array | None
     schur_solved: Array | None
     bbox: tuple | None = None
+    overlap_overflow: Array | None = None
 
 
 class PixelizedImageProbModelOperator(ck.Module):
@@ -238,7 +239,8 @@ class PixelizedImageProbModelOperator(ck.Module):
         square-root ratio of prior to preconditioner precision is at or below
         ``max(1e-12, 4 * sqrt(2) * eps)``, where ``eps`` is the working dtype's
         machine epsilon. This accounts for both Golub-Kahan breakdown scales.
-        ``"overlap"`` uses exact principal-window determinant ratios.
+        ``"overlap"`` uses ChromaticOverlap periodic batched FFT principal-window
+        determinant ratios with exact small-grid and full-color fallbacks.
         ``"block"`` uses the historical block-diagonal preconditioner calculation.
     evidence_block_size : int, optional
         Source tile width for Overlap (default: 10), independent of
@@ -526,6 +528,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     self.sim_obj, self.reg_builder, self.noise_1d,
                     self.evidence_block_size,
                     fixed_geometry=fixed_geometry,
+                    initial_bbox=bbox,
                 )
             elif evidence_logdet == "slq":
                 self._slq_logdet = ProbingSLQLogdet(
@@ -1280,7 +1283,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             model_lens = lens_matrix @ lens if lens is not None else None
             model = model_source + model_lens if model_lens is not None else model_source
 
-        log_evidence = evidence_valid = schur_solved = None
+        log_evidence = evidence_valid = schur_solved = overlap_overflow = None
         if compute_evidence:
             if evidence_floor is None:
                 e_d = 0.5 * jnp.sum(((self.data_1d - model) / self.noise_1d) ** 2)
@@ -1334,7 +1337,9 @@ class PixelizedImageProbModelOperator(ck.Module):
                         + 0.5 * n_source * log_lambda + 0.5 * logdet_h
                     )
                 elif self.evidence_logdet == "overlap":
-                    ratio = self._overlap_logdet(op_data, bbox, reg_data, lambda_reg)
+                    ratio, overlap_overflow = self._overlap_logdet(
+                        op_data, bbox, reg_data, lambda_reg, return_status=True,
+                    )
                     if lens is not None:
                         schur_logdet, schur_solved = self._logdet_lens_schur(
                             source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
@@ -1366,6 +1371,8 @@ class PixelizedImageProbModelOperator(ck.Module):
                         + 0.5 * self.n_lens_light * jnp.log(self.lens_light_regularization)
                     )
                 evidence_valid = solver_info.converged & jnp.isfinite(log_evidence)
+                if overlap_overflow is not None:
+                    evidence_valid = evidence_valid & ~overlap_overflow
                 if schur_solved is not None:
                     evidence_valid = evidence_valid & schur_solved
 
@@ -1398,7 +1405,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             return result
         return result, _EvaluationDetails(
             block_chols, reg_blocks, lambda_reg, model_source, model_lens,
-            scale, evidence_valid, schur_solved, bbox,
+            scale, evidence_valid, schur_solved, bbox, overlap_overflow,
         )
 
     def _log_evidence(self) -> Array:
@@ -1454,6 +1461,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         diagnostics = evidence_diagnostics(
             diagnostics, self.evidence_logdet, details.evidence_valid,
             schur_solved=details.schur_solved,
+            overlap_overflow=details.overlap_overflow,
         )
         if include_effective_dof:
             if self.has_lens_light:
