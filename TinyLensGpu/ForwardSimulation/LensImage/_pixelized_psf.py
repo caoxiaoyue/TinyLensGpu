@@ -183,6 +183,13 @@ class PixelizedPSFResponse:
             subpixel_groups=self._fit_subpixel_groups,
         )
 
+    def integrate_render_to_fit(self, values):
+        """Select fitted subpixel rays from render-ordered values and average to native fit pixels."""
+        values = jnp.asarray(values)
+        if values.ndim < 1 or values.shape[0] != self.n_render * self.nsub**2:
+            raise ValueError("Values must cover the render subpixels in render order")
+        return self.integrate_fit_rays(values[self._fit_ray_indices])
+
     def convolved_columns(self, weights, indices, n_columns: int):
         """Build selected source columns as a ``(n_columns, n_fit)`` array.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from typing import NamedTuple
 
@@ -13,12 +14,21 @@ from jax import Array, lax
 
 class _WindowGroup(NamedTuple):
     pixels: Array
-    has_intersection: Array
-    selectors: tuple[Array, Array, Array]
+    colors: Array
+    x0: Array
+    x1: Array
+    y0: Array
+    y1: Array
+    top_win_idx: Array
+    left_win_idx: Array
+    corner_win_idx: Array
+    sel_top: Array
+    sel_left: Array
+    sel_corner: Array
 
 
-def _window_groups(n: int, tile: int) -> tuple[_WindowGroup, ...]:
-    """Group maximal windows of equal shape, including the partial edge tiles."""
+def _window_groups(n: int, tile: int, color_stride: int) -> tuple[_WindowGroup, ...]:
+    """Group maximal windows of equal shape, including partial edge tiles."""
     edges = (*range(0, n, tile), n)
     if len(edges) <= 3:
         # One maximal window already covers the entire source grid.
@@ -28,54 +38,475 @@ def _window_groups(n: int, tile: int) -> tuple[_WindowGroup, ...]:
     groups = defaultdict(list)
     for row in range(len(edges) - 2):
         for col in range(len(edges) - 2):
-            pixels = nodes[edges[row]:edges[row + 2], edges[col]:edges[col + 2]]
-            groups[pixels.shape].append((pixels.ravel(), (row > 0, col > 0)))
+            y0, y1 = edges[row], edges[row + 2]
+            x0, x1 = edges[col], edges[col + 2]
+            pixels = nodes[y0:y1, x0:x1]
+            yy_g, xx_g = np.meshgrid(
+                np.arange(y0, y1, dtype=np.int32),
+                np.arange(x0, x1, dtype=np.int32),
+                indexing="ij",
+            )
+            colors = (yy_g % color_stride) * color_stride + (xx_g % color_stride)
+            groups[pixels.shape].append(
+                (pixels.ravel(), colors.ravel(), x0, x1 - 1, y0, y1 - 1, row > 0, col > 0)
+            )
 
     windows = []
     for shape, entries in groups.items():
-        pixels, has_intersection = zip(*entries)
-        local = np.arange(np.prod(shape), dtype=np.int32).reshape(shape)
+        pix_list, col_list, x0_list, x1_list, y0_list, y1_list = [], [], [], [], [], []
+        top_idx, left_idx, corner_idx = [], [], []
+        for idx, (pix, col, x0, x1, y0, y1, has_top, has_left) in enumerate(entries):
+            pix_list.append(pix)
+            col_list.append(col)
+            x0_list.append(x0)
+            x1_list.append(x1)
+            y0_list.append(y0)
+            y1_list.append(y1)
+            if has_top:
+                top_idx.append(idx)
+            if has_left:
+                left_idx.append(idx)
+            if has_top and has_left:
+                corner_idx.append(idx)
+
+        local = np.arange(int(np.prod(shape)), dtype=np.int32).reshape(shape)
         selectors = (local[:tile, :], local[:, :tile], local[:tile, :tile])
-        windows.append(_WindowGroup(
-            jnp.asarray(np.stack(pixels)),
-            jnp.asarray(has_intersection),
-            tuple(jnp.asarray(selector.ravel()) for selector in selectors),
-        ))
+        windows.append(
+            _WindowGroup(
+                pixels=jnp.asarray(np.stack(pix_list), dtype=jnp.int32),
+                colors=jnp.asarray(np.stack(col_list), dtype=jnp.int32),
+                x0=jnp.asarray(x0_list, dtype=jnp.int32),
+                x1=jnp.asarray(x1_list, dtype=jnp.int32),
+                y0=jnp.asarray(y0_list, dtype=jnp.int32),
+                y1=jnp.asarray(y1_list, dtype=jnp.int32),
+                top_win_idx=jnp.asarray(top_idx, dtype=jnp.int32),
+                left_win_idx=jnp.asarray(left_idx, dtype=jnp.int32),
+                corner_win_idx=jnp.asarray(corner_idx, dtype=jnp.int32),
+                sel_top=jnp.asarray(selectors[0].ravel(), dtype=jnp.int32),
+                sel_left=jnp.asarray(selectors[1].ravel(), dtype=jnp.int32),
+                sel_corner=jnp.asarray(selectors[2].ravel(), dtype=jnp.int32),
+            )
+        )
     return tuple(windows)
 
 
-class OverlapLogdet:
-    """Compute source log determinant differences from exact principal blocks."""
+def _estimate_psf_radius_pixels(psf_kernel: Array) -> float:
+    """Estimate effective PSF footprint radius in native image pixels."""
+    if isinstance(psf_kernel, jax.core.Tracer):
+        h, w = psf_kernel.shape
+        return 0.5 * float(max(h - 1, w - 1))
 
-    def __init__(self, simulator, builder, noise: Array, block_size: int, *, fixed_geometry=None):
+    psf = np.abs(np.asarray(psf_kernel, dtype=np.float64))
+    h, w = psf.shape
+    total = float(np.sum(psf))
+    peak = float(np.max(psf))
+    if not (np.isfinite(total) and total > 0.0 and peak > 0.0):
+        return 0.0
+
+    ay, ax = (h - 1) // 2, (w - 1) // 2
+    yy, xx = np.indices(psf.shape)
+    dy = yy - ay
+    dx = xx - ax
+    sigma_y = math.sqrt(float(np.sum(psf * (dy * dy)) / total))
+    sigma_x = math.sqrt(float(np.sum(psf * (dx * dx)) / total))
+    sigma_pix = max(sigma_x, sigma_y)
+
+    nz = psf > (1.0e-6 * peak)
+    r_support = (
+        float(max(int(np.max(np.abs(dy[nz]))), int(np.max(np.abs(dx[nz])))))
+        if np.any(nz)
+        else 0.0
+    )
+    core = psf > (1.0e-3 * peak)
+    r_support_core = (
+        float(max(int(np.max(np.abs(dy[core]))), int(np.max(np.abs(dx[core])))))
+        if np.any(core)
+        else 0.0
+    )
+    return min(r_support, max(sigma_pix, 0.35 * r_support_core))
+
+
+def _concrete_bbox(bbox) -> tuple[float, float, float, float] | None:
+    if bbox is None or any(isinstance(v, jax.core.Tracer) for v in bbox):
+        return None
+    try:
+        vals = tuple(float(np.asarray(v)) for v in bbox)
+    except (TypeError, ValueError):
+        return None
+    if len(vals) != 4 or not all(math.isfinite(v) for v in vals):
+        return None
+    if vals[1] <= vals[0] or vals[3] <= vals[2]:
+        return None
+    return vals
+
+
+def _smooth_halo_half_weights(
+    ux_c: Array,
+    uy_c: Array,
+    x0: Array,
+    x1: Array,
+    y0: Array,
+    y1: Array,
+    r_in: float,
+    r_out: float,
+) -> Array:
+    """Compute C1-smooth raised-cosine half-weights w_half in [0, 1] directly."""
+    dtype = ux_c.dtype
+    if math.isinf(r_out) or r_out >= 1.0e5 or math.isinf(r_in) or r_in >= 1.0e5:
+        return jnp.ones(jnp.broadcast_shapes(ux_c.shape, x0.shape), dtype=dtype)
+
+    x0_f = jnp.asarray(x0, dtype=dtype)
+    x1_f = jnp.asarray(x1, dtype=dtype)
+    y0_f = jnp.asarray(y0, dtype=dtype)
+    y1_f = jnp.asarray(y1, dtype=dtype)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    dx = jnp.maximum(zero, jnp.maximum(x0_f - ux_c, ux_c - x1_f))
+    dy = jnp.maximum(zero, jnp.maximum(y0_f - uy_c, uy_c - y1_f))
+
+    if r_out <= 0.0:
+        return ((dx <= zero) & (dy <= zero)).astype(dtype)
+    if r_out <= r_in:
+        r_in_f = jnp.asarray(r_in, dtype=dtype)
+        return ((dx <= r_in_f) & (dy <= r_in_f)).astype(dtype)
+
+    inv_span = jnp.asarray(1.0 / max(r_out - r_in, 1.0e-6), dtype=dtype)
+    r_in_f = jnp.asarray(r_in, dtype=dtype)
+    tx = jnp.clip((dx - r_in_f) * inv_span, 0.0, 1.0)
+    ty = jnp.clip((dy - r_in_f) * inv_span, 0.0, 1.0)
+    half = jnp.asarray(0.5, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    pi = jnp.asarray(math.pi, dtype=dtype)
+    wx = half * (one + jnp.cos(pi * tx))
+    wy = half * (one + jnp.cos(pi * ty))
+    return wx * wy
+
+
+def _principal_prior_batch(
+    pixels_batch: Array,
+    diagonal: Array,
+    bands: tuple[tuple[int, Array], ...],
+) -> Array:
+    """Assemble batched principal prior blocks for a group of equal-shape windows."""
+    dtype = diagonal.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    row = pixels_batch[:, :, None]
+    col = pixels_batch[:, None, :]
+    first = jnp.minimum(row, col)
+    distance = jnp.abs(row - col)
+    prior = jnp.where(row == col, diagonal[first], zero)
+    for offset, band in bands:
+        prior = prior + jnp.where(distance == offset, band[first], zero)
+    return 0.5 * (prior + jnp.swapaxes(prior, -1, -2))
+
+
+def _chol_logdet_diff(prior: Array, posterior: Array) -> Array:
+    """Compute log|posterior| - log|prior| via Cholesky diagonals."""
+    p_sym = 0.5 * (prior + prior.T)
+    q_sym = 0.5 * (posterior + posterior.T)
+    lp = jnp.diag(jnp.linalg.cholesky(p_sym))
+    lq = jnp.diag(jnp.linalg.cholesky(q_sym))
+    return 2.0 * jnp.sum(jnp.log(lq) - jnp.log(lp))
+
+
+def _group_ie_diff(
+    group: _WindowGroup,
+    grams: Array,
+    diagonal: Array,
+    bands: tuple[tuple[int, Array], ...],
+    dtype,
+) -> Array:
+    """Evaluate 4-batch vectorized Inclusion-Exclusion logdet difference for one group."""
+    priors = _principal_prior_batch(group.pixels, diagonal, bands)
+    grams_cast = grams.astype(dtype)
+    posts = 0.5 * ((priors + grams_cast) + jnp.swapaxes(priors + grams_cast, -1, -2))
+    d_full = jnp.sum(jax.vmap(_chol_logdet_diff)(priors, posts))
+
+    def sub_diff(win_idx: Array, sel: Array) -> Array:
+        if win_idx.size == 0:
+            return jnp.zeros((), dtype=dtype)
+        sub_posts = posts[win_idx[:, None, None], sel[None, :, None], sel[None, None, :]]
+        sub_priors = priors[win_idx[:, None, None], sel[None, :, None], sel[None, None, :]]
+        return jnp.sum(jax.vmap(_chol_logdet_diff)(sub_priors, sub_posts))
+
+    d_top = sub_diff(group.top_win_idx, group.sel_top)
+    d_left = sub_diff(group.left_win_idx, group.sel_left)
+    d_corner = sub_diff(group.corner_win_idx, group.sel_corner)
+    return d_full - d_top - d_left + d_corner
+
+
+class OverlapLogdet:
+    """Compute source log determinant differences via ChromaticOverlap or exact fallbacks."""
+
+    def __init__(
+        self,
+        simulator,
+        builder,
+        noise: Array,
+        block_size: int,
+        *,
+        fixed_geometry=None,
+        initial_bbox=None,
+    ):
         self._simulator = simulator
         self._builder = builder
         self._noise = noise
-        self._n_source = simulator.n_source_pixels
-        self._windows = _window_groups(simulator.source_n, block_size)
-        self._fixed_grams = None
+        self._n = int(simulator.source_n)
+        self._n_source = int(simulator.n_source_pixels)
+        self._tile = int(block_size)
         self._response = simulator.psf_response
+        self._n_fit = int(self._response.n_fit)
 
+        n = self._n
+        tile = self._tile
+        edges = (*range(0, n, tile), n)
+        if len(edges) <= 3:
+            self._color_stride = n
+            self._unmasked = True
+            self._r_in = math.inf
+            self._r_out = math.inf
+            self._windows: tuple[_WindowGroup, ...] = ()
+            self._color_table = None
+            self._assembly = "masked_gemm"
+            self._compact_k = max(128, ((self._n_fit + 127) // 128) * 128)
+        else:
+            calib_bbox = _concrete_bbox(
+                fixed_geometry[0] if fixed_geometry is not None else initial_bbox
+            )
+            if calib_bbox is None:
+                try:
+                    bx_seed, by_seed = simulator.ray_trace_seed()
+                    inferred = simulator._infer_and_fix_bbox(bx_seed, by_seed)
+                    calib_bbox = _concrete_bbox(inferred)
+                except Exception:
+                    calib_bbox = None
+
+            if calib_bbox is not None:
+                source_dx = (calib_bbox[1] - calib_bbox[0]) / float(max(n - 1, 1))
+                scale_ratio = float(simulator.sim_config.dpix) / source_dx
+            else:
+                scale_ratio = max(1.0, float(n) / float(max(simulator.image_shape)))
+
+            r_psf_pix = _estimate_psf_radius_pixels(simulator.psf_kernel)
+            r_psf_src = r_psf_pix * scale_ratio
+            r_out_max = max(3.0, min(max(6.0, 0.8 * tile), 0.15 * n))
+            r_out = min(r_out_max, max(2.0, 1.05 * r_psf_src + 0.4))
+            r_in = 0.55 * r_out
+            p_raw = 2 * tile + math.ceil(2.0 * r_out) + 2
+
+            if p_raw >= n:
+                self._color_stride = n
+                self._unmasked = True
+                self._r_in = math.inf
+                self._r_out = math.inf
+            else:
+                self._color_stride = int(p_raw)
+                self._unmasked = False
+                self._r_in = float(r_in)
+                self._r_out = float(r_out)
+
+            self._windows = _window_groups(n, tile, self._color_stride)
+            p = self._color_stride
+            s_idx = np.arange(self._n_source, dtype=np.int32)
+            sy, sx = s_idx // n, s_idx % n
+            color_np = (sy % p) * p + (sx % p)
+            self._color_table = jnp.asarray(np.append(color_np, p * p), dtype=jnp.int32)
+            self._assembly, self._compact_k = self._select_assembly_strategy(
+                fixed_geometry, calib_bbox,
+            )
+
+        self._fixed_grams = None
+        self._fixed_overflow = None
+        self._fixed_cache_key = None
         if fixed_geometry is not None:
             bbox, mapping = fixed_geometry
             if self._windows:
-                self._fixed_grams = tuple(
-                    lax.map(lambda pixels: self._panel_gram(mapping, pixels), group.pixels)
-                    for group in self._windows
+                dtype = jnp.result_type(
+                    mapping.weights, self._noise, self._simulator.psf_kernel,
                 )
+                Y = self._build_color_map_and_forward(mapping, dtype)
+                ux_c, uy_c = self._fit_grid_coords(mapping, bbox)
+                grams_list = []
+                overflow = jnp.asarray(False)
+                for group in self._windows:
+                    grams, group_ovf = self._assemble_group_grams(
+                        group, Y, ux_c, uy_c, dtype,
+                    )
+                    grams_list.append(grams)
+                    overflow = overflow | group_ovf
+                self._fixed_grams = tuple(grams_list)
+                self._fixed_overflow = overflow
+                self._fixed_cache_key = (self._assembly, self._compact_k)
             else:
                 self._fixed_grams = (self._full_gram(bbox, mapping),)
+                self._fixed_overflow = jnp.asarray(False)
+                self._fixed_cache_key = (self._assembly, self._compact_k)
 
-    def _panel_gram(self, mapping, pixels) -> Array:
-        """Build and whiten only the image columns selected by this window."""
-        width = pixels.size
-        local = jnp.full(self._n_source, width, dtype=jnp.int32)
-        local = local.at[pixels].set(jnp.arange(width, dtype=local.dtype))
-        dtype = jnp.result_type(mapping.weights, self._noise, self._simulator.psf_kernel)
-        whitened = self._response.convolved_columns(
-            mapping.weights.astype(dtype), local[mapping.indices], width,
-        ) / self._noise
-        return jnp.matmul(whitened, whitened.T, precision=lax.Precision.HIGHEST)
+    def _max_active_pixels(self, ux_c: Array, uy_c: Array) -> int:
+        max_nnz = 0
+        for group in self._windows:
+            wh_all = _smooth_halo_half_weights(
+                ux_c[None, :],
+                uy_c[None, :],
+                group.x0[:, None],
+                group.x1[:, None],
+                group.y0[:, None],
+                group.y1[:, None],
+                self._r_in,
+                self._r_out,
+            )
+            group_max = int(np.asarray(jnp.max(jnp.sum(wh_all > 0.0, axis=1))))
+            if group_max > max_nnz:
+                max_nnz = group_max
+        return max_nnz
+
+    def _select_assembly_strategy(
+        self,
+        fixed_geometry,
+        calib_bbox: tuple[float, float, float, float] | None,
+    ) -> tuple[str, int]:
+        n_fit = self._n_fit
+        aligned_n_fit = max(128, ((n_fit + 127) // 128) * 128)
+        if self._unmasked or n_fit <= 512:
+            return "masked_gemm", aligned_n_fit
+
+        n = self._n
+        ext_side = min(float(n), 2.0 * self._tile + 2.0 * self._r_out)
+        area_frac = (ext_side / float(n)) ** 2
+        geom_est = int(math.ceil(min(float(n_fit), max(128.0, 2.5 * area_frac * n_fit))))
+
+        raw_k = geom_est
+        if fixed_geometry is not None:
+            bbox, mapping = fixed_geometry
+            ux_c, uy_c = self._fit_grid_coords(mapping, bbox)
+            raw_k = max(1, self._max_active_pixels(ux_c, uy_c))
+        elif calib_bbox is not None:
+            try:
+                bx, by = self._simulator.phys_model.deflection(
+                    x=self._simulator.image_x_active,
+                    y=self._simulator.image_y_active,
+                )
+                if not isinstance(bx, jax.core.Tracer) and not isinstance(by, jax.core.Tracer):
+                    dx = (calib_bbox[1] - calib_bbox[0]) / float(max(n - 1, 1))
+                    dy = (calib_bbox[3] - calib_bbox[2]) / float(max(n - 1, 1))
+                    ux_c = jnp.clip((bx - calib_bbox[0]) / dx, 0.0, float(n - 1))
+                    uy_c = jnp.clip((by - calib_bbox[2]) / dy, 0.0, float(n - 1))
+                    max_nnz_init = self._max_active_pixels(ux_c, uy_c)
+                    raw_k = max(geom_est, int(math.ceil(1.6 * max_nnz_init)))
+            except Exception:
+                raw_k = geom_est
+
+        compact_k = max(128, ((int(raw_k) + 127) // 128) * 128)
+        if compact_k >= int(0.75 * n_fit):
+            return "masked_gemm", compact_k
+        return "compact_gemm", compact_k
+
+    def _build_color_map_and_forward(self, mapping, dtype) -> Array:
+        """Scatter colored source columns and run one batched FFT PSF convolution."""
+        p = self._color_stride
+        C = p * p
+        n_src = self._n_source
+        if mapping.w_perm is not None and mapping.i_perm is not None:
+            w_perm = mapping.w_perm.astype(dtype)
+            valid = (mapping.i_perm >= 0) & (mapping.i_perm < n_src)
+            safe_idx = jnp.where(valid, mapping.i_perm, n_src)
+            c_perm = self._color_table[safe_idx]
+            n_render = int(w_perm.shape[0])
+            r_ids = jnp.broadcast_to(
+                jnp.arange(n_render, dtype=jnp.int32)[:, None], c_perm.shape,
+            )
+            cols = jnp.zeros((C, n_render), dtype=dtype).at[
+                c_perm.ravel(), r_ids.ravel()
+            ].add(w_perm.ravel(), mode="drop")
+            convolved = self._response.forward(cols)
+        else:
+            valid = (mapping.indices >= 0) & (mapping.indices < n_src)
+            safe_idx = jnp.where(valid, mapping.indices, n_src)
+            c_idx = self._color_table[safe_idx]
+            convolved = self._response.convolved_columns(
+                mapping.weights.astype(dtype), c_idx, C,
+            )
+        return convolved / self._noise.astype(dtype)[None, :]
+
+    def _fit_grid_coords(self, mapping, bbox) -> tuple[Array, Array]:
+        """Map active fitted pixels to continuous clamped source-grid coordinates."""
+        n = self._n
+        xmin, xmax, ymin, ymax = bbox
+        if mapping.beta_x_active is not None and mapping.beta_y_active is not None:
+            bx, by = mapping.beta_x_active, mapping.beta_y_active
+        else:
+            bx, by = self._simulator.phys_model.deflection(
+                x=self._simulator.image_x_active,
+                y=self._simulator.image_y_active,
+            )
+        dx = (xmax - xmin) / float(max(n - 1, 1))
+        dy = (ymax - ymin) / float(max(n - 1, 1))
+        ux_c = jnp.clip((bx - xmin) / dx, 0.0, float(n - 1))
+        uy_c = jnp.clip((by - ymin) / dy, 0.0, float(n - 1))
+        return ux_c, uy_c
+
+    def _assemble_group_grams(
+        self,
+        group: _WindowGroup,
+        Y: Array,
+        ux_c: Array,
+        uy_c: Array,
+        dtype,
+    ) -> tuple[Array, Array]:
+        """Assemble `(n_win, M, M)` Gram matrices and runtime overflow flag for a group."""
+        n_win = int(group.colors.shape[0])
+        win_size = int(group.colors.shape[1])
+        win_batch = 8 if win_size > 100 else 16
+        batch_size = min(win_batch, n_win)
+        prec = (
+            lax.Precision.HIGHEST
+            if (self._unmasked or jnp.dtype(dtype) == jnp.float64)
+            else lax.Precision.DEFAULT
+        )
+
+        if self._assembly == "compact_gemm":
+            Nd = int(Y.shape[1])
+            compact_k = int(self._compact_k)
+            Y_pad = jnp.pad(Y, ((0, 0), (0, 1)))
+
+            def build_compact(inp):
+                cols, x0, x1, y0, y1 = inp
+                wh = _smooth_halo_half_weights(
+                    ux_c, uy_c, x0, x1, y0, y1, self._r_in, self._r_out,
+                ).astype(dtype)
+                nnz = jnp.sum(wh > 0.0)
+                idx = lax.stop_gradient(
+                    jnp.nonzero(wh > 0.0, size=compact_k, fill_value=Nd)[0]
+                )
+                wh_act = jnp.pad(wh, (0, 1))[idx]
+                Yw = Y_pad[cols[:, None], idx[None, :]] * wh_act[None, :]
+                return jnp.matmul(Yw, Yw.T, precision=prec), nnz
+
+            fn = jax.checkpoint(build_compact, prevent_cse=False) if n_win > batch_size else build_compact
+            grams, nnzs = lax.map(
+                fn,
+                (group.colors, group.x0, group.x1, group.y0, group.y1),
+                batch_size=batch_size,
+            )
+            return grams, jnp.any(nnzs > compact_k)
+
+        def build_masked(inp):
+            cols, x0, x1, y0, y1 = inp
+            if self._unmasked:
+                Yw = Y[cols, :]
+            else:
+                wh = _smooth_halo_half_weights(
+                    ux_c, uy_c, x0, x1, y0, y1, self._r_in, self._r_out,
+                ).astype(dtype)
+                Yw = Y[cols, :] * wh[None, :]
+            return jnp.matmul(Yw, Yw.T, precision=prec)
+
+        fn = jax.checkpoint(build_masked, prevent_cse=False) if n_win > batch_size else build_masked
+        grams = lax.map(
+            fn,
+            (group.colors, group.x0, group.x1, group.y0, group.y1),
+            batch_size=batch_size,
+        )
+        return grams, jnp.asarray(False)
 
     def _full_gram(self, bbox, mapping) -> Array:
         """Assemble a full-grid window without storing an image-by-source panel."""
@@ -88,12 +519,10 @@ class OverlapLogdet:
                 image, self._noise, *bbox, op_data=mapping,
             )
 
-        # A window spanning the entire source needs the complete Gram. Apply
-        # the data normal operator to bounded batches of individual basis vectors.
         columns = lax.map(
             jax.checkpoint(column, prevent_cse=False),
             jnp.arange(self._n_source),
-            batch_size=min(16, self._n_source - 1),
+            batch_size=min(16, max(1, self._n_source - 1)),
         )
         return 0.5 * (columns + columns.T)
 
@@ -102,68 +531,70 @@ class OverlapLogdet:
         row, col = pixels[:, None], pixels[None, :]
         first = jnp.minimum(row, col)
         distance = jnp.abs(row - col)
-        prior = jnp.where(row == col, diagonal[first], 0.0)
+        zero = jnp.asarray(0.0, dtype=diagonal.dtype)
+        prior = jnp.where(row == col, diagonal[first], zero)
         for offset, band in off_diagonals:
-            prior = prior + jnp.where(distance == offset, band[first], 0.0)
+            prior = prior + jnp.where(distance == offset, band[first], zero)
         return prior
 
-    @staticmethod
-    def _difference(prior, posterior):
-        prior_diag = jnp.diag(jnp.linalg.cholesky(prior))
-        post_diag = jnp.diag(jnp.linalg.cholesky(posterior))
-        return 2.0 * jnp.sum(jnp.log(post_diag) - jnp.log(prior_diag))
+    def __call__(
+        self,
+        mapping,
+        bbox,
+        reg_data,
+        strength: Array,
+        *,
+        return_status: bool = False,
+    ):
+        diag_r = self._builder.diag_R(*bbox, scale=reg_data.scale)
+        dtype = jnp.result_type(
+            strength,
+            diag_r,
+            mapping.weights,
+            self._noise,
+            self._simulator.psf_kernel,
+        )
+        strength_d = jnp.asarray(strength, dtype=dtype)
+        diagonal = strength_d * diag_r.astype(dtype)
+        raw_bands = self._builder.scaled_off_diagonal_bands(reg_data, strength_d)
+        bands = tuple((offset, band.astype(dtype)) for offset, band in raw_bands)
 
-    def _group_difference(self, group, mapping, diagonal, bands, grams, dtype):
-        """Accumulate exact principal-window differences without retaining panels."""
-        def term(carry, entry):
-            pixels, intersections, gram = entry
-            if grams is None:
-                gram = self._panel_gram(mapping, pixels)
-            prior = self._principal_prior(pixels, diagonal, bands)
-            posterior = prior + gram
-            ratio = self._difference(prior, posterior)
-
-            # The top and left intersections and their common corner
-            # are principal submatrices of this same maximal window.
-            top, left = intersections
-
-            def intersection(selector):
-                indices = (selector[:, None], selector[None, :])
-                return self._difference(prior[indices], posterior[indices])
-
-            for use, sign, selector in zip(
-                (top, left, top & left), (-1, -1, 1), group.selectors,
-            ):
-                ratio += sign * lax.cond(
-                    use, intersection, lambda _: jnp.zeros((), dtype=dtype), selector,
-                )
-            return carry + ratio, None
-
-        return lax.scan(
-            jax.checkpoint(term, prevent_cse=False),
-            jnp.zeros((), dtype=dtype),
-            (group.pixels, group.has_intersection, grams),
-        )[0]
-
-    def __call__(self, mapping, bbox, reg_data, strength: Array) -> Array:
-        diagonal = strength * self._builder.diag_R(*bbox, scale=reg_data.scale)
-        bands = self._builder.scaled_off_diagonal_bands(reg_data, strength)
         if not self._windows:
             gram = (
                 self._full_gram(bbox, mapping)
-                if self._fixed_grams is None else self._fixed_grams[0]
-            )
+                if self._fixed_grams is None
+                else self._fixed_grams[0]
+            ).astype(dtype)
             prior = self._principal_prior(jnp.arange(self._n_source), diagonal, bands)
-            return self._difference(prior, prior + gram)
+            ratio = _chol_logdet_diff(prior, prior + gram)
+            if return_status:
+                return ratio, jnp.asarray(False)
+            return ratio
 
-        dtype = jnp.result_type(
-            diagonal, mapping.weights, self._noise, self._simulator.psf_kernel,
+        use_cache = (
+            self._fixed_grams is not None
+            and (self._assembly, self._compact_k) == self._fixed_cache_key
         )
-        return sum(
-            self._group_difference(
-                group, mapping, diagonal, bands,
-                None if self._fixed_grams is None else self._fixed_grams[index],
-                dtype,
-            )
-            for index, group in enumerate(self._windows)
+        if use_cache:
+            grams_per_group = self._fixed_grams
+            overflow = self._fixed_overflow
+        else:
+            Y = self._build_color_map_and_forward(mapping, dtype)
+            ux_c, uy_c = self._fit_grid_coords(mapping, bbox)
+            grams_list = []
+            overflow = jnp.asarray(False)
+            for group in self._windows:
+                grams, group_ovf = self._assemble_group_grams(
+                    group, Y, ux_c, uy_c, dtype,
+                )
+                grams_list.append(grams)
+                overflow = overflow | group_ovf
+            grams_per_group = tuple(grams_list)
+
+        ratio = sum(
+            _group_ie_diff(group, grams, diagonal, bands, dtype)
+            for group, grams in zip(self._windows, grams_per_group)
         )
+        if return_status:
+            return ratio, overflow
+        return ratio

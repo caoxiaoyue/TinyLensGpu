@@ -78,6 +78,8 @@ class LensOperatorData(NamedTuple):
     render_subpixel_groups: Array | None = None
     w_perm: Array | None = None
     i_perm: Array | None = None
+    beta_x_active: Array | None = None
+    beta_y_active: Array | None = None
 
 
 class SourceCurvatureData(NamedTuple):
@@ -523,6 +525,8 @@ class PixelizedLensOperator:
             self.nsub,
             self.n_source_pixels,
         )
+        beta_x_active = self._psf_response.integrate_render_to_fit(jnp.ravel(beta_x_sub))
+        beta_y_active = self._psf_response.integrate_render_to_fit(jnp.ravel(beta_y_sub))
         return LensOperatorData(
             weights=weights,
             indices=indices,
@@ -533,6 +537,8 @@ class PixelizedLensOperator:
             render_subpixel_groups=self._psf_response.render_subpixel_groups,
             w_perm=w_perm,
             i_perm=i_perm,
+            beta_x_active=beta_x_active,
+            beta_y_active=beta_y_active,
         )
 
     # ------------------------------------------------------------------
