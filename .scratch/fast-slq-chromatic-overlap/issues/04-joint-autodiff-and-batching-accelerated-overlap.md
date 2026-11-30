@@ -5,7 +5,7 @@
 **Blocked by:** [03 — Accelerate source-only Overlap evidence with ChromaticOverlap](03-accelerate-source-only-overlap-evidence.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 **Spec:** [Parent specification](../spec.md)
 
@@ -16,3 +16,5 @@
 - [ ] Compiled forward and reverse workspace assertions confirm bounded window-batched allocations without legacy sequential-scan (`prod == 1`) assumptions and with unit-chunk assertions updated to match the qualified automatic policy.
 
 ## Comments
+
+- Claimed on integration/fast-slq-chromatic-overlap (assigned to implementer 04 worktree).

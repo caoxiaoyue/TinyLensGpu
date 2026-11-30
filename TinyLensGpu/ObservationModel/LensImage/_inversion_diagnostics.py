@@ -66,7 +66,12 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
 
 
 def evidence_diagnostics(
-    diagnostics: InversionDiagnostics, method: str, valid, *, schur_solved=None,
+    diagnostics: InversionDiagnostics,
+    method: str,
+    valid,
+    *,
+    schur_solved=None,
+    overlap_overflow=None,
 ) -> InversionDiagnostics:
     """Attach the score status while retaining the primary reconstruction status."""
     valid = bool(valid)
@@ -74,6 +79,10 @@ def evidence_diagnostics(
     if not valid:
         if not diagnostics.valid:
             reason = "Evidence requires a valid primary reconstruction."
+        elif overlap_overflow is not None and bool(overlap_overflow):
+            reason = "Overlap evidence active window support exceeded compaction capacity (overflow)."
+            if schur_solved is not None and not bool(schur_solved):
+                reason = f"{reason} Evidence auxiliary source-curvature solve failed."
         elif schur_solved is not None and not bool(schur_solved):
             reason = "Evidence auxiliary source-curvature solve failed."
         else:

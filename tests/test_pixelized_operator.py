@@ -3346,5 +3346,79 @@ def test_compute_data_diagonal_subpixel_groups_without_render_parents(interpolat
         np.testing.assert_array_equal(np.asarray(d_empty), np.zeros(sim.n_source_pixels, dtype=np.float64))
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("nsub", [1, 2])
+def test_precompute_operator_data_populates_traced_beta_active_without_extra_deflection(monkeypatch, nsub):
+    """precompute_operator_data sets differentiable beta_active with zero extra deflections."""
+    from TinyLensGpu.ForwardSimulation.LensImage.pixelized_operator import LensOperatorData
+
+    mask = np.zeros((10, 10), dtype=bool)
+    mask[0, :] = True
+    mask[3, 4] = True
+    asym_psf = jnp.asarray(
+        [[0.0, 0.04, 0.0], [0.09, 0.65, 0.12], [0.06, 0.04, 0.0]], dtype=jnp.float32,
+    )
+    theta_E = ParamU("theta_E", 0.15)
+    theta_E.to_dynamic()
+    sie = SIE(theta_E=theta_E, e1=0.05, e2=-0.03, center_x=0.01, center_y=-0.02)
+    for p in (sie.e1, sie.e2, sie.center_x, sie.center_y):
+        p.to_static()
+    src = _pix_src()
+    src.log_lambda_reg.to_static(0.0)
+    phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
+    cfg = _sim_config(psf=asym_psf, mask=mask, nsub=nsub)
+    sim = PixelizedLensOperator(phys, cfg)
+
+    calls = []
+    orig_deflection = phys.deflection
+
+    def counted_deflection(*args, **kwargs):
+        calls.append(1)
+        return orig_deflection(*args, **kwargs)
+
+    monkeypatch.setattr(phys, "deflection", counted_deflection)
+
+    bbox = _fixed_bbox()
+    op_data = sim.precompute_operator_data(*bbox)
+    assert len(calls) == 1
+    assert op_data.beta_x_active is not None
+    assert op_data.beta_y_active is not None
+    assert op_data.beta_x_active.shape == (sim.n_active,)
+    assert op_data.beta_y_active.shape == (sim.n_active,)
+
+    bx_sub, by_sub = orig_deflection(x=sim._render_coords[0], y=sim._render_coords[1])
+    fit_idx = sim.psf_response._fit_ray_indices
+    expected_bx = sim.psf_response.integrate_fit_rays(jnp.ravel(bx_sub)[fit_idx])
+    expected_by = sim.psf_response.integrate_fit_rays(jnp.ravel(by_sub)[fit_idx])
+    np.testing.assert_allclose(np.asarray(op_data.beta_x_active), np.asarray(expected_bx), rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(np.asarray(op_data.beta_y_active), np.asarray(expected_by), rtol=1e-6, atol=1e-7)
+
+    calls.clear()
+    op_pre = sim.precompute_operator_data(*bbox, _betas_sub=(bx_sub, by_sub))
+    assert len(calls) == 0
+    np.testing.assert_allclose(np.asarray(op_pre.beta_x_active), np.asarray(expected_bx), rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(np.asarray(op_pre.beta_y_active), np.asarray(expected_by), rtol=1e-6, atol=1e-7)
+
+    def beta_sum(val):
+        with ck.ActiveContext(phys):
+            phys.fill_params(jnp.asarray([val]))
+            d = sim.precompute_operator_data(*bbox)
+            return jnp.sum(d.beta_x_active**2 + d.beta_y_active**2)
+
+    grad_val = jax.jit(jax.grad(beta_sum))(jnp.asarray(0.15, dtype=jnp.float32))
+    assert jnp.isfinite(grad_val) and jnp.abs(grad_val) > 0.0
+
+    manual = LensOperatorData(
+        weights=op_data.weights,
+        indices=op_data.indices,
+        n_source=op_data.n_source,
+        nsub=op_data.nsub,
+        render_parents=op_data.render_parents,
+        n_render=op_data.n_render,
+    )
+    assert manual.beta_x_active is None
+    assert manual.beta_y_active is None
+
+
 if __name__ == "__main__":
     pytest.main()
