@@ -11,12 +11,21 @@ import pytest
 from scipy.optimize import nnls
 from scipy.signal import convolve2d
 
-from TinyLensGpu.Inference.build_likelihood import make_likelihood
+from TinyLensGpu.Inference.build_likelihood import (
+    default_vectorized_chunk_size,
+    make_likelihood,
+)
 from TinyLensGpu.Inference.param_u import ParamU
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
     PixelizedImageProbModelOperator,
 )
-from TinyLensGpu.PhysicalModel import GaussianEllipse, PhysicalModel, PixelizedSourceModel
+from TinyLensGpu.PhysicalModel import (
+    GaussianEllipse,
+    PhysicalModel,
+    PixelizedSourceModel,
+    SIE,
+    SersicEllipse,
+)
 from tests.test_adapt_image import _Translation, _reference_projection
 from tests.test_pixelized_interpolation_evidence import _evidence, _logdet
 
@@ -245,13 +254,23 @@ def test_overlap_compiled_score_keeps_only_window_sized_design_panels(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("chunk_size,width", [(None, 1), (2, 2)])
+@pytest.mark.parametrize(
+    "chunk_size,n_points,expected_width",
+    [
+        (None, 11, 8),
+        (None, 5, 5),
+        (1, 5, 1),
+        (2, 5, 2),
+        (4, 11, 4),
+    ],
+)
 def test_overlap_sampler_preserves_batch_shape_with_bounded_chunks(
-    overlap_workspace_problem, chunk_size, width,
+    overlap_workspace_problem, chunk_size, n_points, expected_width,
 ):
     model, _, _, n, tile = overlap_workspace_problem
+    assert default_vectorized_chunk_size(model) == 8
     likelihood = make_likelihood(model, vectorized=True, vectorized_chunk_size=chunk_size)
-    points = jnp.linspace(0.007, 0.019, 5, dtype=jnp.float32)[:, None]
+    points = jnp.linspace(0.007, 0.019, n_points, dtype=jnp.float32)[:, None]
     lowered = jax.jit(likelihood).lower(points)
 
     # Count how many maximal window curvatures are assembled at once across the chunk.
@@ -259,21 +278,30 @@ def test_overlap_sampler_preserves_batch_shape_with_bounded_chunks(
     n_max_windows = (n // tile - 1) ** 2
     assert max(
         prod(shape[:-2]) for shape in _real_ir_shapes(lowered) if shape[-2:] == (window, window)
-    ) == width * n_max_windows
+    ) == expected_width * n_max_windows
 
     actual = np.asarray(lowered.compile()(points))
     expected = [likelihood(point) for point in points]
-    assert actual.shape == (5,)
+    assert actual.shape == (n_points,)
     assert all(isinstance(score, float) for score in expected)
     assert np.all(actual > -1e10)
     np.testing.assert_allclose(actual, expected, atol=3e-4, rtol=0)
 
 
 def _joint_problem(
-    order=1, solver="pcg", mode="overlap", *, n=3, tile=10, warm_start=False,
+    order=1,
+    solver="pcg",
+    mode="overlap",
+    *,
+    n=3,
+    tile=10,
+    warm_start=False,
+    strength=0.025,
+    lens_strength=0.001,
+    preconditioner_type="gmg",
 ):
     size, dpix, nsub = 7, 0.125, 2
-    strength, rho, lens_strength = 0.025, 1.2, 0.001
+    rho = 1.2
     bbox = tuple(np.float64(value) for value in (-0.375, 0.375, -0.375, 0.375))
     y, x = np.indices((size, size))
     mask = ((x == 0) & (y == 0)) | ((x == 3) & (y == 5))
@@ -328,6 +356,7 @@ def _joint_problem(
     model = PixelizedImageProbModelOperator(
         image, noise, psf, dpix, physical, mask=mask, nsub=nsub,
         fixed_source_bbox=bbox, adapt_image=reference, block_size=1,
+        preconditioner_type=preconditioner_type,
         lens_light_regularization=lens_strength, solver_type=solver,
         pnpg_max_iter=3000, pnpg_rtol=1e-8, initial_source=initial,
         evidence_block_size=tile, position_likelihood=position, **evidence,
@@ -338,7 +367,8 @@ def _joint_problem(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "order,n,tile,solver", [(0, 2, 10, "pcg"), (1, 3, 10, "pcg"), (2, 3, 1, "pnpg")],
+    "order,n,tile,solver",
+    [(0, 2, 10, "pcg"), (1, 3, 10, "pcg"), (1, 5, 2, "pcg"), (2, 3, 1, "pnpg")],
 )
 def test_joint_overlap_scores_physical_curvature_on_the_primary_solution(order, n, tile, solver):
     with jax.experimental.enable_x64():
@@ -380,7 +410,117 @@ def test_joint_overlap_scores_physical_curvature_on_the_primary_solution(order, 
                 + _logdet(schur) - _logdet(prior[split:, split:])
             )
         np.testing.assert_allclose(
-            result.log_evidence, _evidence(loss, sigma, 0, ratio), atol=1e-9, rtol=0,
+            result.log_evidence, _evidence(loss, sigma, 0, ratio), atol=1e-10, rtol=0,
+        )
+
+
+@pytest.mark.unit
+def test_joint_overlap_enforces_unit_lens_light_bases_and_positive_regularization():
+    size, n = 7, 3
+    y, x = np.indices((size, size))
+    image = np.full((size, size), 0.2, dtype=np.float32)
+    noise = np.full((size, size), 0.05, dtype=np.float32)
+    psf = np.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+    bbox = (-0.375, 0.375, -0.375, 0.375)
+
+    def _source():
+        return PixelizedSourceModel(n=n, log_lambda_reg=-2.0)
+
+    sersic_bad_val = SersicEllipse(
+        R_sersic=0.3, n_sersic=2.0, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0, Ie=2.0,
+    )
+    sersic_bad_val.Ie.to_static(2.0)
+    with pytest.raises(ValueError, match="must equal 1.0"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, 0.125,
+            PhysicalModel(lens_mass=[], source_light=[_source()], lens_light=[sersic_bad_val]),
+            fixed_source_bbox=bbox, evidence_logdet="overlap",
+        )
+
+    gauss_bad_val = GaussianEllipse(
+        flux=0.5, sigma=0.2, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0,
+    )
+    gauss_bad_val.flux.to_static(0.5)
+    with pytest.raises(ValueError, match="must equal 1.0"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, 0.125,
+            PhysicalModel(lens_mass=[], source_light=[_source()], lens_light=[gauss_bad_val]),
+            fixed_source_bbox=bbox, evidence_logdet="overlap",
+        )
+
+    sersic_dyn = SersicEllipse(
+        R_sersic=0.3, n_sersic=2.0, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0, Ie=1.0,
+    )
+    sersic_dyn.Ie.to_dynamic()
+    with pytest.raises(ValueError, match="must be static"):
+        PixelizedImageProbModelOperator(
+            image, noise, psf, 0.125,
+            PhysicalModel(lens_mass=[], source_light=[_source()], lens_light=[sersic_dyn]),
+            fixed_source_bbox=bbox, evidence_logdet="overlap",
+        )
+
+    for bad_reg in (0.0, -1e-6, float("nan"), float("inf")):
+        sersic_ok = SersicEllipse(
+            R_sersic=0.3, n_sersic=2.0, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0, Ie=1.0,
+        )
+        sersic_ok.Ie.to_static(1.0)
+        with pytest.raises(ValueError, match="finite and positive"):
+            PixelizedImageProbModelOperator(
+                image, noise, psf, 0.125,
+                PhysicalModel(lens_mass=[], source_light=[_source()], lens_light=[sersic_ok]),
+                fixed_source_bbox=bbox, evidence_logdet="overlap",
+                lens_light_regularization=bad_reg,
+            )
+
+
+@pytest.mark.integration
+def test_joint_overlap_exact_qr_schur_uses_physical_cross_block_under_damped_preconditioner(
+    monkeypatch,
+):
+    with jax.experimental.enable_x64():
+        n, tile = 5, 2
+        model, prior, design, data, sigma, mask = _joint_problem(
+            order=1,
+            solver="pcg",
+            mode="overlap",
+            n=n,
+            tile=tile,
+            strength=1e-6,
+            lens_strength=1e-6,
+            preconditioner_type="block",
+        )
+        model.pcg_max_iter = 4000
+        seen_cross = []
+        orig_build_schur = model._build_block_schur_preconditioner
+
+        def spy_build_schur(*args, **kwargs):
+            precond, physical_cross = orig_build_schur(*args, **kwargs)
+            seen_cross.append((np.asarray(precond.cross), np.asarray(physical_cross)))
+            return precond, physical_cross
+
+        monkeypatch.setattr(model, "_build_block_schur_preconditioner", spy_build_schur)
+        result, diagnostics = model.evaluate_with_diagnostics()
+        assert result.solver_info.converged and diagnostics.valid
+        assert diagnostics.evidence_valid
+        assert len(seen_cross) == 1
+        damped_cross, physical_cross = seen_cross[0]
+        assert np.max(np.abs(damped_cross)) < 0.99 * np.max(np.abs(physical_cross))
+
+        coefficients = np.r_[result.source_pixels, result.lens_amplitudes]
+        white = design / sigma[:, None]
+        posterior = white.T @ white + prior
+        prediction = design @ coefficients
+        loss = 0.5 * (np.sum(((data - prediction) / sigma) ** 2) + coefficients @ prior @ coefficients)
+        split = n**2
+        source_posterior = posterior[:split, :split]
+        cross = posterior[:split, split:]
+        schur = posterior[split:, split:] - cross.T @ np.linalg.solve(source_posterior, cross)
+        ratio = (
+            _reference_overlap_ratio(prior[:split, :split], source_posterior, n, tile)
+            + _logdet(schur) - _logdet(prior[split:, split:])
+        )
+        np.testing.assert_allclose(
+            result.log_evidence, _evidence(loss, sigma, 0, ratio), atol=1e-10, rtol=0,
         )
 
 
@@ -497,6 +637,8 @@ def _build_chromatic_problem(
     solver_block_size: int = 10,
     shift_init: float | None = 0.02,
     position_likelihood: dict | None = None,
+    lens_light: tuple | list = (),
+    lens_light_regularization: float = 1e-3,
     dtype=np.float32,
 ):
     coords = (np.arange(size, dtype=np.float64) - (size - 1) / 2.0) * dpix
@@ -532,7 +674,11 @@ def _build_chromatic_problem(
         interpolation=interpolation,
         adaptive_reg_rho=rho_param,
     )
-    physical = PhysicalModel(lens_mass=[_Translation(shift_x, -0.015)], source_light=[source])
+    physical = PhysicalModel(
+        lens_mass=[_Translation(shift_x, -0.015)],
+        source_light=[source],
+        lens_light=list(lens_light),
+    )
     return PixelizedImageProbModelOperator(
         image,
         noise,
@@ -546,6 +692,7 @@ def _build_chromatic_problem(
         ),
         adapt_image=reference if (dynamic_rho or adaptive_rho > 0.0) else None,
         block_size=solver_block_size,
+        lens_light_regularization=lens_light_regularization,
         position_likelihood=position_likelihood,
         evidence_logdet="overlap",
         evidence_block_size=tile,
@@ -809,22 +956,48 @@ def test_chromatic_overlap_runtime_overflow_marks_evidence_invalid_and_isolates_
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("joint", [False, True], ids=["source-only", "joint"])
 @pytest.mark.parametrize("differentiate", [False, True], ids=["score", "score-and-gradient"])
-def test_chromatic_overlap_large_grid_compiled_workspace_bounds(differentiate):
+def test_chromatic_overlap_large_grid_compiled_workspace_bounds(joint, differentiate):
     n, tile, size = 40, 5, 31
+    lens_light = []
+    if joint:
+        g1 = GaussianEllipse(
+            flux=1.0,
+            sigma=ParamU("sigma_ws", 0.25, limits=[0.05, 1.0]),
+            e1=0.05,
+            e2=-0.02,
+            center_x=0.01,
+            center_y=-0.01,
+        )
+        g1.flux.to_static(1.0)
+        g1.sigma.to_dynamic()
+        g2 = GaussianEllipse(
+            flux=1.0,
+            sigma=0.45,
+            e1=-0.03,
+            e2=0.02,
+            center_x=-0.02,
+            center_y=0.02,
+        )
+        g2.flux.to_static(1.0)
+        lens_light = [g1, g2]
+
     model = _build_chromatic_problem(
         source_n=n, tile=tile, size=size, dpix=0.05, mask_radius=0.74,
         psf_sigma=0.05, psf_size=5, nsub=2,
         reg_type="first-order", interpolation="cubic_hermite",
         adaptive_rho=0.6, dynamic_mass=True, dynamic_lambda=True,
-        fixed_bbox=(-0.4, 0.4, -0.4, 0.4), dtype=np.float32,
+        fixed_bbox=(-0.4, 0.4, -0.4, 0.4),
+        lens_light=lens_light, lens_light_regularization=1e-3,
+        dtype=np.float32,
     )
     ov = model._overlap_logdet
     assert ov._unmasked is False
     assert ov._color_stride < n and ov._color_stride**2 < 0.35 * n**2
     assert ov._assembly == "compact_gemm"
 
-    theta = jnp.asarray([0.02, -2.5], dtype=jnp.float32)
+    theta = jnp.asarray(model.get_values("flat"), dtype=jnp.float32)
     evaluate = jax.value_and_grad(model) if differentiate else model
     lowered = jax.jit(evaluate).lower(theta)
     output = lowered.compile()(theta)
@@ -845,6 +1018,13 @@ def test_chromatic_overlap_large_grid_compiled_workspace_bounds(differentiate):
         tuple(sorted((active, render))),
         *(tuple(sorted((dim, source))) for dim in (active, native, render, real_canvas, half_spectrum)),
     }
+    if joint:
+        lens = model.n_lens_light
+        forbidden.update({
+            (source + lens, source + lens),
+            tuple(sorted((active, source + lens))),
+            tuple(sorted((native, source + lens))),
+        })
     forbidden_sizes = {prod(shape) for shape in forbidden}
     shapes = _real_ir_shapes(lowered)
     window = (2 * tile) ** 2
@@ -878,3 +1058,334 @@ def test_chromatic_overlap_forward_model_skips_score_only_work(monkeypatch):
     image, source = model.forward_model(theta, return_source=True)
     np.testing.assert_allclose(image, ref_result.model_image, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(source, ref_result.source_pixels, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("joint", [False, True], ids=["source-only", "joint"])
+def test_chromatic_overlap_batched_make_likelihood_parity_and_overrides(joint):
+    lens_light = []
+    if joint:
+        sersic = SersicEllipse(
+            R_sersic=ParamU("R_sersic_batch", 0.35, limits=[0.1, 1.5]),
+            n_sersic=2.0,
+            e1=0.05,
+            e2=-0.02,
+            center_x=0.01,
+            center_y=-0.01,
+            Ie=1.0,
+        )
+        sersic.Ie.to_static(1.0)
+        sersic.R_sersic.to_dynamic()
+        lens_light = [sersic]
+
+    model = _build_chromatic_problem(
+        source_n=28, tile=4, size=29, mask_radius=0.72, nsub=2,
+        reg_type="first-order", interpolation="cubic_hermite",
+        dynamic_mass=True, dynamic_lambda=True,
+        fixed_bbox=(-0.5, 0.5, -0.5, 0.5),
+        lens_light=lens_light,
+        lens_light_regularization=1e-3,
+        dtype=np.float32,
+    )
+    assert model._overlap_logdet._unmasked is False
+    assert model._overlap_logdet._color_stride < 28
+    assert model._overlap_logdet._assembly == "compact_gemm"
+    assert default_vectorized_chunk_size(model) == 8
+
+    theta0 = np.asarray(model.get_values("flat"), dtype=np.float32)
+    ll_default = make_likelihood(model, vectorized=True)
+    ll_override = make_likelihood(model, vectorized=True, vectorized_chunk_size=3)
+
+    for n_batch in (5, 8, 11):
+        offsets = np.linspace(-0.02, 0.02, n_batch, dtype=np.float32)[:, None]
+        points = jnp.asarray(theta0[None, :] + offsets, dtype=jnp.float32)
+        expected = np.array([float(model(p)) for p in points], dtype=np.float64)
+        assert np.all(np.isfinite(expected)) and np.all(expected > -1e10)
+
+        for ll in (ll_default, ll_override):
+            actual = np.asarray(ll(points), dtype=np.float64)
+            assert actual.shape == (n_batch,)
+            assert np.all(np.isfinite(actual)) and np.all(actual > -1e10)
+            np.testing.assert_allclose(actual, expected, atol=5e-4, rtol=1e-5)
+
+
+@pytest.mark.integration
+def test_chromatic_overlap_large_grid_joint_evaluation_and_fixed_geometry(monkeypatch):
+    with jax.experimental.enable_x64():
+        def make_lenses(*, dynamic_r: bool):
+            sersic = SersicEllipse(
+                R_sersic=ParamU("R_sersic_joint", 0.35, limits=[0.1, 1.5]),
+                n_sersic=2.0,
+                e1=0.05,
+                e2=-0.02,
+                center_x=0.02,
+                center_y=-0.01,
+                Ie=1.0,
+            )
+            sersic.Ie.to_static(1.0)
+            if dynamic_r:
+                sersic.R_sersic.to_dynamic()
+            else:
+                sersic.R_sersic.to_static(0.35)
+            gauss = GaussianEllipse(
+                flux=1.0,
+                sigma=0.22,
+                e1=-0.04,
+                e2=0.03,
+                center_x=-0.02,
+                center_y=0.015,
+            )
+            gauss.flux.to_static(1.0)
+            return [sersic, gauss]
+
+        model = _build_chromatic_problem(
+            source_n=28, tile=4, size=29, mask_radius=0.72, nsub=2,
+            reg_type="first-order", interpolation="cubic_hermite",
+            adaptive_rho=0.6, dynamic_mass=True, dynamic_lambda=True,
+            fixed_bbox=(-0.45, 0.45, -0.45, 0.45),
+            lens_light=make_lenses(dynamic_r=True),
+            lens_light_regularization=1e-3,
+            dtype=np.float64,
+        )
+        ov = model._overlap_logdet
+        assert ov._unmasked is False and ov._color_stride < 28
+        assert ov._assembly == "compact_gemm"
+        model.pcg_max_iter = 2000
+        model.pcg_rtol = 1e-11
+
+        theta = jnp.asarray(model.get_values("flat"), dtype=jnp.float64)
+        result, diag = model.evaluate_with_diagnostics(theta, include_components=True)
+        assert result.solver_info.converged and diag.valid
+        assert diag.evidence_valid and diag.evidence_logdet == "overlap"
+        assert np.isfinite(result.log_evidence) and result.log_evidence > -1e10
+        assert result.lens_amplitudes.shape == (2,)
+        np.testing.assert_allclose(
+            result.model_image, diag.source_image + diag.lens_light_image, atol=1e-11, rtol=0,
+        )
+        np.testing.assert_allclose(
+            float(model(theta)), float(result.log_evidence), atol=1e-10, rtol=0,
+        )
+
+        # Float64 parity between compact_gemm and masked_gemm on joint ChromaticOverlap
+        model_masked = _build_chromatic_problem(
+            source_n=28, tile=4, size=29, mask_radius=0.72, nsub=2,
+            reg_type="first-order", interpolation="cubic_hermite",
+            adaptive_rho=0.6, dynamic_mass=True, dynamic_lambda=True,
+            fixed_bbox=(-0.45, 0.45, -0.45, 0.45),
+            lens_light=make_lenses(dynamic_r=True),
+            lens_light_regularization=1e-3,
+            dtype=np.float64,
+        )
+        model_masked.pcg_max_iter = 2000
+        model_masked.pcg_rtol = 1e-11
+        model_masked._overlap_logdet._assembly = "masked_gemm"
+        res_masked = model_masked.evaluate(theta)
+        np.testing.assert_allclose(
+            float(result.log_evidence), float(res_masked.log_evidence), atol=1e-10, rtol=0,
+        )
+
+        # forward_model skips both _overlap_logdet and _logdet_lens_schur
+        def unexpected(*args, **kwargs):
+            raise AssertionError("forward_model requested score-only joint evidence work")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(model, "_overlap_logdet", unexpected)
+            mp.setattr(model, "_logdet_lens_schur", unexpected)
+            fwd_img, fwd_src, fwd_lens = model.forward_model(theta, return_components=True)
+        np.testing.assert_allclose(fwd_img, result.model_image, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(fwd_src, result.source_pixels, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(fwd_lens, result.lens_amplitudes, atol=1e-10, rtol=0)
+
+        # Fixed-geometry joint model caches window Grams across dynamic (log_lambda_reg, R_sersic)
+        cached = _build_chromatic_problem(
+            source_n=24, tile=4, size=29, mask_radius=0.72, nsub=2,
+            reg_type="first-order", interpolation="cubic_hermite",
+            adaptive_rho=0.6, dynamic_mass=False, dynamic_lambda=True,
+            fixed_bbox=(-0.45, 0.45, -0.45, 0.45),
+            lens_light=make_lenses(dynamic_r=True),
+            lens_light_regularization=1e-3,
+            dtype=np.float64,
+        )
+        reference = _build_chromatic_problem(
+            source_n=24, tile=4, size=29, mask_radius=0.72, nsub=2,
+            reg_type="first-order", interpolation="cubic_hermite",
+            adaptive_rho=0.6, dynamic_mass=False, dynamic_lambda=True,
+            fixed_bbox=(-0.45, 0.45, -0.45, 0.45),
+            lens_light=make_lenses(dynamic_r=True),
+            lens_light_regularization=1e-3,
+            dtype=np.float64,
+        )
+        cached.pcg_max_iter = reference.pcg_max_iter = 2000
+        cached.pcg_rtol = reference.pcg_rtol = 1e-11
+        assert cached._overlap_logdet._unmasked is False
+        assert cached._overlap_logdet._fixed_grams is not None
+        reference._overlap_logdet._fixed_grams = None
+
+        monkeypatch.setattr(cached._overlap_logdet, "_build_color_map_and_forward", unexpected)
+        proposals = jnp.asarray([[-3.0, 0.25], [-2.0, 0.45]], dtype=jnp.float64)
+        actual = jax.jit(jax.vmap(cached.evaluate))(proposals)
+        expected = jax.jit(jax.vmap(reference.evaluate))(proposals)
+        assert np.all(actual.solver_info.converged)
+        assert abs(float(actual.log_evidence[0] - actual.log_evidence[1])) > 1e-1
+        np.testing.assert_allclose(actual.log_evidence, expected.log_evidence, atol=1e-10, rtol=0)
+
+
+@pytest.mark.integration
+def test_joint_chromatic_overlap_isolates_primary_schur_and_overflow_failures():
+    size, source_n, tile = 35, 32, 4
+    dpix, nsub = 0.05, 2
+    coords = (np.arange(size, dtype=np.float64) - (size - 1) / 2.0) * dpix
+    xx, yy = np.meshgrid(coords, coords, indexing="xy")
+    mask = np.hypot(xx, yy) > 0.88
+    psf = _gaussian_psf(dpix, 0.035, 5, asymmetric=True)
+    true_src = np.exp(-0.5 * ((xx - 0.04) ** 2 + (yy + 0.03) ** 2) / 0.18**2)
+    image = (0.1 + true_src + 0.03 * np.cos(2.0 * xx - yy)).astype(np.float32)
+    noise = (0.05 + 0.005 * np.hypot(xx, yy)).astype(np.float32)
+
+    theta_e = ParamU("theta_E_iso", 0.30, limits=[0.05, 1.5])
+    theta_e.to_dynamic()
+    mass = SIE(theta_E=theta_e, e1=0.08, e2=-0.03, center_x=0.01, center_y=-0.01)
+
+    log_lam = ParamU("log_lambda_reg_iso", -2.5, limits=[-12.0, 6.0])
+    log_lam.to_dynamic()
+    source = PixelizedSourceModel(
+        source_n,
+        log_lambda_reg=log_lam,
+        regularization_type="first-order",
+        interpolation="cubic_hermite",
+    )
+
+    sersic = SersicEllipse(
+        R_sersic=ParamU("R_sersic_iso", 0.35, limits=[0.1, 1.5]),
+        n_sersic=2.0,
+        e1=0.05,
+        e2=-0.02,
+        center_x=0.01,
+        center_y=-0.01,
+        Ie=1.0,
+    )
+    sersic.Ie.to_static(1.0)
+    sersic.R_sersic.to_dynamic()
+
+    position = dict(
+        positions=[(-0.1, 0.0), (0.1, 0.0)],
+        threshold_arcsec=0.05,
+        min_log_like=-100.0,
+    )
+    physical = PhysicalModel(lens_mass=[mass], source_light=[source], lens_light=[sersic])
+    model = PixelizedImageProbModelOperator(
+        image,
+        noise,
+        psf,
+        np.float32(dpix),
+        physical,
+        mask=mask,
+        nsub=nsub,
+        fixed_source_bbox=tuple(np.float32(v) for v in (-0.50, 0.50, -0.50, 0.50)),
+        block_size=4,
+        preconditioner_type="block",
+        lens_light_regularization=1e-3,
+        position_likelihood=position,
+        evidence_logdet="overlap",
+        evidence_block_size=tile,
+    )
+    ov = model._overlap_logdet
+    assert ov._unmasked is False and ov._color_stride < source_n
+    assert ov._assembly == "compact_gemm"
+    orig_k = ov._compact_k
+    orig_max_iter = model.pcg_max_iter
+    orig_rtol = model.pcg_rtol
+
+    theta = jnp.asarray(model.get_values("flat"), dtype=jnp.float32)
+    base_res, base_diag = model.evaluate_with_diagnostics(theta, include_components=True)
+    assert base_res.solver_info.converged and base_diag.valid and base_diag.evidence_valid
+    assert base_diag.position.penalty < 0.0
+
+    # Case A: Forced compact_k overflow only -> evidence invalid, intact primary reconstruction
+    ov._compact_k = 4
+    ovf_res, ovf_diag = model.evaluate_with_diagnostics(theta, include_components=True)
+    assert ovf_res.solver_info.converged and ovf_diag.valid
+    assert ovf_diag.invalid_reason is None
+    assert ovf_diag.evidence_valid is False
+    assert "overflow" in ovf_diag.evidence_invalid_reason.lower()
+    assert "auxiliary" not in ovf_diag.evidence_invalid_reason.lower()
+    assert ovf_res.log_evidence == -1e10
+    assert np.isfinite(ovf_res.model_image).all() and np.any(ovf_res.model_image != 0)
+    assert np.isfinite(ovf_res.source_pixels).all() and np.any(ovf_res.source_pixels != 0)
+    assert np.isfinite(ovf_res.lens_amplitudes).all() and np.any(ovf_res.lens_amplitudes != 0)
+    np.testing.assert_allclose(
+        ovf_res.model_image, ovf_diag.source_image + ovf_diag.lens_light_image, atol=1e-5, rtol=1e-5,
+    )
+    fwd_img, fwd_src, fwd_lens = model.forward_model(theta, return_components=True)
+    np.testing.assert_allclose(ovf_res.model_image, fwd_img, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(ovf_res.source_pixels, fwd_src, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(ovf_res.lens_amplitudes, fwd_lens, atol=1e-5, rtol=1e-5)
+    score_a, grad_a = jax.jit(jax.value_and_grad(model))(theta)
+    assert score_a == -1e10
+    assert np.all(np.isnan(grad_a))
+
+    # Case B: Auxiliary Schur solve failure only -> primary valid, Schur failed, NaN grad
+    ov._compact_k = orig_k
+    model.pcg_rtol = 2e-1
+    isolated_iter = None
+    for candidate_iter in (1, 2, 3, 4, 5, 6):
+        model.pcg_max_iter = candidate_iter
+        cand_res, cand_diag = model.evaluate_with_diagnostics(theta, include_components=True)
+        if (
+            cand_res.solver_info.converged
+            and cand_diag.valid
+            and cand_diag.evidence_valid is False
+            and "auxiliary source-curvature solve" in cand_diag.evidence_invalid_reason
+        ):
+            isolated_iter = candidate_iter
+            schur_res, schur_diag = cand_res, cand_diag
+            break
+    assert isolated_iter is not None, "Expected loose primary budget to isolate Schur failure"
+    assert schur_diag.invalid_reason is None
+    assert "overflow" not in schur_diag.evidence_invalid_reason.lower()
+    assert schur_res.log_evidence == -1e10
+    assert np.isfinite(schur_res.model_image).all() and np.any(schur_res.model_image != 0)
+    assert np.isfinite(schur_res.source_pixels).all() and np.any(schur_res.source_pixels != 0)
+    assert np.isfinite(schur_res.lens_amplitudes).all() and np.any(schur_res.lens_amplitudes != 0)
+    np.testing.assert_allclose(
+        schur_res.model_image, schur_diag.source_image + schur_diag.lens_light_image,
+        atol=1e-5, rtol=1e-5,
+    )
+    score_b, grad_b = jax.jit(jax.value_and_grad(model))(theta)
+    assert score_b == -1e10
+    assert np.all(np.isnan(grad_b))
+
+    # Case C: Combined forced compact_k overflow + auxiliary Schur failure -> both reported, primary intact
+    ov._compact_k = 4
+    both_res, both_diag = model.evaluate_with_diagnostics(theta, include_components=True)
+    assert both_res.solver_info.converged and both_diag.valid
+    assert both_diag.evidence_valid is False
+    assert "overflow" in both_diag.evidence_invalid_reason.lower()
+    assert "auxiliary source-curvature solve" in both_diag.evidence_invalid_reason
+    assert both_res.log_evidence == -1e10
+    assert np.any(both_res.model_image != 0) and np.any(both_res.lens_amplitudes != 0)
+    score_c, grad_c = jax.jit(jax.value_and_grad(model))(theta)
+    assert score_c == -1e10
+    assert np.all(np.isnan(grad_c))
+
+    # Case D: Primary linear solve failure -> zeroes outputs, preserves primary penalty + position penalty
+    ov._compact_k = orig_k
+    model.pcg_max_iter = 0
+    model.pcg_rtol = 0.0
+    fail_res, fail_diag = model.evaluate_with_diagnostics(theta)
+    assert not fail_res.solver_info.converged and not fail_diag.valid
+    assert fail_diag.evidence_valid is False
+    assert "primary reconstruction" in fail_diag.evidence_invalid_reason
+    assert fail_res.log_evidence == -1e10 + fail_diag.position.penalty
+    assert np.all(fail_res.model_image == 0)
+    assert np.all(fail_res.source_pixels == 0)
+    assert np.all(fail_res.lens_amplitudes == 0)
+    score_d, grad_d = jax.jit(jax.value_and_grad(model))(theta)
+    assert score_d == fail_res.log_evidence
+    assert np.all(np.isnan(grad_d))
+
+    model.pcg_max_iter = orig_max_iter
+    model.pcg_rtol = orig_rtol
+
+
+
