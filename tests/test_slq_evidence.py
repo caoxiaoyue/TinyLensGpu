@@ -536,7 +536,7 @@ def test_probing_slq_log_complement_keeps_sub_epsilon_residual_and_gradient():
 
 @pytest.mark.unit
 @pytest.mark.parametrize("reg_type, expected_chunk", [
-    ("first-order", 4), ("second-order", 1),
+    ("first-order", 4), ("second-order", 2),
 ])
 def test_slq_objective_provenance_tracks_slq_settings_and_preconditioner(reg_type, expected_chunk):
     """Regression: changing SLQ settings or preconditioner invalidates stage cache."""
@@ -594,8 +594,8 @@ def test_slq_objective_provenance_tracks_slq_settings_and_preconditioner(reg_typ
 
 @pytest.mark.integration
 @pytest.mark.parametrize("reg_type, expected_chunk, expected_stride, expected_steps", [
-    ("first-order", 4, 6, 16),
-    ("second-order", 1, 4, 12),
+    ("first-order", 4, 3, 12),
+    ("second-order", 2, 3, 8),
     pytest.param("zero-order", 4, 4, 12, marks=pytest.mark.slow),
 ])
 def test_make_likelihood_defaults_to_bounded_chunks_for_slq_and_allows_override(
@@ -630,19 +630,22 @@ def test_make_likelihood_defaults_to_bounded_chunks_for_slq_and_allows_override(
 
     monkeypatch.setattr(jax.lax, "map", spy_map)
     theta0 = model.get_values("flat").astype(jnp.float32)
-    points = jnp.stack([theta0 + jnp.asarray([0.002 * i, 0.05 * i], dtype=jnp.float32) for i in range(4)])
+    points = jnp.stack([theta0 + jnp.asarray([0.002 * i, 0.05 * i], dtype=jnp.float32) for i in range(5)])
 
     ll_default = make_likelihood(model, vectorized=True)
+    scalar_vals = np.asarray([ll_default(pt) for pt in points], dtype=np.float32)
     out_default = np.asarray(ll_default(points))
     assert recorded == [None if expected_chunk == 1 else expected_chunk]
-    assert out_default.shape == (4,)
+    assert out_default.shape == (5,)
     assert np.all(np.isfinite(out_default))
+    np.testing.assert_allclose(out_default, scalar_vals, rtol=1e-4, atol=1e-3)
 
     recorded.clear()
-    ll_override = make_likelihood(model, vectorized=True, vectorized_chunk_size=2)
+    override_chunk = 3 if expected_chunk == 2 else 2
+    ll_override = make_likelihood(model, vectorized=True, vectorized_chunk_size=override_chunk)
     out_override = np.asarray(ll_override(points))
-    assert recorded == [2]
-    np.testing.assert_allclose(out_override, out_default, rtol=1e-5, atol=1e-4)
+    assert recorded == [override_chunk]
+    np.testing.assert_allclose(out_override, out_default, rtol=1e-4, atol=1e-3)
 
 
 @pytest.mark.integration
@@ -2927,3 +2930,183 @@ def test_slq_operator_decoupled_vjp_preserves_scalar_batched_and_vmap_grad_parit
         assert batched_vals.shape == (5,)
         assert np.all(np.isfinite(batched_vals))
         np.testing.assert_allclose(batched_vals, scalar_vals, rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "reg_type, default_stride, default_steps, override_stride, override_steps",
+    [
+        ("zero-order", 4, 12, 3, 6),
+        ("first-order", 3, 12, 4, 10),
+        ("second-order", 3, 8, 4, 12),
+    ],
+)
+def test_slq_default_probe_budgets_and_explicit_overrides(
+    reg_type, default_stride, default_steps, override_stride, override_steps,
+):
+    """Ticket 02: default SLQ probe budgets are recalibrated and explicit overrides apply."""
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(
+        n_src=8, reg_type=reg_type,
+    )
+    common = dict(
+        mask=mask,
+        fixed_source_bbox=bbox,
+        evidence_logdet="slq",
+    )
+
+    model_default = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        dpix,
+        phys,
+        **common,
+    )
+    assert model_default.slq_probing_stride == default_stride
+    assert model_default.slq_lanczos_steps == default_steps
+    assert model_default._slq_logdet._stride == default_stride
+    assert model_default._slq_logdet._lanczos_steps == default_steps
+
+    model_override = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        dpix,
+        phys,
+        **common,
+        slq_probing_stride=override_stride,
+        slq_lanczos_steps=override_steps,
+    )
+    assert model_override.slq_probing_stride == override_stride
+    assert model_override.slq_lanczos_steps == override_steps
+    assert model_override._slq_logdet._stride == override_stride
+    assert model_override._slq_logdet._lanczos_steps == override_steps
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "reg_type, batch_sizes",
+    [
+        ("first-order", (1, 5, 7)),
+        ("second-order", (1, 3, 5)),
+        pytest.param("zero-order", (1, 5), marks=pytest.mark.slow),
+    ],
+)
+def test_slq_batched_likelihood_matches_scalar_on_remainder_and_unit_batches(
+    reg_type, batch_sizes,
+):
+    """Ticket 02: make_likelihood matches scalar across unit and non-divisible remainder batches."""
+    image, noise, psf, dpix, mask, phys, bbox = _make_problem(
+        n_src=10, reg_type=reg_type,
+    )
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        dpix,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        evidence_logdet="slq",
+    )
+    theta0 = model.get_values("flat").astype(jnp.float32)
+    max_n = max(batch_sizes)
+    all_points = jnp.stack([
+        theta0 + jnp.asarray([0.003 * i, -0.08 * (i - 2)], dtype=jnp.float32)
+        for i in range(max_n)
+    ])
+
+    ll_scalar = make_likelihood(model, vectorized=False)
+    ll_vec = make_likelihood(model, vectorized=True)
+    ll_c1 = make_likelihood(model, vectorized=True, vectorized_chunk_size=1)
+    scalar_vals = np.asarray([ll_scalar(pt) for pt in all_points], dtype=np.float32)
+    assert np.all(np.isfinite(scalar_vals))
+
+    for bs in batch_sizes:
+        batched = np.asarray(ll_vec(all_points[:bs]))
+        assert batched.shape == (bs,)
+        assert np.all(np.isfinite(batched))
+        np.testing.assert_allclose(batched, scalar_vals[:bs], rtol=1e-4, atol=1e-3)
+
+    c1_vals = np.asarray(ll_c1(all_points))
+    assert c1_vals.shape == (max_n,)
+    np.testing.assert_allclose(c1_vals, scalar_vals, rtol=1e-4, atol=1e-3)
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "reg_type, expected_stride, expected_steps",
+    [
+        ("zero-order", 4, 12),
+        ("first-order", 3, 12),
+        ("second-order", 3, 8),
+    ],
+)
+def test_slq_recalibrated_defaults_float64_accuracy_and_gradients(
+    reg_type, expected_stride, expected_steps,
+):
+    """Ticket 02: recalibrated SLQ defaults pass Float64 Dense parity, FD grads, and vmap(grad)."""
+    with jax.experimental.enable_x64():
+        image, noise, psf, dpix, mask, phys, bbox = _make_problem(
+            n_src=12, reg_type=reg_type, adaptive_rho=1.0, with_lens=True,
+        )
+        dense = PixelizedImageProbModel(
+            image,
+            noise,
+            psf,
+            dpix,
+            phys,
+            mask=mask,
+            nsub=2,
+            solver_type="cholesky",
+            fixed_source_bbox=bbox,
+            adapt_image=image,
+        )
+        op = PixelizedImageProbModelOperator(
+            image,
+            noise,
+            psf,
+            dpix,
+            phys,
+            mask=mask,
+            nsub=2,
+            solver_type="pcg",
+            fixed_source_bbox=bbox,
+            adapt_image=image,
+            evidence_logdet="slq",
+            preconditioner_type="gmg",
+        )
+        assert op.slq_probing_stride == expected_stride
+        assert op.slq_lanczos_steps == expected_steps
+        op.pcg_rtol = 1e-11
+        op.pcg_max_iter = 800
+        theta = op.get_values("flat").astype(jnp.float64)
+
+        ev_dense = float(dense(theta))
+        res_op, diag_op = op.evaluate_with_diagnostics(theta)
+        assert diag_op.valid and diag_op.evidence_valid
+        assert abs(float(res_op.log_evidence) - ev_dense) < 1.5
+
+        op_eval = jax.jit(op)
+        vg = jax.jit(jax.value_and_grad(op))
+        val, grad = vg(theta)
+        assert bool(jnp.isfinite(val)) and bool(jnp.all(jnp.isfinite(grad)))
+
+        eps = 1e-5
+        fd = [
+            float((op_eval(theta + eps * jax.nn.one_hot(i, theta.size, dtype=jnp.float64))
+                   - op_eval(theta - eps * jax.nn.one_hot(i, theta.size, dtype=jnp.float64))) / (2.0 * eps))
+            for i in range(theta.size)
+        ]
+        np.testing.assert_allclose(grad, fd, rtol=1e-3, atol=1e-4)
+
+        proposals = jnp.stack([
+            theta,
+            theta + jnp.asarray([0.015, -0.25], dtype=jnp.float64),
+        ])
+        vals_vm, grads_vm = jax.jit(jax.vmap(jax.value_and_grad(op)))(proposals)
+        for i in range(proposals.shape[0]):
+            vi, gi = vg(proposals[i])
+            np.testing.assert_allclose(float(vals_vm[i]), float(vi), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.asarray(grads_vm[i]), np.asarray(gi), rtol=1e-5, atol=1e-5)

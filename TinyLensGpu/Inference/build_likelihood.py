@@ -53,13 +53,14 @@ def default_vectorized_chunk_size(likelihood_obj) -> int | None:
     if evidence == "slq":
         order = getattr(likelihood_obj, "reg_type", None)
         if order == "first-order":
+            # Post-decoupling forward probe vmap saturates GPU compute at chunk=4;
+            # larger chunks regress throughput and hit cache cliffs on 128x128 grids.
             return 4
         if order == "second-order":
-            # Keep 2nd-order chunking at 1 (at most 2 if explicitly overridden):
-            # larger chunks (e.g., c4) trigger a ~10x throughput cliff on GPUs
-            # such as RTX 5080 due to memory-bandwidth saturation and register
-            # spilling across the row-paired source factorization.
-            return 1
+            # Chunk=2 improves 80x80 and 128x128 throughput without spilling while
+            # staying strictly below chunks >= 4 where row-paired CR can trigger
+            # bandwidth saturation and register spilling on GPUs such as RTX 5080.
+            return 2
         if order == "zero-order":
             return _zero_order_slq_chunk_size(likelihood_obj)
         return DEFAULT_SLQ_CHUNK_SIZE
@@ -95,12 +96,13 @@ def make_likelihood(
         Maximum number of samples evaluated by one internal ``vmap``. The
         sampler still submits and receives the original batch as a whole, but
         JAX executes it in chunks via ``lax.map`` to cap accelerator memory.
-        Overlap and second-order SLQ default to chunks of 1 proposal (avoid
-        overriding second-order SLQ to chunks ``>= 4``, which hits a ~10x
-        bandwidth/register-spilling throughput cliff on GPUs such as RTX 5080).
-        First-order SLQ defaults to 4 and zero-order SLQ scales its chunk size
-        by ``n_probes * k_zero`` (default 4 for ``stride=4, lanczos_steps=12``,
-        up to 16 for smaller budgets). Pass an integer to override.
+        Overlap defaults to chunks of 1 proposal. Second-order SLQ defaults
+        to 2 proposals (avoid overriding second-order SLQ to chunks ``>= 4``,
+        which risks row-paired CR bandwidth/register-spilling throughput cliffs
+        on GPUs such as RTX 5080). First-order SLQ defaults to 4 and zero-order
+        SLQ scales its chunk size by ``n_probes * k_zero`` (default 4 for
+        ``stride=4, lanczos_steps=12``, up to 16 for smaller budgets). Pass an
+        integer to override.
     evidence_floor : float, optional
         Absolute lower limit from a calibrated reference for source-only
         second-order SLQ. A proposal can be pruned if its evidence upper

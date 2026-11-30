@@ -280,10 +280,11 @@ Run the complete example from its own directory so its relative data paths resol
     the recurrence cannot certify that it resolves the small modes.
 
     SLQ uses a fixed default `slq_seed=42`. First-order SLQ defaults to
-    `slq_probing_stride=6` (36 probes), `slq_lanczos_steps=16`, and 4 proposals
-    per chunk. Second-order SLQ defaults to stride 4 (16 probes), 12 steps,
-    and 1 proposal per chunk. Zero-order SLQ defaults to stride 4, a 12-step
-    setting, and 16 proposals per chunk. Its iterative path allows up to
+    `slq_probing_stride=3` (9 probes), `slq_lanczos_steps=12`, and 4 proposals
+    per chunk. Second-order SLQ defaults to stride 3 (9 probes), 8 steps,
+    and 2 proposals per chunk. Zero-order SLQ defaults to stride 4 (16 probes),
+    a 12-step setting, and 4 proposals per chunk (scaled by `n_probes * k_zero`,
+    up to 16 for smaller budgets). Its iterative path allows up to
     `min(n_source_pixels, 4 * slq_lanczos_steps)` Golub-Kahan steps. Use an explicit
     `vectorized_chunk_size` with `make_likelihood(..., vectorized=True)` to
     override the chunk size. For source-only second-order SLQ, callers with a
