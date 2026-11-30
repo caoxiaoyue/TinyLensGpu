@@ -35,6 +35,42 @@ ROOT = Path(__file__).resolve().parents[1]
 _HLO_ARRAY = re.compile(r"\b(f\d+|bf16|c\d+|s\d+|u\d+|pred)\[([0-9,]+)\]")
 _LN_LAMBDAS = (-13.3, -11.5, -9.23, -7.0, -5.0, -2.0, 0.0, 3.0)
 _REF_LN_LAMBDA = -9.23
+_LL_OPT_GRID = tuple(round(-10.0 + 0.25 * i, 4) for i in range(15))
+_EPL_GAMMA_GRID = tuple(round(1.85 + 0.01 * i, 4) for i in range(36))
+_SIE_THETA_E_GRID = tuple(round(0.85 + 0.025 * i, 4) for i in range(13))
+_ACCURACY40_REGIMES = (
+    ("1st_order", "ll_none_psf_0.05", "first-order", 0.0),
+    ("2nd_order", "ll_none_psf_0.05", "second-order", 0.0),
+    ("1st_wide_psf_0.15", "ll_none_psf_0.15", "first-order", 0.0),
+    ("1st_adaptive_rho_3.0", "ll_none_psf_0.05", "first-order", 3.0),
+)
+_ACCURACY80_REGIMES = {
+    "80x80_source_1st": ("ll_none_psf_0.05", "first-order", "none"),
+    "80x80_source_2nd": ("ll_none_psf_0.05", "second-order", "none"),
+    "80x80_source_1st_wide_psf_0.15": ("ll_none_psf_0.15", "first-order", "none"),
+    "80x80_joint_sersic_1st": ("ll_sersic_psf_0.05", "first-order", "sersic"),
+}
+_PERF80_CASES = {
+    "source_1st": ("ll_none_psf_0.05", "first-order", "none"),
+    "source_2nd": ("ll_none_psf_0.05", "second-order", "none"),
+    "joint_sersic_1st": ("ll_sersic_psf_0.05", "first-order", "sersic"),
+}
+
+
+def _accuracy40_regimes_spec(
+    fixtures: dict[str, str],
+) -> list[tuple[str, Path, str, float]]:
+    return [
+        (name, Path(fixtures[fixture_key]), reg_type, rho)
+        for name, fixture_key, reg_type, rho in _ACCURACY40_REGIMES
+    ]
+
+
+def _accuracy80_regime_entry(
+    fixtures: dict[str, str], regime: str,
+) -> tuple[Path, str, str]:
+    fixture_key, reg_type, llm = _ACCURACY80_REGIMES[regime]
+    return Path(fixtures[fixture_key]), reg_type, llm
 
 
 def _command_output(*command: str) -> str:
@@ -566,12 +602,7 @@ def _worker_accuracy40_exact(args) -> dict:
             f"40x40 exact dense cross-check failed: src={src_xcheck_diff:.3e}, jnt={jnt_xcheck_diff:.3e}"
         )
 
-    regimes_spec = [
-        ("1st_order", f_std, "first-order", 0.0),
-        ("2nd_order", f_std, "second-order", 0.0),
-        ("1st_wide_psf_0.15", f_wide, "first-order", 0.0),
-        ("1st_adaptive_rho_3.0", f_std, "first-order", 3.0),
-    ]
+    regimes_spec = _accuracy40_regimes_spec(fixtures)
     regimes_exact = {}
     for name, fpath, reg_type, rho in regimes_spec:
         dense_m = _build_dense_model(
@@ -582,14 +613,14 @@ def _worker_accuracy40_exact(args) -> dict:
             float(dense_m(jnp.asarray([ll], dtype=jnp.float64))) for ll in _LN_LAMBDAS
         ]
 
-    ll_grid = [round(-10.0 + 0.25 * i, 4) for i in range(15)]
+    ll_grid = list(_LL_OPT_GRID)
     dense_ll = _build_dense_model(
         f_std, source_n=40, reg_type="first-order", lens_light_mode="none",
         adaptive_rho=0.0, fixed_mass=True, fixed_lens_light=True,
     )
     exact_ll_vals = [float(dense_ll(jnp.asarray([ll], dtype=jnp.float64))) for ll in ll_grid]
 
-    gammas = [round(1.85 + 0.01 * i, 4) for i in range(36)]
+    gammas = list(_EPL_GAMMA_GRID)
     dense_epl = _build_dense_model(
         f_std, source_n=40, reg_type="first-order", lens_light_mode="none",
         adaptive_rho=0.0, use_epl=True, fixed_mass=False, fixed_lens_light=True,
@@ -600,7 +631,7 @@ def _worker_accuracy40_exact(args) -> dict:
         for g in gammas
     ]
 
-    thetas = [round(0.85 + 0.025 * i, 4) for i in range(13)]
+    thetas = list(_SIE_THETA_E_GRID)
     dense_sie = _build_dense_model(
         f_std, source_n=40, reg_type="first-order", lens_light_mode="none",
         adaptive_rho=0.0, use_epl=False, fixed_mass=False, fixed_lens_light=True,
@@ -632,14 +663,8 @@ def _worker_accuracy40_op(args) -> dict:
 
     fixtures = json.loads(args.fixtures_json)
     f_std = Path(fixtures["ll_none_psf_0.05"])
-    f_wide = Path(fixtures["ll_none_psf_0.15"])
 
-    regimes_spec = [
-        ("1st_order", f_std, "first-order", 0.0),
-        ("2nd_order", f_std, "second-order", 0.0),
-        ("1st_wide_psf_0.15", f_wide, "first-order", 0.0),
-        ("1st_adaptive_rho_3.0", f_std, "first-order", 3.0),
-    ]
+    regimes_spec = _accuracy40_regimes_spec(fixtures)
     regimes_op = {}
     for name, fpath, reg_type, rho in regimes_spec:
         regimes_op[name] = {
@@ -655,16 +680,14 @@ def _worker_accuracy40_op(args) -> dict:
             for ev in ("slq", "overlap", "block")
         }
 
-    ll_grid = [round(-10.0 + 0.25 * i, 4) for i in range(15)]
     ll_op = {
         ev: _evaluate_operator_scan(
             f_std, source_n=40, reg_type="first-order", lens_light_mode="none",
-            adaptive_rho=0.0, evidence_logdet=ev, log_lambdas=tuple(ll_grid),
+            adaptive_rho=0.0, evidence_logdet=ev, log_lambdas=_LL_OPT_GRID,
         )
         for ev in ("slq", "overlap", "block")
     }
 
-    gammas = [round(1.85 + 0.01 * i, 4) for i in range(36)]
     gamma_op = {}
     for ev in ("slq", "overlap", "block"):
         op_epl = _build_operator_model(
@@ -674,10 +697,9 @@ def _worker_accuracy40_op(args) -> dict:
         )
         op_fn = jax.jit(op_epl)
         gamma_op[ev] = [
-            float(op_fn(jnp.asarray([1.0, g, -8.25], dtype=jnp.float32))) for g in gammas
+            float(op_fn(jnp.asarray([1.0, g, -8.25], dtype=jnp.float32))) for g in _EPL_GAMMA_GRID
         ]
 
-    thetas = [round(0.85 + 0.025 * i, 4) for i in range(13)]
     theta_e_op = {}
     for ev in ("slq", "overlap", "block"):
         op_sie = _build_operator_model(
@@ -688,7 +710,7 @@ def _worker_accuracy40_op(args) -> dict:
         op_fn = jax.jit(op_sie)
         theta_e_op[ev] = [
             float(op_fn(jnp.asarray([te, 0.1, 0.0, 0.0, 0.0, _REF_LN_LAMBDA], dtype=jnp.float32)))
-            for te in thetas
+            for te in _SIE_THETA_E_GRID
         ]
 
     return {
@@ -778,13 +800,7 @@ def _assemble_accuracy40(exact: dict, op: dict) -> dict:
 
 def _worker_accuracy80_exact(args) -> dict:
     fixtures = json.loads(args.fixtures_json)
-    regime_map = {
-        "80x80_source_1st": (Path(fixtures["ll_none_psf_0.05"]), "first-order", "none"),
-        "80x80_source_2nd": (Path(fixtures["ll_none_psf_0.05"]), "second-order", "none"),
-        "80x80_source_1st_wide_psf_0.15": (Path(fixtures["ll_none_psf_0.15"]), "first-order", "none"),
-        "80x80_joint_sersic_1st": (Path(fixtures["ll_sersic_psf_0.05"]), "first-order", "sersic"),
-    }
-    fpath, reg_type, llm = regime_map[args.regime]
+    fpath, reg_type, llm = _accuracy80_regime_entry(fixtures, args.regime)
     exact_vals = _exact_chunked_dense_log_evidence_scan(
         fpath,
         source_n=80,
@@ -798,13 +814,7 @@ def _worker_accuracy80_exact(args) -> dict:
 
 def _worker_accuracy80_operator(args) -> dict:
     fixtures = json.loads(args.fixtures_json)
-    regime_map = {
-        "80x80_source_1st": (Path(fixtures["ll_none_psf_0.05"]), "first-order", "none"),
-        "80x80_source_2nd": (Path(fixtures["ll_none_psf_0.05"]), "second-order", "none"),
-        "80x80_source_1st_wide_psf_0.15": (Path(fixtures["ll_none_psf_0.15"]), "first-order", "none"),
-        "80x80_joint_sersic_1st": (Path(fixtures["ll_sersic_psf_0.05"]), "first-order", "sersic"),
-    }
-    fpath, reg_type, llm = regime_map[args.regime]
+    fpath, reg_type, llm = _accuracy80_regime_entry(fixtures, args.regime)
     out = {}
     for ev in ("slq", "overlap", "block"):
         out[ev] = _evaluate_operator_scan(
@@ -924,12 +934,8 @@ def _worker_perf80(args) -> dict:
         raise RuntimeError("Float32 CUDA qualification expected x64=False")
 
     fixtures = json.loads(args.fixtures_json)
-    case_spec = {
-        "source_1st": (Path(fixtures["ll_none_psf_0.05"]), "first-order", "none"),
-        "source_2nd": (Path(fixtures["ll_none_psf_0.05"]), "second-order", "none"),
-        "joint_sersic_1st": (Path(fixtures["ll_sersic_psf_0.05"]), "first-order", "sersic"),
-    }
-    fpath, reg_type, llm = case_spec[args.case]
+    fixture_key, reg_type, llm = _PERF80_CASES[args.case]
+    fpath = Path(fixtures[fixture_key])
 
     t_prep0 = perf_counter()
     model = _build_operator_model(
@@ -952,50 +958,67 @@ def _worker_perf80(args) -> dict:
     proposals_np = _make_proposals(model, max(n_batch, 11))
     theta0 = jnp.asarray(proposals_np[0], dtype=jnp.float32)
 
-    if args.phase == "single":
-        fn = lambda th: model(th)
-        arg = theta0
-    elif args.phase == "batch":
-        # Replicate make_likelihood's chunked JIT structure directly so we can
-        # time explicit lowering/compilation separately from first execution.
-        if eff_chunk is None:
-            fn = jax.vmap(lambda th: model(th))
-        elif eff_chunk == 1:
-            fn = lambda th: jax.lax.map(lambda x: model(x), th)
-        else:
-            fn = lambda th: jax.lax.map(lambda x: model(x), th, batch_size=eff_chunk)
+    if args.phase == "batch":
+        # Directly compile, warm, and time the public make_likelihood callable.
+        ll_fn = make_likelihood(model, vectorized=True)
         arg = jnp.asarray(proposals_np[: args.outer_batch], dtype=jnp.float32)
-    elif args.phase == "grad":
-        fn = jax.value_and_grad(lambda th: model(th))
-        arg = theta0
-    elif args.phase == "vmap_grad":
-        fn = jax.vmap(jax.value_and_grad(lambda th: model(th)))
-        arg = jnp.asarray(proposals_np[: args.vmap_grad_batch], dtype=jnp.float32)
+        jax.block_until_ready(arg)
+
+        t_first0 = perf_counter()
+        first_out = jax.block_until_ready(ll_fn(arg))
+        first_call_s = perf_counter() - t_first0
+
+        # Warmup (3 synchronized calls after first execution) + synchronized repeats
+        for _ in range(3):
+            jax.block_until_ready(ll_fn(arg))
+        warm_times_s = []
+        for _ in range(args.repeats):
+            t0 = perf_counter()
+            jax.block_until_ready(ll_fn(arg))
+            warm_times_s.append(perf_counter() - t0)
+
+        mem_stats = device.memory_stats()
+        compile_s = None
+        first_exec_s = None
+        compiled_temp_mib = None
+        live_shapes = {(str(a.dtype), tuple(a.shape)) for a in jax.live_arrays()}
     else:
-        raise ValueError(f"Unknown phase {args.phase}")
+        if args.phase == "single":
+            fn = lambda th: model(th)
+            arg = theta0
+        elif args.phase == "grad":
+            fn = jax.value_and_grad(lambda th: model(th))
+            arg = theta0
+        elif args.phase == "vmap_grad":
+            fn = jax.vmap(jax.value_and_grad(lambda th: model(th)))
+            arg = jnp.asarray(proposals_np[: args.vmap_grad_batch], dtype=jnp.float32)
+        else:
+            raise ValueError(f"Unknown phase {args.phase}")
 
-    jax.block_until_ready(arg)
-    t_comp0 = perf_counter()
-    lowered = jax.jit(fn).lower(arg)
-    compiled = lowered.compile()
-    compile_s = perf_counter() - t_comp0
+        jax.block_until_ready(arg)
+        t_comp0 = perf_counter()
+        lowered = jax.jit(fn).lower(arg)
+        compiled = lowered.compile()
+        compile_s = perf_counter() - t_comp0
 
-    t_first0 = perf_counter()
-    first_out = jax.block_until_ready(compiled(arg))
-    first_exec_s = perf_counter() - t_first0
+        t_first0 = perf_counter()
+        first_out = jax.block_until_ready(compiled(arg))
+        first_exec_s = perf_counter() - t_first0
+        first_call_s = compile_s + first_exec_s
 
-    # Warmup (3 synchronized calls after first execution) + synchronized repeats
-    for _ in range(3):
-        jax.block_until_ready(compiled(arg))
-    warm_times_s = []
-    for _ in range(args.repeats):
-        t0 = perf_counter()
-        jax.block_until_ready(compiled(arg))
-        warm_times_s.append(perf_counter() - t0)
+        # Warmup (3 synchronized calls after first execution) + synchronized repeats
+        for _ in range(3):
+            jax.block_until_ready(compiled(arg))
+        warm_times_s = []
+        for _ in range(args.repeats):
+            t0 = perf_counter()
+            jax.block_until_ready(compiled(arg))
+            warm_times_s.append(perf_counter() - t0)
 
-    mem_stats = device.memory_stats()
-    mem_analysis = compiled.memory_analysis()
-    live_shapes = {(str(a.dtype), tuple(a.shape)) for a in jax.live_arrays()}
+        mem_stats = device.memory_stats()
+        mem_analysis = compiled.memory_analysis()
+        compiled_temp_mib = float(mem_analysis.temp_size_in_bytes / 2**20)
+        live_shapes = {(str(a.dtype), tuple(a.shape)) for a in jax.live_arrays()}
 
     diagnostics_info = None
     workspace_audit = None
@@ -1020,12 +1043,16 @@ def _worker_perf80(args) -> dict:
         scores_np = np.asarray(first_out, dtype=np.float64)
         if scores_np.shape != (args.outer_batch,) or not np.all(np.isfinite(scores_np)) or np.any(scores_np <= -1e9):
             raise AssertionError(f"Invalid batch scores for {args.case}/{args.evidence}")
-        # Verify make_likelihood public wrapper and remainder batch (size 11)
-        ll_fn = make_likelihood(model, vectorized=True)
-        scalar_fn = jax.jit(lambda x: model(x))
+        # Verify remainder batch (size 11) and scalar parity via the same make_likelihood callable
         rem_np = proposals_np[:11]
-        rem_batch = np.asarray(ll_fn(jnp.asarray(rem_np, dtype=jnp.float32)), dtype=np.float64)
-        rem_scalar = np.asarray([float(scalar_fn(jnp.asarray(p, dtype=jnp.float32))) for p in rem_np], dtype=np.float64)
+        rem_batch = np.asarray(
+            jax.block_until_ready(ll_fn(jnp.asarray(rem_np, dtype=jnp.float32))),
+            dtype=np.float64,
+        )
+        rem_scalar = np.asarray(
+            [float(ll_fn(jnp.asarray(p, dtype=jnp.float32))) for p in rem_np],
+            dtype=np.float64,
+        )
         remainder_parity = {
             "batch_len": 11,
             "max_abs_diff": float(np.max(np.abs(rem_batch - rem_scalar))),
@@ -1079,15 +1106,16 @@ def _worker_perf80(args) -> dict:
         "effective_chunk": eff_chunk,
         "device": device.device_kind,
         "preparation_seconds": float(prep_s),
-        "first_compilation_seconds": float(compile_s),
-        "first_execution_seconds": float(first_exec_s),
+        "first_compilation_seconds": None if compile_s is None else float(compile_s),
+        "first_execution_seconds": None if first_exec_s is None else float(first_exec_s),
+        "first_call_seconds": float(first_call_s),
         "warm_median_ms": float(warm_median_s * 1e3),
         "warm_min_ms": float(warm_min_s * 1e3),
         "throughput_prop_s": throughput,
         "prep_live_peak_mib": float(prep_peak_bytes / 2**20),
         "jax_live_peak_mib": float(mem_stats["peak_bytes_in_use"] / 2**20),
         "device_pool_peak_mib": float(mem_stats["peak_pool_bytes"] / 2**20),
-        "compiled_temp_mib": float(mem_analysis.temp_size_in_bytes / 2**20),
+        "compiled_temp_mib": compiled_temp_mib,
         "diagnostics": diagnostics_info,
         "remainder_parity": remainder_parity,
         "grad_info": grad_payload,
@@ -1266,12 +1294,7 @@ def main(argv=None) -> None:
         if args.section in ("all", "accuracy80"):
             print("=== Section 2: 80x80 Exact Dense Cholesky Comparisons ===", flush=True)
             acc80 = {}
-            regimes = (
-                "80x80_source_1st",
-                "80x80_source_2nd",
-                "80x80_source_1st_wide_psf_0.15",
-                "80x80_joint_sersic_1st",
-            )
+            regimes = tuple(_ACCURACY80_REGIMES)
             ref_idx = _LN_LAMBDAS.index(_REF_LN_LAMBDA)
             for regime in regimes:
                 exact_res = _run_subprocess_worker(
@@ -1312,7 +1335,7 @@ def main(argv=None) -> None:
         if args.section in ("all", "perf80"):
             print("=== Section 3: 80x80 GPU Throughput, Timing & VRAM ===", flush=True)
             perf_rows = []
-            for case in ("source_1st", "source_2nd", "joint_sersic_1st"):
+            for case in _PERF80_CASES:
                 for ev in ("slq", "overlap", "block"):
                     for phase in ("single", "batch", "grad", "vmap_grad"):
                         row = _run_subprocess_worker(
