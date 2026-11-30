@@ -557,7 +557,7 @@ def test_reg_matvec_matches_matvec_free_across_orders_and_adaptation(reg_type, a
 @pytest.mark.unit
 def test_build_likelihood_default_chunk_sizes_and_shared_floor_validator():
     """P1.3 & P2.2: memory-safe zero-order chunk scaling, 2nd-order chunk=1, shared validator."""
-    assert default_vectorized_chunk_size(SimpleNamespace(evidence_logdet="overlap")) == 1
+    assert default_vectorized_chunk_size(SimpleNamespace(evidence_logdet="overlap")) == 8
     assert (
         default_vectorized_chunk_size(
             SimpleNamespace(evidence_logdet="slq", reg_type="first-order")
