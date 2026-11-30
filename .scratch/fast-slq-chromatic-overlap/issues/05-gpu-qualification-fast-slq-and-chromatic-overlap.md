@@ -5,7 +5,7 @@
 **Blocked by:** [02 — Recalibrate SLQ default probe budgets and vectorized chunking](02-recalibrate-slq-defaults-and-chunking.md), [04 — Support joint semi-linear inversion, autodiff, and batched chunking on accelerated Overlap](04-joint-autodiff-and-batching-accelerated-overlap.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 **Spec:** [Parent specification](../spec.md)
 
@@ -15,3 +15,5 @@
 - [ ] Reproducible commands, exact configurations, and numerical qualification outcomes are published in a maintained validation document and linked from ticket completion comments.
 
 ## Comments
+
+- Claimed on integration/fast-slq-chromatic-overlap (assigned to implementer 05 worktree).
