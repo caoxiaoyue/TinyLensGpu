@@ -79,6 +79,11 @@ from ._position_likelihood import (
 
 _SMALL_GRID_BLOCK_MAX_N = 6
 _UNSET = object()
+_DEFAULT_SLQ_BUDGETS = {
+    "zero-order": (4, 12),
+    "first-order": (3, 12),
+    "second-order": (3, 8),
+}
 
 
 class _PreparedData:
@@ -254,11 +259,13 @@ class PixelizedImageProbModelOperator(ck.Module):
         ``"block"`` always uses the block-diagonal Cholesky preconditioner.
     slq_probing_stride : int or None, optional
         2D sublattice stride ``p`` for ``evidence_logdet="slq"``. ``None``
-        uses 6 for first-order regularization and 4 for other orders, yielding
-        up to ``p^2`` graph-colored probes.
+        uses 3 (up to 9 probes) for first- and second-order regularization, and
+        4 (up to 16 probes) for zero-order regularization, yielding up to
+        ``p^2`` graph-colored probes.
     slq_lanczos_steps : int or None, optional
         Quadrature steps per probe for ``evidence_logdet="slq"``. ``None``
-        uses 16 for first-order regularization and 12 for other orders.
+        uses 12 for first- and zero-order regularization and 8 for
+        second-order regularization.
     slq_seed : int, optional
         Non-negative random seed for signed sublattice probes (default: 42).
     fixed_source_bbox : tuple, optional
@@ -394,10 +401,11 @@ class PixelizedImageProbModelOperator(ck.Module):
 
         source_n = int(self.source_model.n)
         self.reg_type = self.source_model.regularization_type
+        default_stride, default_steps = _DEFAULT_SLQ_BUDGETS.get(self.reg_type, (4, 12))
         if slq_probing_stride is None:
-            slq_probing_stride = 6 if self.reg_type == "first-order" else 4
+            slq_probing_stride = default_stride
         if slq_lanczos_steps is None:
-            slq_lanczos_steps = 16 if self.reg_type == "first-order" else 12
+            slq_lanczos_steps = default_steps
         self.slq_probing_stride = int(slq_probing_stride)
         self.slq_lanczos_steps = int(slq_lanczos_steps)
         self.reg_builder = FiniteDifferenceRegularization(
