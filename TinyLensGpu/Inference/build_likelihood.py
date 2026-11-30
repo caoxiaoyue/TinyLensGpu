@@ -12,7 +12,7 @@ import jax.numpy as jnp
 from jax import jit
 
 
-DEFAULT_OVERLAP_CHUNK_SIZE = 1
+DEFAULT_OVERLAP_CHUNK_SIZE = 8
 DEFAULT_SLQ_CHUNK_SIZE = 16
 # Cap simultaneous zero-order Golub-Kahan Krylov basis vectors (chunk * n_probes * k_zero)
 # in VRAM: default stride=4 (16 probes), steps=12 (k_zero=48) -> 768 vectors/proposal,
@@ -96,13 +96,14 @@ def make_likelihood(
         Maximum number of samples evaluated by one internal ``vmap``. The
         sampler still submits and receives the original batch as a whole, but
         JAX executes it in chunks via ``lax.map`` to cap accelerator memory.
-        Overlap defaults to chunks of 1 proposal. Second-order SLQ defaults
-        to 2 proposals (avoid overriding second-order SLQ to chunks ``>= 4``,
-        which risks row-paired CR bandwidth/register-spilling throughput cliffs
-        on GPUs such as RTX 5080). First-order SLQ defaults to 4 and zero-order
-        SLQ scales its chunk size by ``n_probes * k_zero`` (default 4 for
-        ``stride=4, lanczos_steps=12``, up to 16 for smaller budgets). Pass an
-        integer to override.
+        Overlap defaults to chunks of 8 proposals (bounded by ChromaticOverlap
+        window batching). Second-order SLQ defaults to 2 proposals (avoid
+        overriding second-order SLQ to chunks ``>= 4``, which risks row-paired
+        CR bandwidth/register-spilling throughput cliffs on GPUs such as RTX
+        5080). First-order SLQ defaults to 4 and zero-order SLQ scales its
+        chunk size by ``n_probes * k_zero`` (default 4 for ``stride=4,
+        lanczos_steps=12``, up to 16 for smaller budgets). Pass an integer to
+        override.
     evidence_floor : float, optional
         Absolute lower limit from a calibrated reference for source-only
         second-order SLQ. A proposal can be pruned if its evidence upper

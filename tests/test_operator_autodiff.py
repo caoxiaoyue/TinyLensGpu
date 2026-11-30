@@ -11,7 +11,7 @@ from TinyLensGpu.Inference import ParamU
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
     PixelizedImageProbModelOperator,
 )
-from TinyLensGpu.PhysicalModel import SIE, SersicEllipse, PhysicalModel
+from TinyLensGpu.PhysicalModel import EPL, SIE, SersicEllipse, PhysicalModel
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light.pixelized_source import (
     PixelizedSourceModel,
 )
@@ -245,3 +245,215 @@ def test_operator_failed_forward_keeps_penalty_and_rejects_gradient(solver):
     np.testing.assert_array_equal(result.model_image, 0.0)
     gradient = jax.jit(jax.grad(model))(theta)
     assert jnp.all(jnp.isnan(gradient))
+
+
+def _build_chromatic_overlap_model(
+    *,
+    joint: bool = False,
+    assembly: str | None = None,
+    use_epl: bool = False,
+    source_n: int = 32,
+    tile: int = 4,
+    size: int = 35,
+):
+    dpix, nsub = 0.05, 2
+    coords = (np.arange(size, dtype=np.float64) - (size - 1) / 2.0) * dpix
+    xx, yy = np.meshgrid(coords, coords, indexing="xy")
+    mask = np.hypot(xx, yy) > 0.88
+    ax = (np.arange(5, dtype=np.float64) - 2.0) * dpix
+    px, py = np.meshgrid(ax, ax, indexing="xy")
+    psf = np.exp(-0.5 * ((px - 0.2 * dpix) ** 2 + (py + 0.1 * dpix) ** 2) / 0.04**2)
+    psf = (psf / psf.sum()).astype(np.float64)
+
+    if use_epl:
+        mass = EPL(
+            theta_E=0.32, gamma=2.0, e1=0.08, e2=-0.03, center_x=0.01, center_y=-0.01,
+        )
+        mass.theta_E.to_dynamic()
+        mass.gamma.to_dynamic()
+    else:
+        mass = SIE(
+            theta_E=0.32, e1=0.08, e2=-0.03, center_x=0.01, center_y=-0.01,
+        )
+        mass.theta_E.to_dynamic()
+        mass.e1.to_dynamic()
+
+    rho = ParamU("adaptive_reg_rho", 0.9, limits=(0.0, 3.0))
+    rho.to_dynamic()
+    lam = ParamU("log_lambda_reg", -2.5)
+    lam.to_dynamic()
+    source = PixelizedSourceModel(
+        n=source_n,
+        log_lambda_reg=lam,
+        adaptive_reg_rho=rho,
+        regularization_type="first-order",
+        interpolation="cubic_hermite",
+    )
+    lens_light = []
+    if joint:
+        lens = SersicEllipse(
+            R_sersic=0.35,
+            n_sersic=2.0,
+            Ie=1.0,
+            e1=0.05,
+            e2=-0.02,
+            center_x=0.02,
+            center_y=-0.01,
+        )
+        lens.Ie.to_static(1.0)
+        lens.R_sersic.to_dynamic()
+        lens.center_x.to_dynamic()
+        lens_light = [lens]
+
+    phys = PhysicalModel(lens_mass=[mass], source_light=[source], lens_light=lens_light)
+    bbox = (-0.55, 0.55, -0.55, 0.55)
+    cfg = SimulatorConfig(dpix=dpix, npix=size, nsub=nsub, psf_kernel=psf, mask=mask)
+    sim = PixelizedLensSimulator(phys, cfg)
+    gy, gx = np.meshgrid(
+        np.linspace(-0.55, 0.55, source_n),
+        np.linspace(-0.55, 0.55, source_n),
+    )
+    true_src = jnp.asarray(
+        np.exp(-0.5 * ((gx - 0.04) ** 2 + (gy + 0.03) ** 2) / 0.12**2).ravel(),
+        dtype=jnp.float64,
+    )
+    mock = sim.simulate(
+        true_src,
+        source_bbox=bbox,
+        lens_light_amplitudes=jnp.array([0.8]) if joint else None,
+    )
+    ref = sim.simulate(
+        true_src,
+        source_bbox=bbox,
+        lens_light_amplitudes=jnp.zeros(1) if joint else None,
+    )
+    noise = (0.04 + 0.005 * np.hypot(xx, yy)).astype(np.float64)
+    model = PixelizedImageProbModelOperator(
+        mock,
+        noise,
+        psf,
+        np.float64(dpix),
+        phys,
+        mask=mask,
+        nsub=nsub,
+        fixed_source_bbox=bbox,
+        adapt_image=ref,
+        lens_light_regularization=1e-3,
+        evidence_logdet="overlap",
+        evidence_block_size=tile,
+    )
+    model.pcg_max_iter = 2000
+    model.pcg_rtol = 1e-11
+    if assembly is not None:
+        model._overlap_logdet._assembly = assembly
+    return model
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("joint", [False, True], ids=["source-only", "joint"])
+@pytest.mark.parametrize("assembly", ["compact_gemm", "masked_gemm"])
+def test_chromatic_overlap_float64_grad_and_vmap_grad_match_finite_differences(
+    joint, assembly,
+):
+    with jax.experimental.enable_x64():
+        model = _build_chromatic_overlap_model(
+            joint=joint,
+            assembly=None if assembly == "compact_gemm" else assembly,
+        )
+        ov = model._overlap_logdet
+        assert ov._unmasked is False and ov._color_stride < 32
+        assert ov._assembly == assembly
+
+        theta = jnp.asarray(model.get_values("flat"), dtype=jnp.float64)
+        jit_val = jax.jit(model)
+        jit_vg = jax.jit(jax.value_and_grad(model))
+        val, grad = jit_vg(theta)
+        assert val.dtype == jnp.float64
+        assert np.isfinite(val) and float(val) > -1e10
+        assert np.all(np.isfinite(grad))
+
+        eps = 1e-5
+        fd = np.array([
+            (float(jit_val(theta.at[i].add(eps))) - float(jit_val(theta.at[i].add(-eps))))
+            / (2.0 * eps)
+            for i in range(theta.size)
+        ])
+        assert np.all(np.abs(fd) > 1e-2)
+        np.testing.assert_allclose(np.asarray(grad), fd, rtol=5e-4, atol=1e-5)
+
+        pts = jnp.stack([theta, theta + 0.01 * jnp.ones_like(theta)])
+        vvals, vgrads = jax.jit(jax.vmap(jax.value_and_grad(model)))(pts)
+        val1, grad1 = jit_vg(pts[1])
+        np.testing.assert_allclose(
+            np.asarray(vvals), np.array([float(val), float(val1)]), rtol=1e-10, atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            np.asarray(vgrads), np.stack([np.asarray(grad), np.asarray(grad1)]),
+            rtol=1e-8, atol=1e-8,
+        )
+
+
+@pytest.mark.integration
+def test_chromatic_overlap_compact_and_masked_gemm_gradient_parity():
+    with jax.experimental.enable_x64():
+        m_compact = _build_chromatic_overlap_model(joint=True, assembly=None)
+        assert m_compact._overlap_logdet._assembly == "compact_gemm"
+        m_masked = _build_chromatic_overlap_model(joint=True, assembly="masked_gemm")
+
+        theta = jnp.asarray(m_compact.get_values("flat"), dtype=jnp.float64)
+        val_c, grad_c = jax.jit(jax.value_and_grad(m_compact))(theta)
+        val_m, grad_m = jax.jit(jax.value_and_grad(m_masked))(theta)
+        np.testing.assert_allclose(float(val_c), float(val_m), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(np.asarray(grad_c), np.asarray(grad_m), rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.integration
+def test_chromatic_overlap_continuous_moving_mass_scan_is_c1_smooth():
+    with jax.experimental.enable_x64():
+        model = _build_chromatic_overlap_model(joint=True, assembly=None, use_epl=True)
+        ov = model._overlap_logdet
+        assert ov._unmasked is False and ov._color_stride < 32
+        assert ov._assembly == "compact_gemm"
+
+        names = [p.name for p in model.get_dynamic_params()]
+        gamma_idx = names.index("gamma")
+        theta0 = jnp.asarray(model.get_values("flat"), dtype=jnp.float64)
+        dg = 0.001
+        gammas = jnp.linspace(1.98, 2.02, 41, dtype=jnp.float64)
+        scan_thetas = jnp.broadcast_to(theta0[None, :], (gammas.size, theta0.size)).at[
+            :, gamma_idx
+        ].set(gammas)
+
+        scores, grads = jax.jit(jax.vmap(jax.value_and_grad(model)))(scan_thetas)
+        scores_np = np.asarray(scores, dtype=np.float64)
+        grads_np = np.asarray(grads, dtype=np.float64)
+        assert np.all(np.isfinite(scores_np)) and np.all(scores_np > -1e10)
+        assert np.all(np.isfinite(grads_np))
+
+        d2 = np.abs(np.diff(scores_np, 2))
+        max_d2_kink = float(np.max(d2))
+        median_d2 = float(np.median(d2))
+        assert max_d2_kink < 0.05
+        assert max_d2_kink / max(median_d2, 1e-12) < 3.0
+
+        fd_gamma = (scores_np[2:] - scores_np[:-2]) / (2.0 * dg)
+        np.testing.assert_allclose(grads_np[1:-1, gamma_idx], fd_gamma, rtol=5e-3, atol=1e-2)
+
+
+@pytest.mark.integration
+def test_chromatic_overlap_overflow_yields_nan_gradient_in_value_and_grad_and_vmap():
+    with jax.experimental.enable_x64():
+        model = _build_chromatic_overlap_model(joint=True, assembly=None)
+        assert model._overlap_logdet._assembly == "compact_gemm"
+        model._overlap_logdet._compact_k = 4
+        theta = jnp.asarray(model.get_values("flat"), dtype=jnp.float64)
+
+        score, grad = jax.jit(jax.value_and_grad(model))(theta)
+        assert float(score) == -1e10
+        assert np.all(np.isnan(np.asarray(grad)))
+
+        batch = jnp.stack([theta, theta + 0.01 * jnp.ones_like(theta)])
+        scores, grads = jax.jit(jax.vmap(jax.value_and_grad(model)))(batch)
+        assert np.all(np.asarray(scores) == -1e10)
+        assert np.all(np.isnan(np.asarray(grads)))
+
