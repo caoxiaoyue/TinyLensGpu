@@ -5,7 +5,7 @@
 **Blocked by:** [01 — Decouple SLQ forward probe parallelism from checkpointed VJP](01-decouple-slq-forward-vjp.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 **Spec:** [Parent specification](../spec.md)
 
@@ -15,3 +15,5 @@
 - [ ] Float64 accuracy, analytical gradient checks, and default/chunk regression assertions align with the newly qualified `"slq"` defaults across zero-, first-, and second-order regularization.
 
 ## Comments
+
+- Claimed on integration/fast-slq-chromatic-overlap (assigned to implementer 02 worktree).
