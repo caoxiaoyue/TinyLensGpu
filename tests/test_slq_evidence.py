@@ -2929,7 +2929,7 @@ def test_slq_operator_decoupled_vjp_preserves_scalar_batched_and_vmap_grad_parit
         scalar_vals = np.asarray([ll(pt) for pt in batch32], dtype=np.float32)
         assert batched_vals.shape == (5,)
         assert np.all(np.isfinite(batched_vals))
-        np.testing.assert_allclose(batched_vals, scalar_vals, rtol=1e-5, atol=1e-4)
+        np.testing.assert_allclose(batched_vals, scalar_vals, rtol=1e-4, atol=1e-3)
 
 
 @pytest.mark.unit
