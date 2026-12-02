@@ -227,5 +227,28 @@ def test_supported_finite_difference_regularization_types(regularization_type):
     assert source.regularization_type == regularization_type
 
 
+@pytest.mark.unit
+def test_adaptive_reg_envelope_validation_and_defaults():
+    from TinyLensGpu.PhysicalModel import PixelizedSourceModel
+
+    default_source = PixelizedSourceModel(n=5, log_lambda_reg=jnp.log(10.0))
+    assert default_source.regularization_type == "second-order"
+    assert default_source.adaptive_reg_envelope == "asinh"
+
+    pow1_source = PixelizedSourceModel(
+        n=5, log_lambda_reg=jnp.log(10.0), adaptive_reg_envelope="pow1",
+    )
+    assert pow1_source.adaptive_reg_envelope == "pow1"
+
+    with pytest.raises(AttributeError):
+        pow1_source.adaptive_reg_envelope = "asinh"
+
+    for bad in ("legacy", "linear", "", None):
+        with pytest.raises(ValueError, match="adaptive_reg_envelope"):
+            PixelizedSourceModel(
+                n=5, log_lambda_reg=jnp.log(10.0), adaptive_reg_envelope=bad,
+            )
+
+
 if __name__ == "__main__":
     pytest.main()

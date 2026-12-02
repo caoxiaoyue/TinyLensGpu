@@ -1579,7 +1579,7 @@ def _theta_for(model: PixelizedImageProbModel, **values) -> jnp.ndarray:
 @pytest.mark.unit
 @pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
 def test_fixed_adaptive_rho_caches_weighted_regularization(monkeypatch, reg_type) -> None:
-    """A fixed adaptive rho caches the image-adaptive regularizer and its logdet."""
+    """Fixed grid caches uniform symmetric Q0_sym while exposing physical D Q0_sym D."""
     def build() -> PixelizedImageProbModel:
         return _dense_model(
             source=_regularized_source(reg_type, adaptive_reg_rho=1.0),
@@ -1592,11 +1592,18 @@ def test_fixed_adaptive_rho_caches_weighted_regularization(monkeypatch, reg_type
 
     _, diagnostics = model.evaluate_with_diagnostics(model.get_values("flat"))
     expected_scale = diagnostics.regularization_scale.ravel()
+    expected_q0 = FiniteDifferenceRegularization(5, reg_type).matrix(*_FIXED_BBOX)
     expected_matrix = FiniteDifferenceRegularization(5, reg_type).matrix(
         *_FIXED_BBOX, scale=expected_scale,
     )
     np.testing.assert_allclose(
         np.asarray(model._prepared.regularization[0]),
+        np.asarray(expected_q0),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(model._regularization_matrix(_FIXED_BBOX)),
         np.asarray(expected_matrix),
         rtol=1e-6,
         atol=1e-6,
@@ -1619,7 +1626,7 @@ def test_fixed_adaptive_rho_caches_weighted_regularization(monkeypatch, reg_type
 def test_dynamic_adaptive_rho_updates_regularization_and_keeps_design_cache(
     monkeypatch, solver,
 ) -> None:
-    """A dynamic rho rebuilds the weighted regularizer while the design stays cached."""
+    """A dynamic rho reuses both cached uniform Q0_sym/logdet and cached design."""
     rho = _dynamic_adaptive_rho(0.0)
     source = _regularized_source("first-order", adaptive_reg_rho=rho)
     model = _dense_model(
@@ -1628,12 +1635,31 @@ def test_dynamic_adaptive_rho_updates_regularization_and_keeps_design_cache(
         dynamic_mass=False,
         solver_type=solver,
     )
-    assert model._prepared.regularization is None
+    assert model._prepared.regularization is not None
     assert model._prepared.design is not None
 
-    monkeypatch.setattr(model.sim_obj, "design_matrix", _refuse_reconstruction)
+    def fixed_reference(rho_value: float, log_lambda: float) -> PixelizedImageProbModel:
+        return _dense_model(
+            source=_regularized_source(
+                "first-order", log_lambda=log_lambda, adaptive_reg_rho=rho_value,
+            ),
+            adapt_image=_REFERENCE_ARC,
+            dynamic_mass=False,
+            solver_type=solver,
+        )
 
     pairs = [(0.0, 0.0), (0.0, 0.7), (0.0, 2.0), (0.4, 0.7)]
+    references = [fixed_reference(rho_value, lam) for lam, rho_value in pairs]
+    uniform = _dense_model(
+        source=_regularized_source("first-order", adaptive_reg_rho=0.0),
+        dynamic_mass=False,
+        solver_type=solver,
+    )
+
+    monkeypatch.setattr(model.sim_obj, "design_matrix", _refuse_reconstruction)
+    monkeypatch.setattr(model.reg_builder, "matrix", _refuse_reconstruction)
+    monkeypatch.setattr(dense_image_model.jnp.linalg, "slogdet", _refuse_reconstruction)
+
     proposals = jnp.stack([
         _theta_for(model, log_lambda_reg=lam, adaptive_reg_rho=rho_value)
         for lam, rho_value in pairs
@@ -1646,18 +1672,7 @@ def test_dynamic_adaptive_rho_updates_regularization_and_keeps_design_cache(
             lambda theta: model.forward_model(theta, return_source=True)
         ))(proposals)
 
-    def fixed_reference(rho_value: float, log_lambda: float) -> PixelizedImageProbModel:
-        return _dense_model(
-            source=_regularized_source(
-                "first-order", log_lambda=log_lambda, adaptive_reg_rho=rho_value,
-            ),
-            adapt_image=_REFERENCE_ARC,
-            dynamic_mass=False,
-            solver_type=solver,
-        )
-
-    for i, (lam, rho_value) in enumerate(pairs):
-        reference = fixed_reference(rho_value, lam)
+    for i, reference in enumerate(references):
         with jax.default_matmul_precision("highest"):
             ref_image, ref_source = reference.forward_model(return_source=True)
             ref_evidence = float(reference())
@@ -1678,11 +1693,6 @@ def test_dynamic_adaptive_rho_updates_regularization_and_keeps_design_cache(
                 atol=2e-5,
             )
 
-    uniform = _dense_model(
-        source=_regularized_source("first-order", adaptive_reg_rho=0.0),
-        dynamic_mass=False,
-        solver_type=solver,
-    )
     np.testing.assert_allclose(
         float(evidences[0]), float(uniform()), rtol=2e-5, atol=2e-5,
     )
@@ -1701,8 +1711,8 @@ def test_dynamic_adaptive_rho_updates_regularization_and_keeps_design_cache(
 
 
 @pytest.mark.unit
-def test_pointer_driven_adaptive_rho_skips_the_regularization_cache() -> None:
-    """A pointer-driven dynamic rho keeps the design cache but not the regularizer."""
+def test_pointer_driven_adaptive_rho_skips_the_regularization_cache(monkeypatch) -> None:
+    """A pointer-driven dynamic rho still keeps the uniform Q0_sym and design caches."""
     driver = ParamU(
         "adaptive_reg_rho_driver",
         0.0,
@@ -1721,8 +1731,20 @@ def test_pointer_driven_adaptive_rho_skips_the_regularization_cache() -> None:
         adapt_image=_REFERENCE_ARC,
         dynamic_mass=False,
     )
-    assert model._prepared.regularization is None
+    assert model._prepared.regularization is not None
     assert model._prepared.design is not None
+
+    references = [
+        _dense_model(
+            source=_regularized_source("first-order", adaptive_reg_rho=rho_value),
+            adapt_image=_REFERENCE_ARC,
+            dynamic_mass=False,
+        )
+        for rho_value in (0.5, 2.0)
+    ]
+
+    monkeypatch.setattr(model.reg_builder, "matrix", _refuse_reconstruction)
+    monkeypatch.setattr(dense_image_model.jnp.linalg, "slogdet", _refuse_reconstruction)
 
     proposals = jnp.stack([
         _theta_for(model, log_lambda_reg=0.0, adaptive_reg_rho_driver=value)
@@ -1734,12 +1756,7 @@ def test_pointer_driven_adaptive_rho_skips_the_regularization_cache() -> None:
             lambda theta: model.forward_model(theta, return_source=True)
         ))(proposals)
 
-    for i, rho_value in enumerate((0.5, 2.0)):
-        reference = _dense_model(
-            source=_regularized_source("first-order", adaptive_reg_rho=rho_value),
-            adapt_image=_REFERENCE_ARC,
-            dynamic_mass=False,
-        )
+    for i, reference in enumerate(references):
         with jax.default_matmul_precision("highest"):
             ref_image, ref_source = reference.forward_model(return_source=True)
             ref_evidence = float(reference())
@@ -1784,6 +1801,97 @@ def test_dense_fixed_grid_adaptive_rho_gradient_matches_finite_difference() -> N
     np.testing.assert_allclose(
         float(gradient[index]), float(central), rtol=0.05, atol=0.03,
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+@pytest.mark.parametrize("solver", ["cholesky", "nnls"])
+@pytest.mark.parametrize("joint", [False, True])
+def test_dense_zspace_congruence_envelopes_and_diagnostics(envelope, solver, joint) -> None:
+    """Dense z-space matches physical-s equations, FNNLS, and envelope diagnostics."""
+    source = PixelizedSourceModel(
+        n=5,
+        log_lambda_reg=ParamU("log_lambda_reg", 0.2),
+        regularization_type="first-order",
+        adaptive_reg_rho=3.0,
+        adaptive_reg_envelope=envelope,
+    )
+    source.log_lambda_reg.to_dynamic()
+    lens_light = [_unit_lens_light()] if joint else []
+    model = _dense_model(
+        source=source,
+        lens_light=lens_light,
+        adapt_image=_REFERENCE_ARC,
+        dynamic_mass=False,
+        solver_type=solver,
+    )
+    theta = jnp.asarray(model.get_values("flat"))
+    with jax.default_matmul_precision("highest"):
+        result, diag = model.evaluate_with_diagnostics(
+            theta, include_effective_dof=True, include_components=True,
+        )
+    assert diag.valid and diag.evidence_valid
+    assert diag.adaptive_reg_envelope == envelope
+    d = np.asarray(diag.regularization_scale).ravel()
+    assert np.all(d >= 1.0 - 1e-6) and np.all(d <= np.exp(1.5) + 1e-5)
+
+    # Check exact physical normal equations parity: (G + diag(lam*R, eps*I)) [s;a] == rhs
+    design = np.asarray(model._prepared.design[0])
+    R_phys = np.asarray(model._regularization_matrix(_FIXED_BBOX))
+    lam = float(np.exp(0.2))
+    G_s = (design / np.asarray(model.noise_1d)[:, None]).T @ (design / np.asarray(model.noise_1d)[:, None])
+    b_s = (design / np.asarray(model.noise_1d)[:, None]).T @ (np.asarray(model.data_1d) / np.asarray(model.noise_1d))
+    n_s = int(model.sim_obj.n_source_pixels)
+    H_s = G_s.copy()
+    H_s[:n_s, :n_s] += lam * R_phys
+    if joint:
+        n_l = int(model.n_lens_light)
+        H_s[n_s:, n_s:] += model.eps_reg * np.eye(n_l)
+        vec = np.r_[np.asarray(result.source_pixels), np.asarray(result.lens_amplitudes)]
+    else:
+        vec = np.asarray(result.source_pixels)
+    if solver == "cholesky":
+        vec_ref = np.linalg.solve(H_s, b_s)
+        np.testing.assert_allclose(vec, vec_ref, rtol=5e-4, atol=5e-4)
+        if not joint:
+            np.testing.assert_allclose(
+                float(result.log_evidence),
+                _normal_equation_evidence(model, _FIXED_BBOX),
+                rtol=2e-5,
+                atol=2e-5,
+            )
+        else:
+            resid = (np.asarray(model.data_1d) - design @ vec_ref) / np.asarray(model.noise_1d)
+            chi2_ref = float(np.sum(resid ** 2))
+            s_ref = vec_ref[:n_s]
+            a_ref = vec_ref[n_s:]
+            log_prior_ref = (
+                n_s * np.log(lam) + np.linalg.slogdet(R_phys)[1] + n_l * np.log(model.eps_reg)
+            )
+            logz_joint_ref = -0.5 * (
+                chi2_ref
+                + lam * float(s_ref @ R_phys @ s_ref)
+                + model.eps_reg * float(np.sum(a_ref ** 2))
+                + float(np.linalg.slogdet(H_s)[1])
+                - log_prior_ref
+                + float(np.sum(np.log(np.asarray(model.noise_1d) ** 2)))
+                + model.data_1d.size * np.log(2.0 * np.pi)
+            )
+            np.testing.assert_allclose(
+                float(result.log_evidence), logz_joint_ref, rtol=5e-5, atol=5e-5,
+            )
+        # Effective DOF invariant between z-space and s-space
+        inv_H = np.linalg.inv(H_s)
+        R_full = np.zeros_like(H_s)
+        R_full[:n_s, :n_s] = R_phys
+        eff_s = float(np.trace(inv_H @ (H_s - lam * R_full)))
+        np.testing.assert_allclose(diag.effective_parameters, eff_s, rtol=1e-4, atol=1e-4)
+    else:
+        assert np.all(vec >= -1e-7)
+        grad = H_s @ vec - b_s
+        # KKT conditions in float32 (scaled by z-space equilibration)
+        assert np.min(grad) >= -1e-3
+        np.testing.assert_allclose(vec * grad, 0.0, atol=1e-3)
 
 
 @pytest.mark.unit

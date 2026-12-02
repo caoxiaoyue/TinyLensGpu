@@ -53,7 +53,12 @@ def test_pixel_units_apply_to_dense_and_matrix_free_precision(reg_type, exponent
         pitch = (bbox[1] - bbox[0]) / (n - 1)
         np.testing.assert_allclose(matrix, angular.matrix(*bbox, scale=scale) * pitch**exponent, rtol=1e-6)
         np.testing.assert_array_equal(pixel.matrix(*moved_bbox, scale=scale), matrix)
-        np.testing.assert_allclose(pixel.matvec_free(source, *moved_bbox, scale=scale), matrix @ source, atol=4e-6)
+        np.testing.assert_allclose(
+            pixel.matvec_free(source, *moved_bbox, scale=scale),
+            matrix @ source,
+            rtol=1e-5,
+            atol=1e-5,
+        )
     np.testing.assert_allclose(pixel.diag_R(*moved_bbox, scale=scale), np.diag(matrix), rtol=1e-6)
     np.testing.assert_allclose(pixel.block_matrices(*moved_bbox, scale=scale, block_size=n)[0], matrix, rtol=1e-6)
     assert float(pixel.make_reg_data(*moved_bbox, scale=scale).scale_factor) == 1.0
@@ -497,19 +502,103 @@ class TestAdaptiveRegUtilities:
             f"{reg_type} with non-uniform scale not PSD"
         )
 
-    def test_galan_scale_edge_weight_is_geometric_mean(self):
-        """A bright/dark adjacent edge has weight exp(rho / 2)."""
-        n = 2
-        rho = 2.0
-        builder = FiniteDifferenceRegularization(n, "first-order")
-        scale_2d = jnp.asarray([
-            [1.0, jnp.exp(rho)],
-            [1.0, 1.0],
-        ])
+    @pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+    @pytest.mark.parametrize("grid_n", [2, 3, 5, 10, 11])
+    def test_symmetric_congruence_parity_across_apis_even_and_odd(self, reg_type, grid_n):
+        """Symmetric Q0_sym and congruence R = D Q0_sym D match across all APIs."""
+        from TinyLensGpu.utils.inversion._reg_stencils import make_1d_reg_factor_f64
 
-        w_x, _ = builder._edge_weights_first_order(scale_2d)
+        with jax.experimental.enable_x64():
+            builder = FiniteDifferenceRegularization(grid_n, reg_type)
+            expected_rows = {
+                "zero-order": grid_n * grid_n,
+                "first-order": 2 * grid_n * (grid_n + 1),
+                "second-order": 2 * grid_n * (grid_n + 2),
+            }[reg_type]
+            assert builder.factor_row_count == expected_rows
 
-        assert np.isclose(float(w_x[0, 0]), float(jnp.exp(rho / 2.0)))
+            bbox = tuple(
+                jnp.asarray(v, dtype=jnp.float64) for v in (-1.2, 1.2, -1.2, 1.2)
+            )
+            q0 = np.asarray(builder.matrix(*bbox))
+            # Centrosymmetry: J Q0_sym J == Q0_sym
+            q0_flipped = q0[::-1, ::-1]
+            np.testing.assert_allclose(q0_flipped, q0, rtol=1e-12, atol=1e-12)
+
+            rng = np.random.default_rng(grid_n + 7)
+            d = jnp.asarray(rng.uniform(1.0, 6.0, size=grid_n * grid_n), dtype=jnp.float64)
+            v = jnp.asarray(rng.normal(size=grid_n * grid_n), dtype=jnp.float64)
+
+            R_dense = np.asarray(builder.matrix(*bbox, scale=d))
+            D = np.diag(np.asarray(d))
+            np.testing.assert_allclose(R_dense, D @ q0 @ D, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(
+                np.asarray(builder.matvec_free(v, *bbox, scale=d)),
+                R_dense @ np.asarray(v),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                np.asarray(builder.diag_R(*bbox, scale=d)),
+                np.diag(R_dense),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+            reg_data = builder.make_reg_data(*bbox, scale=d)
+            np.testing.assert_allclose(np.asarray(reg_data.inv_scale), 1.0 / np.asarray(d), rtol=1e-13)
+            eye = jnp.eye(grid_n * grid_n, dtype=jnp.float64)
+            F = np.asarray(builder.apply_factor_free(eye, reg_data))
+            assert F.shape == (expected_rows, grid_n * grid_n)
+            np.testing.assert_allclose(F.T @ F, R_dense, rtol=1e-11, atol=1e-11)
+
+            bands_by_offset = {}
+            for offset, band in builder.scaled_off_diagonal_bands(reg_data, jnp.asarray(1.0)):
+                bands_by_offset[offset] = bands_by_offset.get(offset, 0.0) + np.asarray(band)
+            for offset, band in bands_by_offset.items():
+                idx = np.arange(grid_n * grid_n - offset)
+                np.testing.assert_allclose(
+                    band[: grid_n * grid_n - offset],
+                    R_dense[idx, idx + offset],
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+            _, expected_logdet = np.linalg.slogdet(R_dense)
+            np.testing.assert_allclose(
+                float(builder.logdet_free(*bbox, scale=d, exact=True)),
+                expected_logdet,
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+            blk = builder.block_diag_R(0, min(3, grid_n), 0, min(3, grid_n), *bbox, scale=d)
+            sub_idx = [
+                iy * grid_n + ix
+                for iy in range(min(3, grid_n))
+                for ix in range(min(3, grid_n))
+            ]
+            np.testing.assert_allclose(np.asarray(blk), R_dense[np.ix_(sub_idx, sub_idx)], rtol=1e-12, atol=1e-12)
+            if grid_n == 10:
+                blk_vec = builder.block_diag_R_vec(
+                    jnp.asarray(5, dtype=jnp.int32),
+                    jnp.asarray(10, dtype=jnp.int32),
+                    jnp.asarray(5, dtype=jnp.int32),
+                    jnp.asarray(10, dtype=jnp.int32),
+                    *bbox,
+                    scale=d,
+                    block_size=5,
+                )
+                sub_vec = [iy * 10 + ix for iy in range(5, 10) for ix in range(5, 10)]
+                np.testing.assert_allclose(
+                    np.asarray(blk_vec), R_dense[np.ix_(sub_vec, sub_vec)], rtol=1e-12, atol=1e-12,
+                )
+
+        assert make_1d_reg_factor_f64(0, reg_type).shape == (0, 0)
+        L1 = make_1d_reg_factor_f64(1, reg_type)
+        assert L1.shape == (1, 1)
+        expected_L1 = np.sqrt(0.5) if reg_type == "zero-order" else 0.0
+        assert np.isclose(L1[0, 0], expected_L1)
 
 
 # ------------------------------------------------------------------
@@ -579,7 +668,7 @@ def _operator_prob(n=5, *, rho=1.0,
 
 @pytest.mark.unit
 class TestSourceTemplateScaleMap:
-    """Test S0-derived adaptive regularization scale maps."""
+    """Test S0-derived adaptive congruence amplitude maps."""
 
     def test_faint_pixels_receive_stronger_scale(self):
         source = jnp.array([
@@ -587,14 +676,15 @@ class TestSourceTemplateScaleMap:
             [0.0, 4.0, 0.0],
             [0.0, 1.0, 0.0],
         ])
-        scale = source_template_scale_map(source, 3, rho=2.0)
-        assert scale is not None
-        center = 1 * 3 + 1
-        fainter = 2 * 3 + 1
-        dark = 0
-        assert float(scale[center]) < float(scale[fainter]) < float(scale[dark])
-        assert np.isclose(float(scale[center]), 1.0)
-        assert np.isclose(float(scale[dark]), float(jnp.exp(2.0)))
+        for env in ("asinh", "pow1"):
+            scale = source_template_scale_map(source, 3, rho=2.0, envelope=env)
+            assert scale is not None
+            center = 1 * 3 + 1
+            fainter = 2 * 3 + 1
+            dark = 0
+            assert float(scale[center]) < float(scale[fainter]) < float(scale[dark])
+            assert np.isclose(float(scale[center]), 1.0)
+            assert np.isclose(float(scale[dark]), float(jnp.exp(1.0)))
 
     def test_negative_source_pixels_are_clipped(self):
         source = jnp.array([-5.0, 0.0, 2.0, 0.0])
@@ -602,7 +692,7 @@ class TestSourceTemplateScaleMap:
         assert scale is not None
         assert jnp.all(jnp.isfinite(scale))
         assert jnp.all(scale > 0.0)
-        assert np.isclose(float(scale[0]), float(jnp.exp(1.0)))
+        assert np.isclose(float(scale[0]), float(jnp.exp(0.5)))
         assert np.isclose(float(scale[2]), 1.0)
 
     def test_all_dark_template_is_finite_and_uniform(self):
@@ -612,14 +702,58 @@ class TestSourceTemplateScaleMap:
         assert scale is not None
         assert jnp.all(jnp.isfinite(scale))
         np.testing.assert_allclose(
-            np.asarray(scale), np.ones(4) * np.exp(1.0), atol=1e-6,
+            np.asarray(scale), np.ones(4) * np.exp(0.5), atol=1e-6,
         )
 
-    def test_rho_zero_uses_uniform_fast_path(self):
+    def test_rho_zero_uses_uniform_fast_path_and_validates_envelope(self):
         scale = source_template_scale_map(
             jnp.ones((2, 2)), 2, rho=0.0,
         )
         assert scale is None
+        with pytest.raises(ValueError, match="adaptive_reg_envelope"):
+            source_template_scale_map(jnp.ones((2, 2)), 2, rho=0.0, envelope="invalid")
+
+    def test_envelopes_formulas_and_rho_zero_smooth_autodiff(self):
+        from TinyLensGpu.utils.inversion.regularization import (
+            ADAPTIVE_REG_ASINH_OMEGA,
+            _source_template_scale_from_normalized,
+        )
+
+        with jax.experimental.enable_x64():
+            u = jnp.array([0.0, 0.08, 0.25, 0.7, 1.0], dtype=jnp.float64)
+            rho_pos = 3.0
+            d_asinh = _source_template_scale_from_normalized(u, rho_pos, envelope="asinh")
+            u_eff = np.arcsinh(np.asarray(u) / ADAPTIVE_REG_ASINH_OMEGA) / np.arcsinh(
+                1.0 / ADAPTIVE_REG_ASINH_OMEGA
+            )
+            np.testing.assert_allclose(d_asinh, np.exp(0.5 * rho_pos * (1.0 - u_eff)), rtol=1e-13)
+
+            d_pow1 = _source_template_scale_from_normalized(u, rho_pos, envelope="pow1")
+            expected_pow1 = 1.0 / (np.asarray(u) + (1.0 - np.asarray(u)) * np.exp(-0.5 * rho_pos))
+            np.testing.assert_allclose(d_pow1, expected_pow1, rtol=1e-13)
+
+            for env in ("asinh", "pow1"):
+                fn = lambda r: jnp.sum(_source_template_scale_from_normalized(u, r, envelope=env))
+                val0, grad0 = jax.value_and_grad(fn)(jnp.asarray(0.0, dtype=jnp.float64))
+                np.testing.assert_allclose(val0, float(u.size), rtol=1e-14)
+                eps = 1e-6
+                fd0 = (fn(jnp.asarray(eps, dtype=jnp.float64)) - val0) / eps
+                assert np.isfinite(grad0) and float(grad0) > 0.0
+                np.testing.assert_allclose(grad0, fd0, rtol=1e-5, atol=1e-6)
+
+                valp, gradp = jax.value_and_grad(fn)(jnp.asarray(1.5, dtype=jnp.float64))
+                fdp = (
+                    fn(jnp.asarray(1.5 + eps, dtype=jnp.float64))
+                    - fn(jnp.asarray(1.5 - eps, dtype=jnp.float64))
+                ) / (2.0 * eps)
+                np.testing.assert_allclose(gradp, fdp, rtol=1e-7, atol=1e-8)
+
+            # Overflow safety in inactive branch: rho=1500 gives inf without NaN/crash in jit
+            inf_scale = jax.jit(
+                lambda r: _source_template_scale_from_normalized(u, r, envelope="pow1")
+            )(jnp.asarray(1500.0, dtype=jnp.float64))
+            assert np.isinf(float(inf_scale[0]))
+            assert np.isfinite(float(inf_scale[-1]))
 
     def test_traced_rho_changes_scale(self):
         source = jnp.array([0.0, 1.0, 3.0, 0.0])

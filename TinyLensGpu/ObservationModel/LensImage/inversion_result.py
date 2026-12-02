@@ -78,6 +78,7 @@ class InversionDiagnostics:
     evidence_logdet: str | None = None
     evidence_valid: bool | None = None
     evidence_invalid_reason: str | None = None
+    adaptive_reg_envelope: str = "asinh"
 
 
 __all__ = [

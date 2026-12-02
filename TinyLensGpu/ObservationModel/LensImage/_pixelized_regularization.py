@@ -41,11 +41,24 @@ def adaptive_reg_enabled(rho):
         return True
 
 
-def adaptive_reg_scale(projected_brightness, rho):
-    """Evaluate the proposal scale, with None representing a uniform prior."""
+def adaptive_reg_scale(projected_brightness, rho, envelope: str = "asinh"):
+    """Evaluate the proposal amplitude factor ``d_i`` (``None`` = uniform prior)."""
     if projected_brightness is None:
         return None
-    return _source_template_scale_from_normalized(projected_brightness, _param_value(rho))
+    return _source_template_scale_from_normalized(
+        projected_brightness, _param_value(rho), envelope=envelope,
+    )
+
+
+def safe_inv_scale(scale):
+    """Return ``(w, scale_valid)`` with ``w = 1 / scale`` guarded against invalid values."""
+    if scale is None:
+        return None, jnp.asarray(True)
+    scale_arr = jnp.asarray(scale)
+    scale_ok = jnp.isfinite(scale_arr) & (scale_arr > 0.0)
+    safe_scale = jnp.where(scale_ok, scale_arr, jnp.ones_like(scale_arr))
+    inv_scale = jnp.where(scale_ok, 1.0 / safe_scale, jnp.zeros_like(scale_arr))
+    return inv_scale, jnp.all(scale_ok)
 
 
 def prepare_adapt_image(adapt_image, image_data, noise_map, simulator, rho, fixed_source_bbox):

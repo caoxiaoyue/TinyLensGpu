@@ -30,6 +30,11 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
     if not finite:
         detail = "Reconstruction contains nonfinite model, source, or lens-light values"
         reason = detail if reason is None else f"{reason}; {detail}"
+    if scale is not None:
+        scale_arr = np.asarray(scale)
+        if not (np.all(np.isfinite(scale_arr)) and np.all(scale_arr > 0.0)):
+            detail = "Regularization scale contains nonfinite or nonpositive values"
+            reason = detail if reason is None else f"{reason}; {detail}"
     residuals = (model.image_data - result.model_image) / model.noise_map
     chi2 = float(jnp.sum(residuals[model.unmask] ** 2))
     n = int(model.source_model.n)
@@ -62,6 +67,7 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
         ),
         regularization_scale=scale,
         position=position,
+        adaptive_reg_envelope=getattr(model.source_model, "adaptive_reg_envelope", "asinh"),
     )
 
 

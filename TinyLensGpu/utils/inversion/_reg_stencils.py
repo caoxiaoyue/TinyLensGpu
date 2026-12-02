@@ -100,343 +100,269 @@ def compute_adaptive_edge_weights(
 def first_order_matvec(
     s_2d: Array,
     scale_factor: Array,
-    w_x: Array | None = None,
-    w_y: Array | None = None,
+    scale_2d: Array | None = None,
 ) -> Array:
-    """Apply ``scale_factor * R_1st`` to a 2D ``(n, n)`` source array."""
+    """Apply ``scale_factor * D * Q0_1st_sym * D`` to a 2D ``(n, n)`` source array."""
     n = s_2d.shape[0]
+    out_dtype = jnp.result_type(s_2d, scale_2d) if scale_2d is not None else s_2d.dtype
     if n <= 1:
-        return jnp.zeros_like(s_2d) * scale_factor
-    weight_arrays = [w for w in (w_x, w_y) if w is not None]
-    out_dtype = jnp.result_type(s_2d, *weight_arrays) if weight_arrays else s_2d.dtype
+        return jnp.zeros(s_2d.shape, dtype=out_dtype) * scale_factor
 
-    dx = s_2d[:, 1:] - s_2d[:, :-1]
-    if w_x is not None:
-        dx = w_x * dx
+    d = None if scale_2d is None else scale_2d.astype(out_dtype)
+    u = s_2d.astype(out_dtype) if d is None else d * s_2d.astype(out_dtype)
+
+    dx = u[:, 1:] - u[:, :-1]
     out_x = jnp.zeros(s_2d.shape, dtype=out_dtype)
-    out_x = out_x.at[:, :-1].add(-dx).at[:, 1:].add(dx)
-    out_x = out_x.at[:, -1].add(s_2d[:, -1])
+    out_x = (
+        out_x.at[:, :-1].add(-dx)
+        .at[:, 1:].add(dx)
+        .at[:, 0].add(u[:, 0])
+        .at[:, -1].add(u[:, -1])
+    )
 
-    dy = s_2d[1:, :] - s_2d[:-1, :]
-    if w_y is not None:
-        dy = w_y * dy
+    dy = u[1:, :] - u[:-1, :]
     out_y = jnp.zeros(s_2d.shape, dtype=out_dtype)
-    out_y = out_y.at[:-1, :].add(-dy).at[1:, :].add(dy)
-    out_y = out_y.at[-1, :].add(s_2d[-1, :])
-    return scale_factor * (out_x + out_y)
+    out_y = (
+        out_y.at[:-1, :].add(-dy)
+        .at[1:, :].add(dy)
+        .at[0, :].add(u[0, :])
+        .at[-1, :].add(u[-1, :])
+    )
+
+    out = out_x + out_y
+    if d is not None:
+        out = d * out
+    return scale_factor * out
 
 
 def second_order_matvec(
     s_2d: Array,
     scale_factor: Array,
-    w_x2: Array | None = None,
-    w_y2: Array | None = None,
-    w_x2n: Array | None = None,
-    w_y2n: Array | None = None,
+    scale_2d: Array | None = None,
 ) -> Array:
-    """Apply ``scale_factor * R_2nd`` to a 2D ``(n, n)`` source array."""
+    """Apply ``scale_factor * D * Q0_2nd_sym * D`` to a 2D ``(n, n)`` source array."""
     n = s_2d.shape[0]
+    out_dtype = jnp.result_type(s_2d, scale_2d) if scale_2d is not None else s_2d.dtype
     if n <= 1:
-        return jnp.zeros_like(s_2d) * scale_factor
-    weight_arrays = [w for w in (w_x2, w_y2, w_x2n, w_y2n) if w is not None]
-    out_dtype = jnp.result_type(s_2d, *weight_arrays) if weight_arrays else s_2d.dtype
+        return jnp.zeros(s_2d.shape, dtype=out_dtype) * scale_factor
+
+    d = None if scale_2d is None else scale_2d.astype(out_dtype)
+    u = s_2d.astype(out_dtype) if d is None else d * s_2d.astype(out_dtype)
 
     out_x = jnp.zeros(s_2d.shape, dtype=out_dtype)
+    dpx = u[:, 1] - u[:, 0]
+    dnx = u[:, -1] - u[:, -2]
+    out_x = (
+        out_x.at[:, 0].add(u[:, 0] - dpx)
+        .at[:, 1].add(dpx)
+        .at[:, -2].add(-dnx)
+        .at[:, -1].add(dnx + u[:, -1])
+    )
+
     out_y = jnp.zeros(s_2d.shape, dtype=out_dtype)
-
-    dnx = s_2d[:, -1] - s_2d[:, -2]
-    if w_x2n is not None:
-        dnx = w_x2n * dnx
-    out_x = out_x.at[:, -2].add(-dnx).at[:, -1].add(dnx + s_2d[:, -1])
-
-    dny = s_2d[-1, :] - s_2d[-2, :]
-    if w_y2n is not None:
-        dny = w_y2n * dny
-    out_y = out_y.at[-2, :].add(-dny).at[-1, :].add(dny + s_2d[-1, :])
+    dpy = u[1, :] - u[0, :]
+    dny = u[-1, :] - u[-2, :]
+    out_y = (
+        out_y.at[0, :].add(u[0, :] - dpy)
+        .at[1, :].add(dpy)
+        .at[-2, :].add(-dny)
+        .at[-1, :].add(dny + u[-1, :])
+    )
 
     if n > 2:
-        cx = s_2d[:, :-2] - 2.0 * s_2d[:, 1:-1] + s_2d[:, 2:]
-        if w_x2 is not None:
-            cx = w_x2 * cx
+        cx = u[:, :-2] - 2.0 * u[:, 1:-1] + u[:, 2:]
         out_x = (
             out_x.at[:, :-2].add(cx)
             .at[:, 1:-1].add(-2.0 * cx)
             .at[:, 2:].add(cx)
         )
-        cy = s_2d[:-2, :] - 2.0 * s_2d[1:-1, :] + s_2d[2:, :]
-        if w_y2 is not None:
-            cy = w_y2 * cy
+        cy = u[:-2, :] - 2.0 * u[1:-1, :] + u[2:, :]
         out_y = (
             out_y.at[:-2, :].add(cy)
             .at[1:-1, :].add(-2.0 * cy)
             .at[2:, :].add(cy)
         )
-    return scale_factor * (out_x + out_y)
+
+    out = out_x + out_y
+    if d is not None:
+        out = d * out
+    return scale_factor * out
 
 
 def first_order_diag(
     n: int,
     scale_factor: Array,
-    w_x: Array | None = None,
-    w_y: Array | None = None,
+    scale_2d: Array | None = None,
     *,
     dtype=None,
 ) -> Array:
-    """Return the 2D ``(n, n)`` diagonal of ``scale_factor * R_1st``."""
-    weight_arrays = [w for w in (w_x, w_y) if w is not None]
+    """Return the 2D ``(n, n)`` diagonal of ``scale_factor * D * Q0_1st_sym * D``."""
     if dtype is None:
-        work_dtype = (
-            jnp.result_type(*weight_arrays)
-            if weight_arrays
-            else jnp.asarray(scale_factor).dtype
-        )
+        work_dtype = scale_2d.dtype if scale_2d is not None else jnp.asarray(scale_factor).dtype
     else:
-        work_dtype = jnp.result_type(dtype, *weight_arrays) if weight_arrays else dtype
+        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else dtype
     if n <= 1:
         return jnp.zeros((n, n), dtype=work_dtype) * scale_factor
 
-    wx = jnp.ones((n, n - 1), dtype=work_dtype) if w_x is None else w_x
-    wy = jnp.ones((n - 1, n), dtype=work_dtype) if w_y is None else w_y
-    dx = jnp.zeros((n, n), dtype=work_dtype).at[:, :-1].add(wx).at[:, 1:].add(wx)
-    dx = dx.at[:, -1].add(1.0)
-    dy = jnp.zeros((n, n), dtype=work_dtype).at[:-1, :].add(wy).at[1:, :].add(wy)
-    dy = dy.at[-1, :].add(1.0)
-    return scale_factor * (dx + dy)
+    diag_0 = jnp.full((n, n), 4.0, dtype=work_dtype)
+    if scale_2d is not None:
+        d = scale_2d.astype(work_dtype)
+        diag_0 = d * (diag_0 * d)
+    return scale_factor * diag_0
 
 
 def second_order_diag(
     n: int,
     scale_factor: Array,
-    w_x2: Array | None = None,
-    w_y2: Array | None = None,
-    w_x2n: Array | None = None,
-    w_y2n: Array | None = None,
+    scale_2d: Array | None = None,
     *,
     dtype=None,
 ) -> Array:
-    """Return the 2D ``(n, n)`` diagonal of ``scale_factor * R_2nd``."""
-    weight_arrays = [w for w in (w_x2, w_y2, w_x2n, w_y2n) if w is not None]
+    """Return the 2D ``(n, n)`` diagonal of ``scale_factor * D * Q0_2nd_sym * D``."""
     if dtype is None:
-        work_dtype = (
-            jnp.result_type(*weight_arrays)
-            if weight_arrays
-            else jnp.asarray(scale_factor).dtype
-        )
+        work_dtype = scale_2d.dtype if scale_2d is not None else jnp.asarray(scale_factor).dtype
     else:
-        work_dtype = jnp.result_type(dtype, *weight_arrays) if weight_arrays else dtype
+        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else dtype
     if n <= 1:
         return jnp.zeros((n, n), dtype=work_dtype) * scale_factor
 
-    wxn = jnp.ones((n,), dtype=work_dtype) if w_x2n is None else w_x2n
-    wyn = jnp.ones((n,), dtype=work_dtype) if w_y2n is None else w_y2n
-    dx = jnp.zeros((n, n), dtype=work_dtype)
-    dy = jnp.zeros((n, n), dtype=work_dtype)
-    dx = dx.at[:, -2].add(wxn).at[:, -1].add(wxn + 1.0)
-    dy = dy.at[-2, :].add(wyn).at[-1, :].add(wyn + 1.0)
-    if n > 2:
-        wx2 = jnp.ones((n, n - 2), dtype=work_dtype) if w_x2 is None else w_x2
-        wy2 = jnp.ones((n - 2, n), dtype=work_dtype) if w_y2 is None else w_y2
-        dx = (
-            dx.at[:, :-2].add(wx2)
-            .at[:, 1:-1].add(4.0 * wx2)
-            .at[:, 2:].add(wx2)
-        )
-        dy = (
-            dy.at[:-2, :].add(wy2)
-            .at[1:-1, :].add(4.0 * wy2)
-            .at[2:, :].add(wy2)
-        )
-    return scale_factor * (dx + dy)
+    diag_1d = jnp.full((n,), 6.0, dtype=work_dtype).at[0].set(3.0).at[-1].set(3.0)
+    diag_0 = diag_1d[None, :] + diag_1d[:, None]
+    if scale_2d is not None:
+        d = scale_2d.astype(work_dtype)
+        diag_0 = d * (diag_0 * d)
+    return scale_factor * diag_0
 
 
 def reg_matvec_2d(
     s_2d: Array,
     reg_type: str,
-    weights: AdaptiveEdgeWeights | None,
+    scale_2d: Array | None,
     scale_factor: Array,
 ) -> Array:
     """Apply ``scale_factor * R`` to a 2D ``(n, n)`` array for any FD order."""
-    ew = _UNIFORM_EDGE_WEIGHTS if weights is None else weights
     if reg_type == "zero-order":
-        return scale_factor * (ew.w_x * s_2d if ew.w_x is not None else s_2d)
+        if scale_2d is None:
+            return scale_factor * s_2d
+        d = scale_2d.astype(jnp.result_type(s_2d, scale_2d))
+        return scale_factor * (d * (d * s_2d.astype(d.dtype)))
     if reg_type == "first-order":
-        return first_order_matvec(s_2d, scale_factor, ew.w_x, ew.w_y)
+        return first_order_matvec(s_2d, scale_factor, scale_2d)
     if reg_type == "second-order":
-        return second_order_matvec(
-            s_2d, scale_factor, ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n,
-        )
+        return second_order_matvec(s_2d, scale_factor, scale_2d)
     raise ValueError(f"Unsupported regularization type: {reg_type!r}")
 
 
 def reg_diag_2d(
     n: int,
     reg_type: str,
-    weights: AdaptiveEdgeWeights | None,
+    scale_2d: Array | None,
     scale_factor: Array,
     *,
     dtype=None,
 ) -> Array:
     """Return the exact 2D ``(n, n)`` diagonal of ``scale_factor * R``."""
-    ew = _UNIFORM_EDGE_WEIGHTS if weights is None else weights
     if reg_type == "zero-order":
-        work_dtype = (
-            jnp.asarray(scale_factor).dtype if dtype is None else dtype
-        )
-        return scale_factor * (
-            ew.w_x if ew.w_x is not None else jnp.ones((n, n), dtype=work_dtype)
-        )
+        if dtype is None:
+            work_dtype = (
+                scale_2d.dtype if scale_2d is not None else jnp.asarray(scale_factor).dtype
+            )
+        else:
+            work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else dtype
+        if scale_2d is None:
+            return scale_factor * jnp.ones((n, n), dtype=work_dtype)
+        d = scale_2d.astype(work_dtype)
+        return scale_factor * (d * d)
     if reg_type == "first-order":
-        return first_order_diag(n, scale_factor, ew.w_x, ew.w_y, dtype=dtype)
+        return first_order_diag(n, scale_factor, scale_2d, dtype=dtype)
     if reg_type == "second-order":
-        return second_order_diag(
-            n, scale_factor, ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n, dtype=dtype,
-        )
+        return second_order_diag(n, scale_factor, scale_2d, dtype=dtype)
     raise ValueError(f"Unsupported regularization type: {reg_type!r}")
 
 
 def make_1d_reg_factor_f64(n: int, reg_type: str) -> np.ndarray:
-    """Exact 1D finite-difference square-root factor ``L`` of shape ``(n, n)`` in float64.
+    """Exact symmetric 1D finite-difference square-root factor ``L`` in float64.
 
-    Satisfies ``kron(I, L.T @ L) + kron(L.T @ L, I) == R_unit`` for all
-    ``n >= 0``, including ``n <= 1`` where first- and second-order stencils
-    vanish identically (matching :func:`first_order_matvec`,
-    :func:`second_order_matvec`, and :func:`build_dense_reg_2d`).
+    Row dimensions satisfy ``n`` (zero-order), ``n + 1`` (first-order,
+    ``n >= 2``), and ``n + 2`` (second-order, ``n >= 2``) so that
+    ``T = L^T @ L`` has symmetric boundary anchoring and satisfies
+    ``kron(I, L^T @ L) + kron(L^T @ L, I) == Q0_sym``. For ``n <= 1``,
+    ``first-order`` and ``second-order`` return zero-valued ``(n, n)`` arrays.
     """
     n = int(n)
     if n < 0:
         raise ValueError(f"n must be non-negative, got {n}")
     if reg_type not in ("zero-order", "first-order", "second-order"):
         raise ValueError(f"Unsupported regularization type: {reg_type!r}")
-    L = np.zeros((n, n), dtype=np.float64)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
     if reg_type == "zero-order":
-        np.fill_diagonal(L, np.sqrt(0.5))
-    elif reg_type == "first-order":
-        if n >= 2:
-            for i in range(n - 1):
-                L[i, i] = -1.0
-                L[i, i + 1] = 1.0
-            L[n - 1, n - 1] = 1.0
-    else:  # second-order
-        if n >= 2:
-            for i in range(n - 2):
-                L[i, i] = 1.0
-                L[i, i + 1] = -2.0
-                L[i, i + 2] = 1.0
-            L[n - 2, n - 2] = -1.0
-            L[n - 2, n - 1] = 1.0
-            L[n - 1, n - 1] = 1.0
+        return np.eye(n, dtype=np.float64) * np.sqrt(0.5)
+    if n == 1:
+        return np.zeros((1, 1), dtype=np.float64)
+    if reg_type == "first-order":
+        L = np.zeros((n + 1, n), dtype=np.float64)
+        L[0, 0] = 1.0
+        idx = np.arange(n - 1)
+        L[idx + 1, idx] = -1.0
+        L[idx + 1, idx + 1] = 1.0
+        L[n, n - 1] = 1.0
+        return L
+    # second-order
+    L = np.zeros((n + 2, n), dtype=np.float64)
+    L[0, 0] = 1.0
+    L[1, 0] = -1.0
+    L[1, 1] = 1.0
+    if n > 2:
+        idx = np.arange(n - 2)
+        L[idx + 2, idx] = 1.0
+        L[idx + 2, idx + 1] = -2.0
+        L[idx + 2, idx + 2] = 1.0
+    L[n, n - 2] = -1.0
+    L[n, n - 1] = 1.0
+    L[n + 1, n - 1] = 1.0
     return L
 
 
 def build_dense_reg_2d(
     n: int,
     reg_type: str,
-    weights: AdaptiveEdgeWeights | None,
+    scale_2d: Array | None,
     scale_factor: Array,
     *,
     dtype=None,
 ) -> Array:
-    """Directly assemble symmetric PSD ``scale_factor * R`` of shape ``(n^2, n^2)``.
-
-    Avoids ``vmap(reg_matvec_2d)(eye)`` so XLA constant folding cannot alter
-    coarse-grid assembly between eager and JIT execution.
-    """
+    """Directly assemble symmetric PSD ``scale_factor * R`` of shape ``(n^2, n^2)``."""
     if reg_type not in ("zero-order", "first-order", "second-order"):
         raise ValueError(f"Unsupported regularization type: {reg_type!r}")
-    ew = _UNIFORM_EDGE_WEIGHTS if weights is None else weights
-    if reg_type == "zero-order":
-        weight_arrays = [ew.w_x] if ew.w_x is not None else []
-    elif reg_type == "first-order":
-        weight_arrays = [w for w in (ew.w_x, ew.w_y) if w is not None]
-    else:
-        weight_arrays = [w for w in (ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n) if w is not None]
     if dtype is None:
         work_dtype = (
-            jnp.result_type(*weight_arrays)
-            if weight_arrays
-            else jnp.asarray(scale_factor).dtype
+            scale_2d.dtype if scale_2d is not None else jnp.asarray(scale_factor).dtype
         )
     else:
-        work_dtype = jnp.result_type(dtype, *weight_arrays) if weight_arrays else dtype
+        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else dtype
 
     n2 = n * n
+    if n == 0:
+        return jnp.zeros((0, 0), dtype=work_dtype) * scale_factor
     if reg_type == "zero-order":
-        d = ew.w_x.ravel().astype(work_dtype) if ew.w_x is not None else jnp.ones((n2,), dtype=work_dtype)
-        return scale_factor * jnp.diag(d)
+        if scale_2d is None:
+            return scale_factor * jnp.eye(n2, dtype=work_dtype)
+        d = scale_2d.reshape(n2).astype(work_dtype)
+        return scale_factor * jnp.diag(d * d)
     if n <= 1:
         return jnp.zeros((n2, n2), dtype=work_dtype) * scale_factor
 
-    A = jnp.zeros((n, n, n, n), dtype=work_dtype)
-    idx_all = jnp.arange(n)
-
-    if reg_type == "first-order":
-        wx = jnp.ones((n, n - 1), dtype=work_dtype) if ew.w_x is None else ew.w_x.astype(work_dtype)
-        wy = jnp.ones((n - 1, n), dtype=work_dtype) if ew.w_y is None else ew.w_y.astype(work_dtype)
-        iy = idx_all[:, None]
-        ix = jnp.arange(n - 1)[None, :]
-        A = (
-            A.at[iy, ix, iy, ix].add(wx)
-            .at[iy, ix + 1, iy, ix + 1].add(wx)
-            .at[iy, ix, iy, ix + 1].add(-wx)
-            .at[iy, ix + 1, iy, ix].add(-wx)
-            .at[idx_all, n - 1, idx_all, n - 1].add(1.0)
-        )
-        iy2 = jnp.arange(n - 1)[:, None]
-        ix2 = idx_all[None, :]
-        A = (
-            A.at[iy2, ix2, iy2, ix2].add(wy)
-            .at[iy2 + 1, ix2, iy2 + 1, ix2].add(wy)
-            .at[iy2, ix2, iy2 + 1, ix2].add(-wy)
-            .at[iy2 + 1, ix2, iy2, ix2].add(-wy)
-            .at[n - 1, idx_all, n - 1, idx_all].add(1.0)
-        )
-        return scale_factor * A.reshape(n2, n2)
-
-    # second-order
-    wxn = jnp.ones((n,), dtype=work_dtype) if ew.w_x2n is None else ew.w_x2n.astype(work_dtype)
-    wyn = jnp.ones((n,), dtype=work_dtype) if ew.w_y2n is None else ew.w_y2n.astype(work_dtype)
-    A = (
-        A.at[idx_all, n - 2, idx_all, n - 2].add(wxn)
-        .at[idx_all, n - 1, idx_all, n - 1].add(wxn + 1.0)
-        .at[idx_all, n - 2, idx_all, n - 1].add(-wxn)
-        .at[idx_all, n - 1, idx_all, n - 2].add(-wxn)
-    )
-    A = (
-        A.at[n - 2, idx_all, n - 2, idx_all].add(wyn)
-        .at[n - 1, idx_all, n - 1, idx_all].add(wyn + 1.0)
-        .at[n - 2, idx_all, n - 1, idx_all].add(-wyn)
-        .at[n - 1, idx_all, n - 2, idx_all].add(-wyn)
-    )
-    if n > 2:
-        wx2 = jnp.ones((n, n - 2), dtype=work_dtype) if ew.w_x2 is None else ew.w_x2.astype(work_dtype)
-        wy2 = jnp.ones((n - 2, n), dtype=work_dtype) if ew.w_y2 is None else ew.w_y2.astype(work_dtype)
-        iy = idx_all[:, None]
-        ix = jnp.arange(n - 2)[None, :]
-        A = (
-            A.at[iy, ix, iy, ix].add(wx2)
-            .at[iy, ix + 1, iy, ix + 1].add(4.0 * wx2)
-            .at[iy, ix + 2, iy, ix + 2].add(wx2)
-            .at[iy, ix, iy, ix + 1].add(-2.0 * wx2)
-            .at[iy, ix + 1, iy, ix].add(-2.0 * wx2)
-            .at[iy, ix + 1, iy, ix + 2].add(-2.0 * wx2)
-            .at[iy, ix + 2, iy, ix + 1].add(-2.0 * wx2)
-            .at[iy, ix, iy, ix + 2].add(wx2)
-            .at[iy, ix + 2, iy, ix].add(wx2)
-        )
-        iy2 = jnp.arange(n - 2)[:, None]
-        ix2 = idx_all[None, :]
-        A = (
-            A.at[iy2, ix2, iy2, ix2].add(wy2)
-            .at[iy2 + 1, ix2, iy2 + 1, ix2].add(4.0 * wy2)
-            .at[iy2 + 2, ix2, iy2 + 2, ix2].add(wy2)
-            .at[iy2, ix2, iy2 + 1, ix2].add(-2.0 * wy2)
-            .at[iy2 + 1, ix2, iy2, ix2].add(-2.0 * wy2)
-            .at[iy2 + 1, ix2, iy2 + 2, ix2].add(-2.0 * wy2)
-            .at[iy2 + 2, ix2, iy2 + 1, ix2].add(-2.0 * wy2)
-            .at[iy2, ix2, iy2 + 2, ix2].add(wy2)
-            .at[iy2 + 2, ix2, iy2, ix2].add(wy2)
-        )
-    return scale_factor * A.reshape(n2, n2)
+    L = make_1d_reg_factor_f64(n, reg_type)
+    T = L.T @ L
+    eye = np.eye(n, dtype=np.float64)
+    Q0_np = np.kron(eye, T) + np.kron(T, eye)
+    Q0 = jnp.asarray(Q0_np, dtype=work_dtype)
+    if scale_2d is not None:
+        d = scale_2d.reshape(n2).astype(work_dtype)
+        Q0 = d[:, None] * Q0 * d[None, :]
+    R = scale_factor * Q0
+    return 0.5 * (R + R.T)
 
 
 __all__ = [

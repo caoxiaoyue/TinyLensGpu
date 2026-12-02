@@ -10,8 +10,10 @@ from jax import Array
 
 from TinyLensGpu.Inference.param_u import ParamU
 from TinyLensGpu.utils.inversion.regularization import (
+    VALID_ADAPTIVE_REG_ENVELOPES,
     VALID_REGULARIZATION_TYPES,
     VALID_REGULARIZATION_UNITS,
+    validate_adaptive_reg_envelope,
 )
 from TinyLensGpu.utils.lensing.mapping import (
     build_lens_mapping_matrix,
@@ -58,6 +60,7 @@ class PixelizedSourceModel(ck.Module):
         regularization_type: str = "second-order",
         regularization_units: str = "angular",
         adaptive_reg_rho: float | ParamU = 0.0,
+        adaptive_reg_envelope: str = "asinh",
         adaptive_reg_alpha: float | ParamU | None = None,
         adaptive_reg_floor: float | ParamU | None = None,
         interpolation: str = "bilinear",
@@ -74,6 +77,7 @@ class PixelizedSourceModel(ck.Module):
             raise ValueError(f"Unsupported regularization_type: {regularization_type}")
         if regularization_units not in VALID_REGULARIZATION_UNITS:
             raise ValueError(f"Unsupported regularization_units: {regularization_units!r}.")
+        adaptive_reg_envelope = validate_adaptive_reg_envelope(adaptive_reg_envelope)
 
         n_int = int(n)
         if n_int < 2:
@@ -86,6 +90,7 @@ class PixelizedSourceModel(ck.Module):
         object.__setattr__(self, "n", n_int)
         object.__setattr__(self, "regularization_type", regularization_type)
         object.__setattr__(self, "_regularization_units", regularization_units)
+        object.__setattr__(self, "_adaptive_reg_envelope", adaptive_reg_envelope)
         object.__setattr__(self, "is_pixelized_source", True)
         object.__setattr__(
             self, "_interpolation", validate_source_interpolation(interpolation)
@@ -112,6 +117,11 @@ class PixelizedSourceModel(ck.Module):
     def regularization_units(self) -> str:
         """Finite-difference units selected at construction."""
         return getattr(self, "_regularization_units", "angular")
+
+    @property
+    def adaptive_reg_envelope(self) -> str:
+        """Adaptive regularization envelope selected at construction."""
+        return getattr(self, "_adaptive_reg_envelope", "asinh")
 
     @staticmethod
     def _validate_adaptive_reg_rho(adaptive_reg_rho: float | ParamU) -> None:

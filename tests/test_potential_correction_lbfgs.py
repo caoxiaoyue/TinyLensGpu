@@ -47,7 +47,7 @@ def _prior(renderer, scale, strengths):
     lookup = {tuple(node): index for index, node in enumerate(nodes)}
     matrix = np.diag(
         np.r_[
-            strengths.lambda_source * scale,
+            strengths.lambda_source * (scale ** 2),
             np.full(len(nodes), strengths.lambda_amplitude),
         ]
     )
@@ -291,12 +291,12 @@ def test_candidates_restart_and_use_the_supplied_amplitude_strength(
         np.testing.assert_allclose(result.prior_logdet, prior_logdet)
         np.testing.assert_allclose(
             result.log_evidence,
-            -result.objective
+            -float(result.objective)
             - 0.5
             * (
                 posterior_logdet
                 - prior_logdet
-                + result.noise_logdet
+                + float(result.noise_logdet)
                 + noise.size * np.log(2 * np.pi)
             ),
             atol=1e-7,

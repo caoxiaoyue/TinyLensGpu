@@ -80,6 +80,20 @@ def _reference_projection(image, mask, reference, psf, dpix, nsub, bbox, n, shif
     return brightness, coverage, design
 
 
+def _expected_scale(brightness, rho, envelope="asinh"):
+    u = np.asarray(brightness, dtype=np.float64)
+    rho_val = max(float(rho), 0.0)
+    if envelope == "asinh":
+        omega = 0.08
+        u_eff = np.arcsinh(u / omega) / np.arcsinh(1.0 / omega)
+        scale = np.exp(0.5 * rho_val * (1.0 - u_eff))
+    elif envelope == "pow1":
+        scale = 1.0 / (u + (1.0 - u) * np.exp(-0.5 * rho_val))
+    else:
+        raise ValueError(f"Unsupported envelope: {envelope!r}")
+    return np.ones_like(scale) if abs(rho_val) < 1.0e-10 else scale
+
+
 def _fixture():
     image = np.linspace(0.3, 2, 16).reshape(4, 4)
     noise = np.linspace(0.1, 0.2, 16).reshape(4, 4)
@@ -128,9 +142,9 @@ def test_masked_adapt_image_matches_independent_inversion(interpolation):
     assert np.any(coverage == 0)
     if hermite:
         assert np.min(design) < -0.02
-    scale = np.exp(rho * (1 - brightness))
+    scale = _expected_scale(brightness, rho)
     whitened = design / noise[~mask, None]
-    prior = 0.7 * np.diag(scale)
+    prior = 0.7 * np.diag(scale ** 2)
     curvature = whitened.T @ whitened + prior
     source = np.linalg.solve(curvature, whitened.T @ (image[~mask] / noise[~mask]))
     predicted = design @ source
@@ -221,7 +235,7 @@ def test_dark_adapt_image_uses_finite_faint_node_scale(model_type, reference_val
     _, diagnostics = model.evaluate_with_diagnostics()
 
     assert diagnostics.valid
-    np.testing.assert_allclose(diagnostics.regularization_scale, np.exp(rho), rtol=1e-6)
+    np.testing.assert_allclose(diagnostics.regularization_scale, np.exp(0.5 * rho), rtol=1e-6)
 
 
 @pytest.mark.unit
@@ -251,7 +265,7 @@ def test_bilinear_adapt_image_discards_weak_nonzero_coverage():
                 assert diagnostics.valid
                 np.testing.assert_allclose(
                     diagnostics.regularization_scale.ravel(),
-                    np.exp(rho * (1 - brightness)), rtol=1e-9,
+                    _expected_scale(brightness, rho), rtol=1e-9,
                 )
 
 
@@ -298,7 +312,7 @@ def test_adapt_image_updates_registered_dependencies_across_batches(model_type, 
                 image, mask, reference, psf, 0.2, 2, bbox, 5, (current_x, shift_y),
                 interpolation,
             )
-            expected_scale = np.exp(current_rho * (1 - brightness))
+            expected_scale = _expected_scale(brightness, current_rho)
             _, diagnostics = model.evaluate_with_diagnostics(proposal)
             assert diagnostics.valid
             np.testing.assert_allclose(
@@ -336,7 +350,7 @@ def test_hermite_conditional_prior_derivative(column, shifts):
         )
         if column == 1:
             assert 0 < coverage[node] < 1e-4
-        return 0.5 * 0.7 * np.exp(rho * (1 - brightness[node]))
+        return 0.5 * 0.7 * (_expected_scale(brightness[node : node + 1], rho)[0] ** 2)
 
     with jax.experimental.enable_x64():
         shift_x = ParamU("shift_x", shifts[0])
@@ -390,23 +404,61 @@ def test_dense_invalid_exact_evidence_preserves_reconstruction_and_rejects_gradi
                 min_log_like=-1.0e4,
             ),
         )
-        # The Float32 prior loses its small boundary eigenvalue before scaling,
-        # while the design keeps the posterior curvature invertible.
+        # In z = D s coordinates, Float32 cached uniform Q0_sym remains valid at rho = 40.0.
         values = {"log_lambda_reg": -40.0, "adaptive_reg_rho": 40.0}
         point = jnp.asarray([values[parameter.name] for parameter in model.get_dynamic_params()])
         result, diagnostics = model.evaluate_with_diagnostics(point, include_components=True)
         score, gradient = jax.jit(jax.value_and_grad(model))(point)
+        assert diagnostics.valid and diagnostics.evidence_valid
+        assert np.isfinite(score) and np.all(np.isfinite(gradient))
 
-        assert len(result) == 6
-        assert diagnostics.valid and diagnostics.position.penalty < 0.0
-        assert np.isfinite(result.source_pixels).all() and np.any(result.model_image != 0.0)
-        assert diagnostics.evidence_logdet == "exact"
-        assert diagnostics.evidence_valid is False
-        assert "nonfinite" in diagnostics.evidence_invalid_reason
-        assert score == result.log_evidence == -1e10
-        assert np.isnan(gradient).all()
-        np.testing.assert_allclose(model.forward_model(point), result.model_image, atol=1e-6)
-        np.testing.assert_array_equal(diagnostics.source_image, result.model_image)
+        # Overflowed scale (exp(100) = inf in float32) must be rejected cleanly with NaN grads.
+        overflow_values = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 200.0}
+        overflow_point = jnp.asarray(
+            [overflow_values[parameter.name] for parameter in model.get_dynamic_params()]
+        )
+        ov_res, ov_diag = model.evaluate_with_diagnostics(overflow_point, include_components=True)
+        ov_score, ov_grad = jax.jit(jax.value_and_grad(model))(overflow_point)
+        assert ov_diag.valid is False and ov_diag.evidence_valid is False
+        assert "nonfinite" in ov_diag.invalid_reason
+        expected_ov_penalty = float(jnp.asarray(-1.0e10, dtype=jnp.float32) + ov_diag.position.penalty)
+        assert ov_score == ov_res.log_evidence == expected_ov_penalty
+        assert np.isnan(ov_grad).all()
+
+        # Exact evidence failure with finite scale preserves valid reconstruction.
+        import TinyLensGpu.ObservationModel.LensImage.pixelized_image_model as dense_mod
+
+        uncached_model = PixelizedImageProbModel(
+            data, np.full_like(data, 0.1), np.ones((1, 1), dtype=np.float32), 0.2,
+            PhysicalModel(source_light=[source]), fixed_source_bbox=None,
+            adapt_image=np.zeros_like(data),
+            position_likelihood=dict(
+                positions=[[-0.2, 0.0], [0.2, 0.0]], threshold_arcsec=0.1,
+                min_log_like=-1.0e4,
+            ),
+        )
+        orig_slogdet = dense_mod.jnp.linalg.slogdet
+        try:
+            dense_mod.jnp.linalg.slogdet = lambda m: (
+                jnp.asarray(1.0, dtype=m.dtype),
+                jnp.asarray(-jnp.inf, dtype=m.dtype),
+            )
+            result, diagnostics = uncached_model.evaluate_with_diagnostics(
+                point, include_components=True,
+            )
+            score, gradient = jax.value_and_grad(uncached_model)(point)
+            assert len(result) == 6
+            assert diagnostics.valid and diagnostics.position.penalty < 0.0
+            assert np.isfinite(result.source_pixels).all() and np.any(result.model_image != 0.0)
+            assert diagnostics.evidence_logdet == "exact"
+            assert diagnostics.evidence_valid is False
+            assert "nonfinite" in diagnostics.evidence_invalid_reason
+            assert score == result.log_evidence == -1e10
+            assert np.isnan(gradient).all()
+            np.testing.assert_allclose(uncached_model.forward_model(point), result.model_image, atol=1e-6)
+            np.testing.assert_array_equal(diagnostics.source_image, result.model_image)
+        finally:
+            dense_mod.jnp.linalg.slogdet = orig_slogdet
 
         valid_point = model.get_values("flat")
         _, diagnostics = model.evaluate_with_diagnostics(valid_point)
@@ -454,11 +506,11 @@ def test_adapt_image_uses_mixed_fit_precision(model_type):
         brightness, _, design = _reference_projection(
             image, mask, reference, psf, 0.2, 2, bbox, 5, shift, "cubic_hermite",
         )
-        scale = np.exp(rho * (1 - brightness))
+        scale = _expected_scale(brightness, rho)
         sigma = noise[~mask].astype(np.float64)
         whitened = design / sigma[:, None]
         expected = np.linalg.solve(
-            whitened.T @ whitened + 0.7 * np.diag(scale),
+            whitened.T @ whitened + 0.7 * np.diag(scale ** 2),
             whitened.T @ (image[~mask] / sigma),
         )
         model = _model(

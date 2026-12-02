@@ -55,9 +55,10 @@ def test_reconstruction_keeps_explicit_double_precision_source_geometry(backend)
         np.testing.assert_array_equal(model.infer_source_bbox(), np.asarray(bbox))
         assert result.source_pixels.dtype == result.model_image.dtype == jnp.float64
         assert np.isfinite(result.log_evidence)
-        # Independent Gaussian reference using the specified curvature rows,
-        # including the existing first-/zero-order source-boundary fallback.
-        difference = np.array([[1.0, -2.0, 1.0], [0.0, -1.0, 1.0], [0.0, 0.0, 1.0]])
+        from TinyLensGpu.utils.inversion._reg_stencils import make_1d_reg_factor_f64
+
+        # Independent Gaussian reference using the symmetric 2nd-order factor.
+        difference = make_1d_reg_factor_f64(3, "second-order")
         dx = float(bbox[1] - bbox[0]) / 2.0
         horizontal = np.kron(np.eye(3), difference)
         vertical = np.kron(difference, np.eye(3))

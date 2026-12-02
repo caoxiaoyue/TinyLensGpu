@@ -413,12 +413,18 @@ def test_source_prior_and_fit_precision_preserve_process_defaults(
 
     design, prior = _independent_design_and_prior(renderer, 1.3, 0.3, 0.4)
     if source_regularization != "zero-order":
-        # Existing 2x2 source-prior boundary behavior, as a worked literal:
-        # four adjacent differences and the last row/column amplitude terms.
-        source_precision = np.array(
-            [[2, -1, -1, 0], [-1, 3, 0, -1], [-1, 0, 3, -1], [0, -1, -1, 4]]
-        )
-        order = 2 if source_regularization == "first-order" else 4
+        # Symmetric 2x2 source-prior boundary behavior as worked literals:
+        # T_1st = [[2, -1], [-1, 2]] and T_2nd = [[3, -2], [-2, 3]].
+        if source_regularization == "first-order":
+            source_precision = np.array(
+                [[4, -1, -1, 0], [-1, 4, 0, -1], [-1, 0, 4, -1], [0, -1, -1, 4]]
+            )
+            order = 2
+        else:
+            source_precision = np.array(
+                [[6, -2, -2, 0], [-2, 6, 0, -2], [-2, 0, 6, -2], [0, -2, -2, 6]]
+            )
+            order = 4
         prior[:4, :4] = 1.3 * source_precision / 0.6**order
     expected = np.linalg.solve(
         design.T @ (design / noise.ravel()[:, None] ** 2) + prior,
