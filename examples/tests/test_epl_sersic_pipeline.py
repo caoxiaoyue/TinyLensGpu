@@ -1,0 +1,155 @@
+"""Example-level checks for the joint EPL/Sersic mock and pipeline."""
+
+import gzip
+import importlib
+import importlib.util
+import pickle
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from TinyLensGpu.Inference import StagePosterior
+from TinyLensGpu.Inference.build_prior import extract_prior_specs
+
+
+@pytest.fixture(scope="module")
+def modules(examples_dir):
+    folder = examples_dir / "pix_src_demo_operator" / "simple" / "pix_src_epl_sh_lens_light"
+    sys.path.insert(0, str(folder))
+    try:
+        utils = importlib.import_module("epl_lens_light_utils")
+        spec = importlib.util.spec_from_file_location("epl_sersic_pipeline", folder / "fit_lens_src_pos_like_pipe.py")
+        pipeline = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pipeline)
+        yield utils, pipeline
+    finally:
+        sys.path.remove(str(folder))
+
+
+@pytest.fixture
+def stage_a():
+    names = [
+        "theta_E", "e1_mass", "e2_mass", "center_x_mass", "center_y_mass",
+        "gamma1", "gamma2", "center_x_src", "center_y_src",
+        "R_sersic_lens", "n_sersic_lens", "e1_lens", "e2_lens",
+        "center_x_lens", "center_y_lens",
+    ]
+    center = np.array([1.1, 0.12, -0.08, 0.03, -0.04, 0.07, -0.05, 0.16, 0.11,
+                       1.3, 3.4, 0.18, -0.12, 0.05, -0.03])
+    delta = np.array([0.01, 0.06, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01,
+                      0.03, 0.08, 0.03, 0.03, 0.01, 0.01])
+    return StagePosterior(
+        np.stack([center - delta, center, center + delta]), np.array([0.2, 0.6, 0.2]), names,
+    )
+
+
+@pytest.fixture
+def data():
+    image = np.zeros((16, 16), dtype=np.float32)
+    return image, np.ones_like(image), np.ones((1, 1), dtype=np.float32), np.zeros_like(image, dtype=bool)
+
+
+def test_snr_seed_is_an_annulus_inside_data_mask_and_ignores_islands(modules):
+    utils, _ = modules
+    coords = (np.arange(41) - 20) * 0.1
+    x, y = np.meshgrid(coords, coords)
+    radius = np.hypot(x, y)
+    data_mask = radius > 1.8
+    signal = np.where((radius > 0.7) & (radius < 1.0), 5.0, 0.0)
+    signal[20, 37] = 20.0
+    seed_mask, bounds = utils.annular_source_seed(signal, np.ones_like(signal), data_mask, dpix=0.1)
+    assert seed_mask[20, 20]
+    assert not seed_mask[20, 28]
+    assert seed_mask[20, 37]
+    assert np.all(seed_mask[data_mask])
+    assert 0.4 < bounds[0] < 0.7
+    assert 1.0 < bounds[1] < 1.4
+    with pytest.raises(ValueError, match="No arc seed"):
+        utils.annular_source_seed(np.zeros_like(signal), np.ones_like(signal), data_mask, dpix=0.1)
+
+
+def test_stage_a_builds_a_joint_nnls_model(modules, data):
+    from TinyLensGpu.PhysicalModel import SIE, SersicEllipse, Shear
+
+    utils, _ = modules
+    model = utils.build_stage_a(*data)
+    assert isinstance(model.phys_model.lens_mass[0], SIE)
+    assert isinstance(model.phys_model.lens_mass[1], Shear)
+    assert len(model.phys_model.source_light) == 12
+    assert isinstance(model.phys_model.lens_light[0], SersicEllipse)
+    assert model.sim_obj.solver_type == "nnls"
+    assert model.use_linear
+    assert float(model.phys_model.lens_light[0].Ie.value) == 1.0
+    assert not model.phys_model.lens_light[0].Ie.dynamic
+    assert all(not component.flux.dynamic for component in model.phys_model.source_light)
+    specs = {spec.name: spec for spec in extract_prior_specs(model)}
+    assert len(specs) == 17
+    assert all(spec.prior_type == "uniform" for spec in specs.values())
+
+
+def test_stage_b_transfers_sersic_and_mass_but_not_linear_amplitudes(modules, stage_a, data):
+    utils, _ = modules
+    image, noise, psf, mask = data
+    positions = [[-0.9, -0.4], [0.8, 0.7]]
+    model, source, position_like = utils.build_joint(
+        image, noise, psf, mask, mask, positions, stage=stage_a,
+    )
+    specs = {spec.name: spec for spec in extract_prior_specs(model)}
+    assert model.solver_type == "pcg"
+    assert source.n == 40
+    assert specs["gamma"].prior_type == "uniform"
+    assert specs["gamma"].settings == (1.2, 2.8)
+    for name, attr, low, high in utils.SERSIC_PARAMS:
+        spec = specs[name]
+        assert spec.prior_type == "truncated_gaussian"
+        assert spec.limits == (low, high)
+        np.testing.assert_allclose(spec.settings, stage_a.conservative_sigma(name, "Sersic", attr))
+    assert specs["theta_E"].prior_type == "gaussian"
+    np.testing.assert_allclose(specs["theta_E"].settings, stage_a.conservative_sigma("theta_E", "EPL", "theta_E"))
+    assert "Ie" not in specs
+    assert float(model.phys_model.lens_light[0].Ie.value) == 1.0
+    assert position_like["positions"] == positions
+
+
+def test_two_stage_seed_uses_only_fitted_lens_light_residual(modules, stage_a, data, tmp_path, monkeypatch):
+    _, pipeline = modules
+    image, noise, psf, data_mask = data
+    image = np.full_like(image, 5.0)
+    lens = np.full_like(image, 2.0)
+    source_a = np.full_like(image, 1.0)
+    seed_mask = np.zeros_like(data_mask)
+    seed_mask[:3, :] = True
+    stage_b = StagePosterior(np.array([[2.1], [2.3], [2.5]]), np.array([0.2, 0.6, 0.2]), ["gamma"])
+    monkeypatch.setattr(pipeline, "read_data", lambda path: (image, noise, psf, data_mask))
+    monkeypatch.setattr(pipeline, "new_output_dir", lambda name: tmp_path)
+    monkeypatch.setattr(pipeline, "build_stage_a", lambda *args: object())
+    monkeypatch.setattr(pipeline, "stage_a_components", lambda *args: (source_a, lens, np.array([1.0])))
+    monkeypatch.setattr(pipeline, "save_stage_a_mask_preview", lambda *args: None)
+    monkeypatch.setattr(pipeline, "stage_a_positions", lambda stage: np.array([[-1.0, 0.0], [1.0, 0.0]]))
+    monkeypatch.setattr(pipeline, "plot_joint", lambda *args: {"chi2_per_data": 1.0})
+    monkeypatch.setattr(pipeline, "plot_model_results", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("no plot")))
+
+    def make_seed(residual, actual_noise, actual_mask):
+        np.testing.assert_allclose(residual, image - lens)
+        np.testing.assert_array_equal(actual_mask, data_mask)
+        return seed_mask, (0.4, 1.7)
+
+    def make_joint(actual_image, actual_noise, actual_psf, actual_mask, actual_seed, positions, *, stage):
+        np.testing.assert_array_equal(actual_image, image)
+        np.testing.assert_array_equal(actual_seed, seed_mask)
+        assert stage is stage_a
+        return object(), SimpleNamespace(n=40, interpolation="bilinear"), {"positions": positions.tolist()}
+
+    def run_sampler(model, config, *, tag, sampler_factory):
+        return stage_a if tag == "stage-A" else stage_b
+
+    monkeypatch.setattr(pipeline, "annular_source_seed", make_seed)
+    monkeypatch.setattr(pipeline, "build_joint", make_joint)
+    monkeypatch.setattr(pipeline, "run_sampling", run_sampler)
+    pipeline.main(data_dir=tmp_path)
+    with gzip.open(tmp_path / "stage_b.pkl.gz", "rb") as stream:
+        payload = pickle.load(stream)
+    assert payload["extra"]["position_origin"] == "stage_a_posterior_medians"
+    assert payload["extra"]["source_seed_origin"] == "stage_a_lens_light_residual_snr"

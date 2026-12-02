@@ -53,7 +53,7 @@ import caskade as ck
 # ------------------------------------------------------------------ #
 # True parameters (must match sim_data.py)
 # ------------------------------------------------------------------ #
-EPL_TRUE = dict(theta_E=1.0, gamma=2.2, e1=0.1, e2=0.0, center_x=0.0, center_y=0.0)
+EPL_TRUE = dict(theta_E=1.0, gamma=2.3, e1=0.1, e2=0.0, center_x=0.0, center_y=0.0)
 SHEAR_TRUE = dict(gamma1=0.05, gamma2=0.05)
 SRC_TRUE = dict(center_x=0.1, center_y=0.1)
 DPIX     = 0.05
@@ -111,9 +111,9 @@ epl = EPL(
     theta_E=ParamU("theta_E", EPL_TRUE["theta_E"],
                    prior_type="gaussian", prior_settings=[EPL_TRUE["theta_E"], 0.1],
                    limits=[0.3, 3.0]),
-    gamma=ParamU("gamma", EPL_TRUE["gamma"],
-                 prior_type="gaussian", prior_settings=[EPL_TRUE["gamma"], 0.1],
-                 limits=[1.5, 3.0]),
+    gamma=ParamU("gamma", 2.0,
+                 prior_type="uniform", prior_settings=[1.2, 2.8],
+                 limits=[1.2, 2.8]),
     e1=ParamU("e1", EPL_TRUE["e1"],
               prior_type="gaussian", prior_settings=[EPL_TRUE["e1"], 0.1],
               limits=[-0.9, 0.9]),
