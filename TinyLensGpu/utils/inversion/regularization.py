@@ -292,13 +292,18 @@ class FiniteDifferenceRegularization:
             return None
         return scale.reshape(self.n, self.n)
 
-    def matrix(self, xmin, xmax, ymin, ymax, *, scale: "jax.Array | None" = None) -> "jax.Array":
+    def matrix(
+        self, xmin, xmax, ymin, ymax, *, scale: "jax.Array | None" = None, dtype=None,
+    ) -> "jax.Array":
         """Return the precision matrix ``scale_factor * D * Q0_sym * D``."""
         scale = self._check_scale(scale)
-        dtype = jnp.result_type(
-            xmin, xmax, ymin, ymax, jnp.float32,
-            *((scale,) if scale is not None else ()),
-        )
+        if dtype is None:
+            dtype = jnp.result_type(
+                xmin, xmax, ymin, ymax, jnp.float32,
+                *((scale,) if scale is not None else ()),
+            )
+        else:
+            dtype = jnp.dtype(dtype)
         if self.regularization_type == "zero-order":
             if scale is None:
                 return jnp.eye(self.n_pixels, dtype=dtype)

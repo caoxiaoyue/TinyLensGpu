@@ -280,12 +280,12 @@ def test_prepared_replace_compatibility_with_adaptive_lazy_slq_prior():
     assert isinstance(model._prepared.slq_prior_diagonal, SecondOrderPriorState)
     val_cached = float(model(theta))
 
-    # Clearing cached regularization on an adaptive model must disable the fixed prior cache.
+    # Clearing regularization/mapping preserves static uniform SLQ prior cache.
     model._prepared = model._prepared._replace(
         regularization=None, mapping=None, projected_brightness=None,
     )
-    assert model._prepared.slq_prior_diagonal is None
-    assert model._get_slq_prior_state() is None
+    assert isinstance(model._prepared.slq_prior_diagonal, SecondOrderPriorState)
+    assert model._get_slq_prior_state() is not None
     val_dynamic = float(model(theta))
     np.testing.assert_allclose(val_dynamic, val_cached, rtol=1e-4, atol=1e-3)
 
@@ -494,7 +494,7 @@ def test_coarse_low_skip_supports_all_operator_solvers(monkeypatch, solver_type)
 
 @pytest.mark.unit
 def test_operator_deduplicates_curvature_operator_and_reuses_reg_edge_weights(monkeypatch):
-    """P2.2: single build_source_curvature_operator per evaluate and exact _reg_matvec reuse."""
+    """P2.2: single build_source_curvature_operator per evaluate without calling matvec_free."""
     model = _build_second_order_operator(n=7, adaptive_rho=1.5)
     theta = jnp.asarray([-3.0], dtype=jnp.float32)
 
@@ -506,7 +506,7 @@ def test_operator_deduplicates_curvature_operator_and_reuses_reg_edge_weights(mo
         return orig_build_curv(*args, **kwargs)
 
     def forbid_matvec_free(*args, **kwargs):
-        raise AssertionError("matvec_free must not be called when reusing reg_data.edge_weights")
+        raise AssertionError("matvec_free must not be called when reusing uniform reg_matvec")
 
     monkeypatch.setattr(model.sim_obj, "build_source_curvature_operator", spy_build_curv)
     monkeypatch.setattr(model.reg_builder, "matvec_free", forbid_matvec_free)
@@ -521,7 +521,7 @@ def test_operator_deduplicates_curvature_operator_and_reuses_reg_edge_weights(mo
 @pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
 @pytest.mark.parametrize("adaptive_rho", [0.0, 1.8])
 def test_reg_matvec_matches_matvec_free_across_orders_and_adaptation(reg_type, adaptive_rho):
-    """P2.2: _reg_matvec reusing reg_data.edge_weights matches reg_builder.matvec_free exactly."""
+    """P2.2: _reg_matvec and _uniform_reg_matvec match reg_builder.matvec_free exactly."""
     image, noise, reference, mask, psf = _fixture()
     bbox = tuple(np.float64(v) for v in (-0.49, 0.49, -0.49, 0.49))
     with jax.experimental.enable_x64(True):
@@ -546,12 +546,21 @@ def test_reg_matvec_matches_matvec_free_across_orders_and_adaptation(reg_type, a
             fixed_source_bbox=bbox,
             **adapt_kw,
         )
-        reg_data = model._prepared.regularization[0]
+        base_reg = model._prepared.regularization[0]
+        scale = model._get_reg_scale()
+        from TinyLensGpu.utils.inversion.regularization import RegData
+
+        reg_data = RegData(scale, base_reg.scale_factor, None if scale is None else 1.0 / scale)
         rng = np.random.default_rng(17)
         s = jnp.asarray(rng.standard_normal(49), dtype=jnp.float64)
         actual = model._reg_matvec(s, reg_data)
-        expected = model.reg_builder.matvec_free(s, *bbox, scale=reg_data.scale)
+        expected = model.reg_builder.matvec_free(s, *bbox, scale=scale)
         np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-12, atol=1e-12)
+        if scale is not None:
+            z = scale * s
+            actual_u = model._uniform_reg_matvec(z, reg_data)
+            expected_u = model.reg_builder.matvec_free(z, *bbox, scale=None)
+            np.testing.assert_allclose(np.asarray(actual_u), np.asarray(expected_u), rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.unit
@@ -676,3 +685,50 @@ def test_forward_simulation_imports_before_observation_model_without_cycle():
         env=env,
     )
     assert proc.returncode == 0, f"Circular import detected:\n{proc.stderr}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+def test_evidence_floor_rejects_overflowed_scale_never_pruning_to_zero_grad(envelope):
+    """Overflowed adaptive scale under evidence_floor returns -1e10 penalty and NaN gradients."""
+    image, noise, reference, mask, psf = _fixture()
+    bbox = (-0.49, 0.49, -0.49, 0.49)
+    rho = ParamU("adaptive_reg_rho", 2.0)
+    rho.to_dynamic()
+    log_lam = ParamU("log_lambda_reg", -3.0)
+    log_lam.to_dynamic()
+    source = PixelizedSourceModel(
+        n=7,
+        log_lambda_reg=log_lam,
+        regularization_type="second-order",
+        adaptive_reg_rho=rho,
+        adaptive_reg_envelope=envelope,
+    )
+    phys = PhysicalModel(
+        lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
+        source_light=[source],
+    )
+    model = PixelizedImageProbModelOperator(
+        image.astype(np.float32),
+        noise.astype(np.float32),
+        psf.astype(np.float32),
+        0.2,
+        phys,
+        mask=mask,
+        fixed_source_bbox=bbox,
+        adapt_image=reference.astype(np.float32),
+        evidence_logdet="slq",
+    )
+    names = [p.name for p in model.get_dynamic_params()]
+    good_map = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 2.0}
+    good = jnp.asarray([good_map[name] for name in names], dtype=jnp.float32)
+    ref_val = float(model(good))
+    floor = ref_val - 5.0
+    ov_map = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 200.0}
+    ov = jnp.asarray([ov_map[name] for name in names], dtype=jnp.float32)
+
+    res = jax.jit(lambda th: model.evaluate(th, evidence_floor=floor))(ov)
+    val, grad = jax.jit(jax.value_and_grad(lambda th: model(th, evidence_floor=floor)))(ov)
+    assert not bool(res.solver_info.converged)
+    assert float(val) == -1.0e10
+    assert bool(jnp.all(jnp.isnan(grad)))

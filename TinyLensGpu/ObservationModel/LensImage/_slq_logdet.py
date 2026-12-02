@@ -39,6 +39,7 @@ import jax.scipy.linalg as jsl
 import numpy as np
 from jax import Array, lax
 
+from TinyLensGpu.utils.inversion.regularization import RegData
 from ._jax_dispatch import (
     batched_cond,
     batched_switch,
@@ -46,6 +47,7 @@ from ._jax_dispatch import (
     proposal_cond,
     proposal_switch,
 )
+from ._pixelized_regularization import safe_inv_scale
 from ._slq_block_factors import (
     CR_2ND_ORDER_PRIOR_COARSE_MAX_TOL,
     CR_2ND_ORDER_PRIOR_ENERGY_MAX_TOL,
@@ -102,21 +104,9 @@ class SecondOrderPriorState(NamedTuple):
     bqr_inv_factor: tuple | None = None
 
 
-def _call_try_second_order_cr(d_hat, scale_2d, edge_weights=None):
-    if edge_weights is None:
-        return try_second_order_cr(d_hat, scale_2d)
-    return try_second_order_cr(d_hat, scale_2d, edge_weights)
-
-
-def _call_factor_2nd_order_bqr(d_hat, scale_2d, edge_weights=None):
-    if edge_weights is None:
-        return factor_2nd_order_bqr(d_hat, scale_2d)
-    return factor_2nd_order_bqr(d_hat, scale_2d, edge_weights=edge_weights)
-
-
-@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
-def _checked_second_order_cr_impl(d_hat, scale_2d, edge_weights, strict_prior: bool):
-    factors = _call_try_second_order_cr(d_hat, scale_2d, edge_weights)
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
+def _checked_second_order_cr_impl(d_hat, strict_prior: bool):
+    factors = try_second_order_cr(d_hat)
     levels, last_inv, diagonals = factors
     all_finite = functools.reduce(
         jnp.logical_and,
@@ -129,30 +119,26 @@ def _checked_second_order_cr_impl(d_hat, scale_2d, edge_weights, strict_prior: b
             last_inv,
             diagonals,
             d_hat,
-            scale_2d,
-            edge_weights=edge_weights,
             mean_tol=CR_2ND_ORDER_PRIOR_ENERGY_MEAN_TOL,
             max_tol=CR_2ND_ORDER_PRIOR_ENERGY_MAX_TOL,
             coarse_tol=CR_2ND_ORDER_PRIOR_COARSE_MAX_TOL,
         )
     else:
-        accurate = second_order_cr_accuracy_ok(
-            levels, last_inv, diagonals, d_hat, scale_2d, edge_weights=edge_weights,
-        )
+        accurate = second_order_cr_accuracy_ok(levels, last_inv, diagonals, d_hat)
     ok = all_finite & jnp.all(diagonals > 0) & accurate
     # The unused factor must not inject NaNs into the QR path's pullback.
     safe = jax.tree.map(lambda x: jnp.where(ok, x, jnp.zeros_like(x)), factors)
     return ok, safe
 
 
-def _checked_second_order_cr_fwd(d_hat, scale_2d, edge_weights, strict_prior: bool):
-    result = _checked_second_order_cr_impl(d_hat, scale_2d, edge_weights, strict_prior)
-    return result, (d_hat, scale_2d, edge_weights, result[0])
+def _checked_second_order_cr_fwd(d_hat, strict_prior: bool):
+    result = _checked_second_order_cr_impl(d_hat, strict_prior)
+    return result, (d_hat, result[0])
 
 
 def _checked_second_order_cr_bwd(strict_prior: bool, saved, cotangents):
     del strict_prior
-    d_hat, scale_2d, edge_weights, ok = saved
+    d_hat, ok = saved
     g_factors = cotangents[1]
     g_leaves = [g for g in jax.tree.leaves(g_factors) if is_inexact_leaf(g)]
     has_cotangent = functools.reduce(
@@ -162,14 +148,14 @@ def _checked_second_order_cr_bwd(strict_prior: bool, saved, cotangents):
     )
 
     def valid(inputs):
-        d, scale, ew, g = inputs
-        return jax.vjp(_call_try_second_order_cr, d, scale, ew)[1](g)
+        d, g = inputs
+        return jax.vjp(try_second_order_cr, d)[1](g)
 
     return batched_cond(
         ok & has_cotangent,
         valid,
-        lambda xs: jax.tree.map(jnp.zeros_like, xs[:3]),
-        (d_hat, scale_2d, edge_weights, g_factors),
+        lambda xs: (jnp.zeros_like(xs[0]),),
+        (d_hat, g_factors),
     )
 
 
@@ -178,63 +164,37 @@ _checked_second_order_cr_impl.defvjp(
 )
 
 
-def _checked_second_order_cr(d_hat, scale_2d, edge_weights=None, *, strict_prior: bool = False):
-    return _checked_second_order_cr_impl(d_hat, scale_2d, edge_weights, strict_prior)
+def _checked_second_order_cr(d_hat, *, strict_prior: bool = False):
+    return _checked_second_order_cr_impl(d_hat, strict_prior)
 
 
 @jax.custom_vjp
-def _run_checked_second_order_cr_impl(
-    can_run: Array,
-    d_hat: Array,
-    scale_2d: Array | None,
-    edge_weights,
-):
+def _run_checked_second_order_cr_impl(can_run: Array, d_hat: Array):
     can_run = jnp.asarray(can_run, dtype=jnp.bool_)
     safe_d = jnp.where(can_run, d_hat, jnp.zeros_like(d_hat))
-    safe_scale = (
-        None if scale_2d is None
-        else jnp.where(can_run, scale_2d, jnp.ones_like(scale_2d))
-    )
-    safe_ew = (
-        None if edge_weights is None
-        else jax.tree.map(lambda w: jnp.where(can_run, w, jnp.ones_like(w)), edge_weights)
-    )
     return batched_cond(
         can_run,
-        lambda xs: _checked_second_order_cr_impl(xs[0], xs[1], xs[2], False),
+        lambda d: _checked_second_order_cr_impl(d, False),
         lambda _: (jnp.asarray(False), cr_factor_zeros(d_hat.shape[0], d_hat.dtype)),
-        (safe_d, safe_scale, safe_ew),
+        safe_d,
     )
 
 
-def _run_checked_second_order_cr_fwd(
-    can_run: Array,
-    d_hat: Array,
-    scale_2d: Array | None,
-    edge_weights,
-):
+def _run_checked_second_order_cr_fwd(can_run: Array, d_hat: Array):
     can_run = jnp.asarray(can_run, dtype=jnp.bool_)
     safe_d = jnp.where(can_run, d_hat, jnp.zeros_like(d_hat))
-    safe_scale = (
-        None if scale_2d is None
-        else jnp.where(can_run, scale_2d, jnp.ones_like(scale_2d))
-    )
-    safe_ew = (
-        None if edge_weights is None
-        else jax.tree.map(lambda w: jnp.where(can_run, w, jnp.ones_like(w)), edge_weights)
-    )
     result = batched_cond(
         can_run,
-        lambda xs: _checked_second_order_cr_impl(xs[0], xs[1], xs[2], False),
+        lambda d: _checked_second_order_cr_impl(d, False),
         lambda _: (jnp.asarray(False), cr_factor_zeros(d_hat.shape[0], d_hat.dtype)),
-        (safe_d, safe_scale, safe_ew),
+        safe_d,
     )
-    return result, (safe_d, safe_scale, safe_ew, result[0])
+    return result, (safe_d, result[0])
 
 
 def _run_checked_second_order_cr_bwd(saved, cotangents):
-    g_d, g_scale, g_ew = _checked_second_order_cr_bwd(False, saved, cotangents)
-    return None, g_d, g_scale, g_ew
+    (g_d,) = _checked_second_order_cr_bwd(False, saved, cotangents)
+    return None, g_d
 
 
 _run_checked_second_order_cr_impl.defvjp(
@@ -242,41 +202,23 @@ _run_checked_second_order_cr_impl.defvjp(
 )
 
 
-def _run_checked_second_order_cr(
-    can_run: Array,
-    d_hat: Array,
-    scale_2d: Array | None,
-    edge_weights=None,
-):
-    return _run_checked_second_order_cr_impl(can_run, d_hat, scale_2d, edge_weights)
+def _run_checked_second_order_cr(can_run: Array, d_hat: Array):
+    return _run_checked_second_order_cr_impl(can_run, d_hat)
 
 
 @jax.jit
-def _prior_cr_diagonal(
-    zero_data: Array,
-    scale_2d: Array | None,
-    edge_weights=None,
-) -> Array:
-    return factor_first_order_cr(zero_data, scale_2d, edge_weights=edge_weights)[2]
+def _prior_cr_diagonal(zero_data: Array) -> Array:
+    return factor_first_order_cr(zero_data)[2]
 
 
 @jax.jit
-def _prior_bqr_diagonal(
-    zero_data: Array,
-    scale_2d: Array | None,
-    edge_weights=None,
-) -> Array:
-    # Use the same factorization for the prior and preconditioner so when
-    # data perturbations round away their individual diagonals still agree.
-    return bqr_diagonal(_call_factor_2nd_order_bqr(zero_data, scale_2d, edge_weights))
+def _prior_bqr_diagonal(zero_data: Array) -> Array:
+    return bqr_diagonal(factor_2nd_order_bqr(zero_data))
 
 
 @jax.jit
-def _prior_bqr_state(
-    zero_data: Array,
-    scale_2d: Array | None,
-) -> tuple[Array, tuple]:
-    factor = factor_2nd_order_bqr(zero_data, scale_2d)
+def _prior_bqr_state(zero_data: Array) -> tuple[Array, tuple]:
+    factor = factor_2nd_order_bqr(zero_data)
     diag = bqr_diagonal(factor)
     R_diag_inv, R_off, tail, _ = bqr_inverse(
         factor, jnp.ones((), dtype=zero_data.dtype),
@@ -340,7 +282,7 @@ class ProbingSLQLogdet:
     def _get_unit_cr_diag_f64(self) -> np.ndarray | None:
         """Lazily compute exact host-Float64 CR pivots for the uniform 2nd-order prior."""
         if self._unit_cr_diag_f64 is _UNSET:
-            self._unit_cr_diag_f64 = second_order_cr_prior_diagonal_f64(self._n, None)
+            self._unit_cr_diag_f64 = second_order_cr_prior_diagonal_f64(self._n)
         return self._unit_cr_diag_f64
 
     def _get_unit_bqr_state_np(self, dtype) -> tuple[np.ndarray, tuple]:
@@ -348,7 +290,7 @@ class ProbingSLQLogdet:
         dt = np.dtype(dtype)
         cached = self._unit_bqr_state_cache.get(dt)
         if cached is None:
-            cached = second_order_bqr_prior_state_np(self._n, None, dtype=dt)
+            cached = second_order_bqr_prior_state_np(self._n, dtype=dt)
             self._unit_bqr_state_cache[dt] = cached
         return cached
 
@@ -363,7 +305,7 @@ class ProbingSLQLogdet:
         cols = lax.map(column, jnp.arange(self._n_source), batch_size=min(16, self._n_source))
         return cols.T
 
-    def _zero_order_supported_logdet(self, src_data, seen, scale, inv_sigma, log_strength):
+    def _zero_order_supported_logdet(self, src_data, seen, inv_scale, inv_sigma, log_strength):
         """Factor the supported source directions before applying PSF and noise."""
         indices = jnp.nonzero(seen, size=EXACT_ZERO_ORDER_MAX_DIM, fill_value=self._n_source)[0]
         dtype = inv_sigma.dtype
@@ -374,14 +316,13 @@ class ProbingSLQLogdet:
 
         native = lax.map(render, indices, batch_size=min(16, indices.size))
         factor, _, basis = compress_ill_conditioned_design(native)
-        if scale is not None:
-            inv_sqrt_scale = jnp.take(lax.rsqrt(scale.astype(dtype)), indices, mode="clip")
-            # Use an orthonormal basis of the prior-whitened source space.
-            # The triangular factor preserves the zero rows of the render factor.
-            scaled_basis = lax.stop_gradient(inv_sqrt_scale)[:, None] * basis
+        if inv_scale is not None:
+            w_sub = jnp.take(inv_scale.astype(dtype), indices, mode="clip")
+            # Use an orthonormal basis of the z = D s whitened source space.
+            scaled_basis = lax.stop_gradient(w_sub)[:, None] * basis
             basis, triangular = jnp.linalg.qr(scaled_basis, mode="reduced")
             factor = jnp.matmul(triangular, factor, precision="highest")
-            native = inv_sqrt_scale[:, None] * native
+            native = w_sub[:, None] * native
         factor = with_projection_gradient(factor, basis, native)
 
         # Applying PSF to factor rows, instead of each correlated source
@@ -391,82 +332,46 @@ class ProbingSLQLogdet:
         return exact_design_logdet(design, lambda rows: rows, log_strength)
 
     def prepare_prior_state(
-        self, scale: Array | None, dtype=None,
+        self, scale: Array | None = None, dtype=None,
     ) -> Array | SecondOrderPriorState | None:
-        """Cache dimensionless prior pivots when regularization weights are fixed.
+        """Compute concrete static uniform symmetric prior state in Float64 (cast to *dtype*).
 
-        Returns ``None`` for zero-order or tiny exact grids, a 1D CR pivot
-        array for first-order regularization, and a :class:`SecondOrderPriorState`
-        (holding exact Square-Root BQR prior pivots, inverse factor, Float64 CR
-        prior pivots, and prior logdet) for second-order regularization.
+        Accepts ``scale`` for API/spy compatibility and ignores it because the
+        ``z = D s`` reparameterization maps all higher-order adaptive priors onto
+        the uniform symmetric prior ``Q0_sym``.
         """
+        del scale
         if self._reg_type == "zero-order" or self._use_exact_small:
             return None
-        if dtype is None:
-            dtype = jnp.result_type(self._noise, scale) if scale is not None else self._noise.dtype
-        else:
-            dtype = jnp.dtype(dtype)
-        dtype = jnp.dtype(jax.dtypes.canonicalize_dtype(dtype))
-        scale_is_tracer = isinstance(scale, jax.core.Tracer)
+        target_dtype = self._noise.dtype if dtype is None else jnp.dtype(dtype)
+        canon_dtype = np.dtype(jax.dtypes.canonicalize_dtype(target_dtype))
 
         if self._reg_type == "first-order":
-            if not scale_is_tracer:
-                with jax.ensure_compile_time_eval():
-                    zeros = jnp.zeros((self._n, self._n), dtype=dtype)
-                    scale_2d = (
-                        None if scale is None
-                        else jnp.asarray(scale, dtype=dtype).reshape(self._n, self._n)
-                    )
-                    return _prior_cr_diagonal(zeros, scale_2d)
-            zeros = jnp.zeros((self._n, self._n), dtype=dtype)
-            scale_2d = (
-                None if scale is None
-                else jnp.asarray(scale, dtype=dtype).reshape(self._n, self._n)
-            )
-            return _prior_cr_diagonal(zeros, scale_2d)
-
-        if not scale_is_tracer:
-            if scale is None:
-                bqr_diag_np, bqr_inv_np = self._get_unit_bqr_state_np(dtype)
-                prior_logdet_np = np.asarray(self._unit_logdet_r_f64, dtype=dtype)
-                cr_diag_f64 = self._get_unit_cr_diag_f64()
-            else:
-                scale_np = np.asarray(scale, dtype=np.float64).reshape(self._n, self._n)
-                bqr_diag_np, bqr_inv_np = second_order_bqr_prior_state_np(
-                    self._n, scale_np, dtype=dtype,
-                )
-                prior_logdet_f64 = float(2.0 * np.sum(np.log(bqr_diag_np.astype(np.float64))))
-                prior_logdet_np = np.asarray(prior_logdet_f64, dtype=dtype)
-                cr_diag_f64 = second_order_cr_prior_diagonal_f64(self._n, scale_np)
-                if cr_diag_f64 is not None:
-                    ld_cr_f64 = float(2.0 * np.sum(np.log(cr_diag_f64[self._cr_physical_nodes])))
-                    if not (np.isfinite(ld_cr_f64) and abs(ld_cr_f64 - prior_logdet_f64) < 0.05):
-                        cr_diag_f64 = None
             with jax.ensure_compile_time_eval():
-                bqr_diag = jnp.asarray(bqr_diag_np, dtype=dtype)
-                prior_logdet = jnp.asarray(prior_logdet_np, dtype=dtype)
-                cr_diag = None if cr_diag_f64 is None else jnp.asarray(cr_diag_f64, dtype=dtype)
-                bqr_inv = jax.tree.map(lambda a: jnp.asarray(a, dtype=dtype), bqr_inv_np)
-            return SecondOrderPriorState(
-                bqr_diagonal=bqr_diag,
-                prior_logdet=prior_logdet,
-                cr_diagonal=cr_diag,
-                bqr_inv_factor=bqr_inv,
-            )
+                zeros = jnp.zeros((self._n, self._n), dtype=canon_dtype)
+                return _prior_cr_diagonal(zeros)
 
-        zeros = jnp.zeros((self._n, self._n), dtype=dtype)
-        scale_2d = jnp.asarray(scale, dtype=dtype).reshape(self._n, self._n)
-        bqr_diag, bqr_inv = _prior_bqr_state(zeros, scale_2d)
-        prior_logdet = 2.0 * jnp.sum(jnp.log(bqr_diag))
+        bqr_diag_np, bqr_inv_np = self._get_unit_bqr_state_np(canon_dtype)
+        prior_logdet_np = np.asarray(self._unit_logdet_r_f64, dtype=canon_dtype)
+        cr_diag_f64 = self._get_unit_cr_diag_f64()
+        with jax.ensure_compile_time_eval():
+            bqr_diag = jnp.asarray(bqr_diag_np, dtype=canon_dtype)
+            prior_logdet = jnp.asarray(prior_logdet_np, dtype=canon_dtype)
+            cr_diag = (
+                None
+                if cr_diag_f64 is None
+                else jnp.asarray(cr_diag_f64, dtype=canon_dtype)
+            )
+            bqr_inv = jax.tree.map(lambda a: jnp.asarray(a, dtype=canon_dtype), bqr_inv_np)
         return SecondOrderPriorState(
             bqr_diagonal=bqr_diag,
             prior_logdet=prior_logdet,
-            cr_diagonal=None,
+            cr_diagonal=cr_diag,
             bqr_inv_factor=bqr_inv,
         )
 
     def prepare_prior_diagonal(
-        self, scale: Array | None, dtype=None,
+        self, scale: Array | None = None, dtype=None,
     ) -> Array | SecondOrderPriorState | None:
         """Backward-compatible alias for :meth:`prepare_prior_state`."""
         return self.prepare_prior_state(scale, dtype=dtype)
@@ -483,24 +388,34 @@ class ProbingSLQLogdet:
         prior_diagonal: Array | SecondOrderPriorState | None = None,
         log_lambda: Array | None = None,
     ) -> Array:
-        """Estimate ``log|A_s| - log|lambda R|`` for the source curvature operator."""
+        """Estimate ``log|A_s| - log|lambda D Q0_sym D|`` for the source curvature."""
         if self._use_exact_small:
             design = (
                 self._fixed_whitened_design
                 if self._fixed_whitened_design is not None
                 else self._build_whitened_design(bbox, op_data)
             )
-            dtype = jnp.result_type(design, lambda_reg)
+            scale = reg_data.scale
+            inv_scale, scale_valid = safe_inv_scale(scale)
+            dtype = jnp.result_type(
+                design,
+                lambda_reg,
+                *((inv_scale,) if inv_scale is not None else ()),
+            )
             design = design.astype(dtype)
+            if inv_scale is not None:
+                design = design * inv_scale[None, :].astype(dtype)
             unit = jnp.eye(self._n_source, dtype=dtype)
-            prior_factor = self._reg_builder.apply_factor_free(unit, reg_data)
+            uniform_reg = RegData(None, reg_data.scale_factor, None)
+            prior_factor = self._reg_builder.apply_factor_free(unit, uniform_reg)
             _, r = jnp.linalg.qr(prior_factor, mode="reduced")
 
             def whiten(rows):
                 return jsl.solve_triangular(r.T, rows.T, lower=True).T
 
             log_strength = jnp.log(lambda_reg) if log_lambda is None else log_lambda
-            return exact_design_logdet(design, whiten, jnp.asarray(log_strength, dtype=dtype))
+            result = exact_design_logdet(design, whiten, jnp.asarray(log_strength, dtype=dtype))
+            return jnp.where(scale_valid, result, jnp.asarray(jnp.nan, dtype=dtype))
 
         dtype = jnp.result_type(d_lfull, lambda_reg, bbox[0])
         lam = jnp.asarray(lambda_reg, dtype=dtype)
@@ -540,9 +455,22 @@ class ProbingSLQLogdet:
         # Diagonal P has no spatial coupling so PSF nullspace modes sit near
         # lambda / D_lfull; extra steps stay fast with no linear solves.
         k_zero = min(self._n_source, 4 * self._lanczos_steps)
+        if scale is None:
+            safe_scale = None
+            safe_w = None
+            scale_valid = jnp.asarray(True)
+        else:
+            scale_arr = scale.astype(dtype)
+            scale_valid = jnp.all(jnp.isfinite(scale_arr)) & jnp.all(scale_arr > 0)
+            safe_scale = jnp.where(
+                jnp.isfinite(scale_arr) & (scale_arr > 0),
+                scale_arr,
+                jnp.asarray(1.0, dtype=dtype),
+            )
+            safe_w = 1.0 / safe_scale
 
         def diag_terms(d_vals, seen_mask, scl, log_str):
-            log_r = log_str if scl is None else log_str + jnp.log(scl.astype(dtype))
+            log_r = log_str if scl is None else log_str + 2.0 * jnp.log(scl)
             log_d = jnp.where(seen_mask, jnp.log(jnp.where(seen_mask, d_vals, 1.0)), -jnp.inf)
             log_p_over_r = jax.nn.softplus(log_d - log_r)
             # Stay in log precision so both the ratio and its reverse-mode
@@ -554,7 +482,7 @@ class ProbingSLQLogdet:
         if has_data_factors:
             n_data = int(src_data.noise_variance.shape[0])
             if n_data == 0:
-                return jnp.zeros((), dtype=dtype)
+                return jnp.where(scale_valid, jnp.zeros((), dtype=dtype), jnp.asarray(jnp.nan, dtype=dtype))
             inv_sigma = lax.rsqrt(src_data.noise_variance.astype(dtype))
             has_native_support = (
                 hasattr(self._simulator, "apply_source_native_render")
@@ -562,39 +490,41 @@ class ProbingSLQLogdet:
             )
 
             def run_supported(vals):
-                s_data, seen_l, scl, inv_sig, log_str = vals[:5]
+                s_data, seen_l, w_l, inv_sig, log_str = vals[:5]
                 return self._zero_order_supported_logdet(
-                    s_data, seen_l, scl, inv_sig, log_str,
+                    s_data, seen_l, w_l, inv_sig, log_str,
                 )
 
             def run_exact_obs(vals):
                 # The zero-order prior is diagonal, so factor the small
                 # observation-space determinant at any source-grid size.
-                s_data, _, scl, inv_sig, log_str = vals[:5]
+                s_data, _, w_l, inv_sig, log_str = vals[:5]
 
                 def row(idx):
                     basis = jax.nn.one_hot(idx, n_data, dtype=dtype) * inv_sig[idx]
                     return self._simulator.apply_source_data_adjoint(basis, s_data).astype(dtype)
 
                 design = lax.map(row, jnp.arange(n_data), batch_size=min(16, n_data))
-                inv_sqrt_scale = 1.0 if scl is None else lax.rsqrt(scl.astype(dtype))
-                return exact_design_logdet(design, lambda rows: rows * inv_sqrt_scale, log_str)
+                rows_scaled = design if w_l is None else design * w_l[None, :]
+                return exact_design_logdet(rows_scaled, lambda rows: rows, log_str)
 
             if n_data <= EXACT_ZERO_ORDER_MAX_DIM:
-                exact_operand = (src_data, seen, scale, inv_sigma, log_strength)
+                exact_operand = (src_data, seen, safe_w, inv_sigma, log_strength)
                 if has_native_support:
                     # The data bound dominates the Gram, so a zero diagonal
                     # excludes that source direction from the determinant ratio.
-                    return proposal_cond(
+                    res = proposal_cond(
                         jnp.count_nonzero(seen) <= EXACT_ZERO_ORDER_MAX_DIM,
                         run_supported,
                         run_exact_obs,
                         exact_operand,
                     )
-                return run_exact_obs(exact_operand)
+                else:
+                    res = run_exact_obs(exact_operand)
+                return jnp.where(scale_valid, res, jnp.asarray(jnp.nan, dtype=dtype))
 
             def run_scored(vals):
-                s_data, seen_l, scl, inv_sig, log_str, d_vals = vals
+                s_data, seen_l, _, inv_sig, log_str, scl, d_vals = vals
                 log_p_over_r, logdet_p_minus_r, inv_sqrt_p = diag_terms(
                     d_vals, seen_l, scl, log_str,
                 )
@@ -625,19 +555,19 @@ class ProbingSLQLogdet:
             # scale sqrt(||Gv||^2 + beta^2) is at most sqrt(2) for
             # orthonormal bases. Require the prior lower bound to
             # exceed both the absolute and relative breakdown scales.
-            log_r = log_strength if scale is None else log_strength + jnp.log(scale.astype(dtype))
+            log_r = log_strength if safe_scale is None else log_strength + 2.0 * jnp.log(safe_scale)
             log_d = jnp.where(seen, jnp.log(jnp.where(seen, d_flat, 1.0)), -jnp.inf)
             sqrt_r_over_p = jnp.exp(-0.5 * jax.nn.softplus(log_d - log_r))
             resolution = max(
                 GK_BREAKDOWN_TOL,
                 np.sqrt(2.0) * GK_RELATIVE_TOL_FACTOR * jnp.finfo(dtype).eps,
             )
-            resolved = jnp.all(sqrt_r_over_p > resolution)
-            operand = (src_data, seen, scale, inv_sigma, log_strength, d_flat)
+            resolved = scale_valid & jnp.all(sqrt_r_over_p > resolution)
+            operand = (src_data, seen, safe_w, inv_sigma, log_strength, safe_scale, d_flat)
             if has_native_support:
                 # The data bound dominates the Gram, so a zero diagonal
                 # excludes that source direction from the determinant ratio.
-                small_support = jnp.count_nonzero(seen) <= EXACT_ZERO_ORDER_MAX_DIM
+                small_support = scale_valid & (jnp.count_nonzero(seen) <= EXACT_ZERO_ORDER_MAX_DIM)
                 branch_idx = jnp.where(
                     small_support,
                     jnp.int32(0),
@@ -660,14 +590,21 @@ class ProbingSLQLogdet:
                 operand,
             )
 
-        _, logdet_p_minus_r, inv_sqrt_p = diag_terms(d_flat, seen, scale, log_strength)
+        is_z_space = bool(getattr(getattr(source_operator, "spec", None), "z_space", False))
+        if is_z_space and safe_w is not None:
+            d_in = d_flat * (safe_w * safe_w)
+            scl_in = None
+        else:
+            d_in = d_flat
+            scl_in = safe_scale
+        _, logdet_p_minus_r, inv_sqrt_p = diag_terms(d_in, d_in > 0, scl_in, log_strength)
         probes = jnp.asarray(self._probes_f64, dtype=dtype)
 
         def mv_zero(y: Array) -> Array:
             return inv_sqrt_p * source_operator.matvec(inv_sqrt_p * y)
 
         corr = probing_slq_trace_log(mv_zero, probes, k_zero, sum_mode=True)
-        return logdet_p_minus_r + corr
+        return jnp.where(scale_valid, logdet_p_minus_r + corr, jnp.asarray(jnp.nan, dtype=dtype))
 
     def _first_order_logdet(
         self, source_operator, reg_data, lam, d_flat, prior_diagonal, *, has_data_factors: bool,
@@ -675,9 +612,8 @@ class ProbingSLQLogdet:
         dtype = d_flat.dtype
         physical_scale = reg_data.scale_factor.astype(dtype)
         inv_sqrt_scale = lax.rsqrt(physical_scale)
-        scale = reg_data.scale
-        scale_2d = None if scale is None else scale.astype(dtype).reshape(self._n, self._n)
-        edge_weights = None if scale_2d is None else reg_data.edge_weights
+        inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
+        d_flat_z = d_flat if inv_scale is None else d_flat * (inv_scale.astype(dtype) ** 2)
 
         cached_prior = None
         if isinstance(prior_diagonal, (jax.Array, np.ndarray)):
@@ -687,72 +623,69 @@ class ProbingSLQLogdet:
 
         if not has_data_factors:
             probes = jnp.asarray(self._probes_f64, dtype=dtype)
-            relative = d_flat / lam
+            relative = d_flat_z / lam
             normalized = relative.reshape(self._n, self._n) / physical_scale
-            levels, last, diagonal = factor_first_order_cr(
-                normalized, scale_2d, edge_weights=edge_weights,
-            )
+            levels, last, diagonal = factor_first_order_cr(normalized)
             prior_diag = (
-                _prior_cr_diagonal(jnp.zeros_like(normalized), scale_2d, edge_weights)
+                _prior_cr_diagonal(jnp.zeros_like(normalized))
                 if cached_prior is None
                 else cached_prior
             )
             ratio = matched_pivot_logdet_ratio(diagonal, prior_diag)
-            return ratio + self._curvature_matvec_correction(
+            res = ratio + self._curvature_matvec_correction(
                 source_operator, lam, (levels, last, inv_sqrt_scale), probes,
-                self._cr_to_source, self._cr_to_probe,
+                self._cr_to_source, self._cr_to_probe, inv_scale=inv_scale,
             )
+            return jnp.where(scale_valid, res, jnp.asarray(jnp.nan, dtype=dtype))
 
-        has_data = jnp.any(d_flat != 0)
+        has_data = jnp.any(d_flat_z != 0)
         safe_lam = jnp.where(has_data, lam, jnp.ones_like(lam))
-        relative = jnp.where(has_data, d_flat / safe_lam, jnp.zeros_like(d_flat))
+        relative = jnp.where(has_data, d_flat_z / safe_lam, jnp.zeros_like(d_flat_z))
         normalized = relative.reshape(self._n, self._n) / physical_scale
         all_finite = (
-            jnp.all(jnp.isfinite(normalized))
+            scale_valid
+            & jnp.all(jnp.isfinite(normalized))
             & jnp.isfinite(physical_scale)
             & (physical_scale > 0)
         )
-        if scale_2d is not None:
-            all_finite = all_finite & jnp.all(jnp.isfinite(scale_2d)) & jnp.all(scale_2d > 0)
 
         min_prior = jnp.asarray(self._unit_min_eigenvalue, dtype=dtype)
-        if scale_2d is not None:
-            min_prior = min_prior * jnp.minimum(1.0, jnp.min(scale_2d))
         near_identity = jnp.max(normalized) <= 0.5 * min_prior
 
+        # Check all_finite before has_data so all-infinite scale returns NaN rather than 0.
         branch_idx = jnp.where(
-            ~has_data,
-            jnp.int32(0),
+            ~all_finite,
+            jnp.int32(1),
             jnp.where(
-                ~all_finite,
-                jnp.int32(1),
+                ~has_data,
+                jnp.int32(0),
                 jnp.where(near_identity, jnp.int32(2), jnp.int32(3)),
             ),
         )
 
         def run_cr(vals, *, use_complement: bool):
-            source, reg, strength, rel, norm, s2d, ew, inv_s, prior = vals
+            source, reg, strength, rel, norm, inv_s, prior, w_scale = vals
             probes = jnp.asarray(self._probes_f64, dtype=dtype)
-            levels, last, diagonal = factor_first_order_cr(norm, s2d, edge_weights=ew)
+            levels, last, diagonal = factor_first_order_cr(norm)
             if prior is None:
-                prior = _prior_cr_diagonal(jnp.zeros_like(norm), s2d, ew)
+                prior = _prior_cr_diagonal(jnp.zeros_like(norm))
             ratio = matched_pivot_logdet_ratio(diagonal, prior)
             factor = (levels, last, inv_s)
             if use_complement:
                 corr = self._log_complement_correction(
                     source, strength, rel, factor, probes,
-                    self._cr_to_source, self._cr_to_probe,
+                    self._cr_to_source, self._cr_to_probe, inv_scale=w_scale,
                 )
             else:
                 corr = self._augmented_gk_correction(
                     source, reg, strength, factor, probes,
-                    self._cr_to_source, self._cr_to_probe,
+                    self._cr_to_source, self._cr_to_probe, inv_scale=w_scale,
                 )
             return ratio + corr
 
         operand = (
-            source_operator, reg_data, lam, relative, normalized, scale_2d,
-            edge_weights, inv_sqrt_scale, cached_prior,
+            source_operator, reg_data, lam, relative, normalized,
+            inv_sqrt_scale, cached_prior, inv_scale,
         )
         return proposal_switch(
             branch_idx,
@@ -772,9 +705,8 @@ class ProbingSLQLogdet:
         dtype = d_flat.dtype
         physical_scale = reg_data.scale_factor.astype(dtype)
         inv_sqrt_scale = lax.rsqrt(physical_scale)
-        scale = reg_data.scale
-        scale_2d = None if scale is None else scale.astype(dtype).reshape(self._n, self._n)
-        edge_weights = None if scale_2d is None else reg_data.edge_weights
+        inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
+        d_flat_z = d_flat if inv_scale is None else d_flat * (inv_scale.astype(dtype) ** 2)
 
         cached_bqr_diag = None
         cached_prior_logdet = None
@@ -796,61 +728,67 @@ class ProbingSLQLogdet:
             ):
                 cached_bqr_inv = prior_diagonal.bqr_inv_factor
         elif isinstance(prior_diagonal, (jax.Array, np.ndarray)):
-            # Backward-compatible legacy 1D BQR prior diagonal array.
             arr = jnp.asarray(prior_diagonal)
             if arr.dtype == dtype and arr.shape == (self._n_source,):
                 cached_bqr_diag = arr
 
+        if (cached_bqr_diag is None) or (cached_bqr_inv is None) or (cached_prior_logdet is None):
+            with jax.ensure_compile_time_eval():
+                bqr_diag_np, bqr_inv_np = self._get_unit_bqr_state_np(dtype)
+                if cached_bqr_diag is None:
+                    cached_bqr_diag = jnp.asarray(bqr_diag_np, dtype=dtype)
+                if cached_prior_logdet is None:
+                    cached_prior_logdet = jnp.asarray(self._unit_logdet_r_f64, dtype=dtype)
+                if cached_cr_diag is None:
+                    cr_f64 = self._get_unit_cr_diag_f64()
+                    cached_cr_diag = (
+                        None if cr_f64 is None else jnp.asarray(cr_f64, dtype=dtype)
+                    )
+                if cached_bqr_inv is None:
+                    cached_bqr_inv = jax.tree.map(
+                        lambda a: jnp.asarray(a, dtype=dtype), bqr_inv_np,
+                    )
+
         if not has_data_factors:
             # Kept for curvature-only callers that expose just a matvec.
             probes = jnp.asarray(self._probes_f64, dtype=dtype)
-            relative = d_flat / lam
+            relative = d_flat_z / lam
             normalized = relative.reshape(self._n, self._n) / physical_scale
-            factor = _call_factor_2nd_order_bqr(normalized, scale_2d, edge_weights)
+            factor = factor_2nd_order_bqr(normalized)
             diagonal = bqr_diagonal(factor)
-            prior_bqr = (
-                _prior_bqr_diagonal(jnp.zeros_like(normalized), scale_2d, edge_weights)
-                if cached_bqr_diag is None
-                else cached_bqr_diag
-            )
-            ratio = matched_pivot_logdet_ratio(diagonal, prior_bqr)
-            return ratio + self._curvature_matvec_correction(
+            ratio = matched_pivot_logdet_ratio(diagonal, cached_bqr_diag)
+            res = ratio + self._curvature_matvec_correction(
                 source_operator, lam, bqr_inverse(factor, inv_sqrt_scale), probes,
-                apply_bqr_rinv, apply_bqr_rtinv,
+                apply_bqr_rinv, apply_bqr_rtinv, inv_scale=inv_scale,
             )
+            return jnp.where(scale_valid, res, jnp.asarray(jnp.nan, dtype=dtype))
 
-        has_data = jnp.any(d_flat != 0)
+        has_data = jnp.any(d_flat_z != 0)
         safe_lam = jnp.where(has_data, lam, jnp.ones_like(lam))
-        relative = jnp.where(has_data, d_flat / safe_lam, jnp.zeros_like(d_flat))
+        relative = jnp.where(has_data, d_flat_z / safe_lam, jnp.zeros_like(d_flat_z))
         normalized = relative.reshape(self._n, self._n) / physical_scale
         all_finite = (
-            jnp.all(jnp.isfinite(normalized))
+            scale_valid
+            & jnp.all(jnp.isfinite(normalized))
             & jnp.isfinite(physical_scale)
             & (physical_scale > 0)
         )
-        if scale_2d is not None:
-            all_finite = all_finite & jnp.all(jnp.isfinite(scale_2d)) & jnp.all(scale_2d > 0)
         valid_nonzero = has_data & all_finite
 
         min_prior = jnp.asarray(self._unit_min_eigenvalue, dtype=dtype)
-        if scale_2d is not None:
-            min_prior = min_prior * jnp.minimum(1.0, jnp.min(scale_2d))
         near_identity = jnp.max(normalized) <= 0.5 * min_prior
 
-        # Only run normal-equations CR when data is nonzero, finite, and above
-        # the near-identity regime; _checked_second_order_cr enforces pivot and
-        # equilibrated-residual accuracy checks so ill-conditioned Float32
-        # systems automatically fall back to matched-pivot Square-Root BQR.
         post_ok, post_cr_factors = _run_checked_second_order_cr(
-            valid_nonzero & ~near_identity, normalized, scale_2d, edge_weights,
+            valid_nonzero & ~near_identity, normalized,
         )
 
+        # Check all_finite before has_data so all-infinite scale returns NaN rather than 0.
         branch_idx = jnp.where(
-            ~has_data,
-            jnp.int32(0),
+            ~all_finite,
+            jnp.int32(1),
             jnp.where(
-                ~all_finite,
-                jnp.int32(1),
+                ~has_data,
+                jnp.int32(0),
                 jnp.where(
                     near_identity,
                     jnp.int32(3),
@@ -861,8 +799,8 @@ class ProbingSLQLogdet:
 
         def run_cr_gk(vals):
             (
-                source, reg, strength, _, norm, s2d, ew, inv_s,
-                bqr_prior, _, prior_ld, cr_prior, cr_factors,
+                source, reg, strength, _, norm, inv_s,
+                _, _, prior_ld, cr_prior, cr_factors, w_scale,
             ) = vals
             levels, last, diagonal = cr_factors
             physical = jnp.asarray(self._cr_physical_nodes)
@@ -870,105 +808,46 @@ class ProbingSLQLogdet:
 
             if cr_prior is not None:
                 ratio = matched_pivot_logdet_ratio(diagonal, cr_prior, mask=physical)
-            elif prior_ld is not None:
+            else:
                 ratio = (
                     2.0 * jnp.sum(
                         jnp.log(jnp.where(physical, diagonal, jnp.asarray(1.0, dtype=dtype)))
                     )
                     - prior_ld
                 )
-            elif s2d is None:
-                unit_cr = self._get_unit_cr_diag_f64()
-                if unit_cr is not None:
-                    ratio = matched_pivot_logdet_ratio(
-                        diagonal, jnp.asarray(unit_cr, dtype=dtype), mask=physical,
-                    )
-                else:
-                    ratio = (
-                        2.0 * jnp.sum(
-                            jnp.log(jnp.where(physical, diagonal, jnp.asarray(1.0, dtype=dtype)))
-                        )
-                        - jnp.asarray(self._unit_logdet_r_f64, dtype=dtype)
-                    )
-            elif bqr_prior is not None:
-                prior_logdet = 2.0 * jnp.sum(jnp.log(bqr_prior))
-                ratio = (
-                    2.0 * jnp.sum(
-                        jnp.log(jnp.where(physical, diagonal, jnp.asarray(1.0, dtype=dtype)))
-                    )
-                    - prior_logdet
-                )
-            else:
-                # Dynamic-mass or dynamic-rho adaptive 2nd-order: attempt CR on
-                # the prior first with tight zero-data tolerances (matched pivot
-                # ratio), falling back to BQR when unshifted prior CR drifts.
-                zeros = jnp.zeros_like(norm)
-                prior_ok, (_, _, prior_cr_diag) = _checked_second_order_cr(
-                    zeros, s2d, ew, strict_prior=True,
-                )
-
-                def cr_prior_ratio(args):
-                    post_d, pri_d, _, _ = args
-                    return matched_pivot_logdet_ratio(post_d, pri_d, mask=physical)
-
-                def bqr_prior_ratio(args):
-                    post_d, _, scale_arr, edge_w = args
-                    bqr_p = _prior_bqr_diagonal(jnp.zeros_like(scale_arr), scale_arr, edge_w)
-                    pri_ld = 2.0 * jnp.sum(jnp.log(bqr_p))
-                    post_ld = 2.0 * jnp.sum(
-                        jnp.log(jnp.where(physical, post_d, jnp.asarray(1.0, dtype=dtype)))
-                    )
-                    return post_ld - pri_ld
-
-                ratio = proposal_cond(
-                    prior_ok,
-                    cr_prior_ratio,
-                    bqr_prior_ratio,
-                    (diagonal, prior_cr_diag, s2d, ew),
-                    vectorized_true=True,
-                    vectorized_false=False,
-                )
 
             corr = self._augmented_gk_correction(
                 source, reg, strength, (levels, last, inv_s), cr_probes,
-                self._cr_to_source, self._cr_to_probe,
+                self._cr_to_source, self._cr_to_probe, inv_scale=w_scale,
             )
             return ratio + corr
 
         def run_near_identity(vals):
-            source, _, strength, _, norm, s2d, ew, inv_s, _, bqr_inv_prior, _, _, _ = vals
+            source, _, strength, _, _, inv_s, _, bqr_inv_prior, _, _, _, w_scale = vals
             probes = jnp.asarray(self._probes_f64, dtype=dtype)
-            if bqr_inv_prior is not None:
-                inv_factor = (*bqr_inv_prior, inv_s)
-            else:
-                # Dynamic adaptive or uncached prior: factor R once (no D + R
-                # factorization and no second prior BQR needed).
-                factor = _call_factor_2nd_order_bqr(jnp.zeros_like(norm), s2d, ew)
-                inv_factor = bqr_inverse(factor, inv_s)
+            inv_factor = (*bqr_inv_prior, inv_s)
             return self._prior_log_one_plus_correction(
                 source, strength, inv_factor, probes,
-                apply_bqr_rinv, apply_bqr_rtinv,
+                apply_bqr_rinv, apply_bqr_rtinv, inv_scale=w_scale,
             )
 
         def run_bqr_gk(vals):
-            source, reg, strength, _, norm, s2d, ew, inv_s, bqr_prior, _, _, _, _ = vals
+            source, reg, strength, _, norm, inv_s, bqr_prior, _, _, _, _, w_scale = vals
             probes = jnp.asarray(self._probes_f64, dtype=dtype)
-            factor = _call_factor_2nd_order_bqr(norm, s2d, ew)
+            factor = factor_2nd_order_bqr(norm)
             diagonal = bqr_diagonal(factor)
-            if bqr_prior is None:
-                bqr_prior = _prior_bqr_diagonal(jnp.zeros_like(norm), s2d, ew)
             ratio = matched_pivot_logdet_ratio(diagonal, bqr_prior)
             inv_factor = bqr_inverse(factor, inv_s)
             corr = self._augmented_gk_correction(
                 source, reg, strength, inv_factor, probes,
-                apply_bqr_rinv, apply_bqr_rtinv,
+                apply_bqr_rinv, apply_bqr_rtinv, inv_scale=w_scale,
             )
             return ratio + corr
 
         operand = (
-            source_operator, reg_data, lam, relative, normalized, scale_2d,
-            edge_weights, inv_sqrt_scale, cached_bqr_diag, cached_bqr_inv,
-            cached_prior_logdet, cached_cr_diag, post_cr_factors,
+            source_operator, reg_data, lam, relative, normalized,
+            inv_sqrt_scale, cached_bqr_diag, cached_bqr_inv,
+            cached_prior_logdet, cached_cr_diag, post_cr_factors, inv_scale,
         )
         return proposal_switch(
             branch_idx,
@@ -995,78 +874,91 @@ class ProbingSLQLogdet:
         return apply_cr_linv(levels, last, inv_sqrt_scale * data)
 
     def _curvature_matvec_correction(
-        self, source, lam, factor, probes, to_source, to_probe,
+        self, source, lam, factor, probes, to_source, to_probe, *, inv_scale=None,
     ) -> Array:
         steps = min(self._n_source, self._lanczos_steps)
+        is_z_space = bool(getattr(getattr(source, "spec", None), "z_space", False))
 
         def mv(v):
-            return to_probe(factor, source.matvec(to_source(factor, v)) / lam)
+            z = to_source(factor, v)
+            if is_z_space or inv_scale is None:
+                return to_probe(factor, source.matvec(z) / lam)
+            s = inv_scale.astype(z.dtype) * z
+            out_z = inv_scale.astype(z.dtype) * source.matvec(s)
+            return to_probe(factor, out_z / lam)
 
         return probing_slq_trace_log(mv, probes, steps, sum_mode=True)
 
     def _augmented_gk_correction(
-        self, source, reg, strength, factor, probes, to_source, to_probe,
+        self, source, reg, strength, factor, probes, to_source, to_probe, *, inv_scale=None,
     ) -> Array:
         steps = min(self._n_source, self._lanczos_steps)
         data = source.data
         inv_sigma = lax.rsqrt(data.noise_variance.astype(probes.dtype) * strength)
         n_observed = inv_sigma.size
+        uniform_reg = RegData(None, reg.scale_factor, None)
 
-        def prior_factor(x):
-            return self._reg_builder.apply_factor_free(x[:, None], reg).ravel()
+        def prior_factor(z):
+            return self._reg_builder.apply_factor_free(z[:, None], uniform_reg).ravel()
 
         prior_adj = jax.linear_transpose(
             prior_factor, jnp.zeros((self._n_source,), dtype=probes.dtype),
         )
 
         def g_fwd(v):
-            x = to_source(factor, v)
+            z = to_source(factor, v)
+            s = z if inv_scale is None else inv_scale.astype(z.dtype) * z
             return jnp.concatenate([
-                inv_sigma * self._simulator.apply_source_data_forward(x, data).astype(probes.dtype),
-                prior_factor(x),
+                inv_sigma * self._simulator.apply_source_data_forward(s, data).astype(probes.dtype),
+                prior_factor(z),
             ])
 
         def g_adj(u):
-            adj = self._simulator.apply_source_data_adjoint(u[:n_observed] * inv_sigma, data)
-            return to_probe(factor, adj.astype(probes.dtype) + prior_adj(u[n_observed:])[0])
+            adj_s = self._simulator.apply_source_data_adjoint(u[:n_observed] * inv_sigma, data).astype(probes.dtype)
+            adj_z = adj_s if inv_scale is None else inv_scale.astype(probes.dtype) * adj_s
+            return to_probe(factor, adj_z + prior_adj(u[n_observed:])[0])
 
         return probing_gk_slq_trace_log(
-            g_fwd, g_adj, probes, steps, n_observed + 2 * self._n_source,
+            g_fwd, g_adj, probes, steps, n_observed + self._reg_builder.factor_row_count,
         )
 
     def _log_complement_correction(
-        self, source, strength, relative, factor, probes, to_source, to_probe,
+        self, source, strength, relative, factor, probes, to_source, to_probe, *, inv_scale=None,
     ) -> Array:
         steps = min(self._n_source, self._lanczos_steps)
         data = source.data
         inv_sigma = lax.rsqrt(data.noise_variance.astype(probes.dtype) * strength)
 
         def residual(v):
-            x = to_source(factor, v)
-            forward = self._simulator.apply_source_data_forward(x, data).astype(probes.dtype)
-            adj = self._simulator.apply_source_data_adjoint(
+            z = to_source(factor, v)
+            s = z if inv_scale is None else inv_scale.astype(z.dtype) * z
+            forward = self._simulator.apply_source_data_forward(s, data).astype(probes.dtype)
+            adj_s = self._simulator.apply_source_data_adjoint(
                 inv_sigma * (inv_sigma * forward), data,
             ).astype(probes.dtype)
-            return to_probe(factor, relative * x - adj)
+            adj_z = adj_s if inv_scale is None else inv_scale.astype(probes.dtype) * adj_s
+            return to_probe(factor, relative * z - adj_z)
 
         # The prior-dominance bound makes all Ritz values at most 1/2.
         return probing_slq_trace_log(residual, probes, steps, log_complement=True)
 
     def _prior_log_one_plus_correction(
-        self, source, strength, factor, probes, to_source, to_probe,
+        self, source, strength, factor, probes, to_source, to_probe, *, inv_scale=None,
     ) -> Array:
-        """Compute ``tr(log(I + F_prior^{-1} A_data F_prior^{-T}))`` in near-identity."""
+        """Compute ``tr(log(I + F_prior^{-1} W A_data W F_prior^{-T}))`` in near-identity."""
         steps = min(self._n_source, self._lanczos_steps)
         data = source.data
         inv_sigma = lax.rsqrt(data.noise_variance.astype(probes.dtype) * strength)
 
         def neg_data_action(v):
-            x = to_source(factor, v)
-            forward = self._simulator.apply_source_data_forward(x, data).astype(probes.dtype)
-            adj = self._simulator.apply_source_data_adjoint(
+            z = to_source(factor, v)
+            s = z if inv_scale is None else inv_scale.astype(z.dtype) * z
+            forward = self._simulator.apply_source_data_forward(s, data).astype(probes.dtype)
+            adj_s = self._simulator.apply_source_data_adjoint(
                 inv_sigma * (inv_sigma * forward), data,
             ).astype(probes.dtype)
-            return -to_probe(factor, adj)
+            adj_z = adj_s if inv_scale is None else inv_scale.astype(probes.dtype) * adj_s
+            return -to_probe(factor, adj_z)
 
         # With prior dominance, 0 <= K <= 0.5 I so I - (-K) = I + K has
         # eigenvalues in [1, 1.5] and exact log1p precision down to 0.

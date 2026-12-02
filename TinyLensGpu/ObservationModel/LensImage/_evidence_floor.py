@@ -23,6 +23,8 @@ from ._jax_dispatch import (
     split_proposal_leaves,
     stop_gradient_inexact,
 )
+from ._pixelized_regularization import safe_inv_scale
+from ._slq_block_factors import unit_uniform_prior_stats
 
 
 def validate_evidence_floor_model(model) -> None:
@@ -111,19 +113,20 @@ def compute_coarse_evidence_bound(
     logdet_C: Array,
     floor: Array,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
-    """Compute the pre-solve coarse Gaussian evidence upper bound.
+    """Compute the pre-solve coarse Gaussian evidence upper bound in ``z``-space.
 
     Returns ``(coarse_low, valid, prior, normalizer, roundoff, slack)``.
     Does not require building a preconditioner or solving the linear system.
     """
-    # The inverse of the anchored 1D curvature factor has 1- and
-    # infinity-norm bounded by 1 + n(n-1)/2. Use the 1D lower bound
-    # for the 2D prior as well, leaving the other axis of curvature out.
-    inverse_norm = 1 + source_n * (source_n - 1) // 2
-    prior = (lambda_reg * reg_data.scale_factor) / inverse_norm**2
-    if reg_data.scale is not None:
-        prior = prior * jnp.minimum(1.0, jnp.min(reg_data.scale))
-    data_bound = jnp.max(d_lfull)
+    _, unit_min_eig = unit_uniform_prior_stats(int(source_n), "second-order")
+    prior = lambda_reg * reg_data.scale_factor * unit_min_eig
+    inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
+    d_lfull_z = (
+        d_lfull
+        if inv_scale is None
+        else (inv_scale * inv_scale).astype(d_lfull.dtype) * d_lfull
+    )
+    data_bound = jnp.max(d_lfull_z)
     whitened_energy = jnp.sum((data_1d / noise_1d) ** 2)
     normalizer = -0.5 * (data_1d.size * jnp.log(2.0 * jnp.pi) + logdet_C)
     # The marginal covariance in white coordinates is bounded above by
@@ -134,14 +137,14 @@ def compute_coarse_evidence_bound(
         jnp.abs(normalizer) + whitened_energy + jnp.abs(floor)
     )
     valid = (
-        (prior > 0) & (data_bound >= 0) & jnp.isfinite(prior + data_bound)
+        scale_valid & (prior > 0) & (data_bound >= 0) & jnp.isfinite(prior + data_bound)
     )
     coarse_low = valid & jnp.isfinite(upper + slack) & (upper + slack < floor)
     return coarse_low, valid, prior, normalizer, roundoff, slack
 
 
 def certify_residual_evidence_floor(
-    source: Array,
+    z_source: Array,
     source_operator,
     source_rhs: Array | None,
     valid: Array,
@@ -155,21 +158,25 @@ def certify_residual_evidence_floor(
     noise_1d: Array,
     apply_source_data_adjoint,
 ) -> Array:
-    """Certify post-solve that a source-only Gaussian score is below ``floor``."""
+    """Certify post-solve in ``z``-space that a source-only Gaussian score is below ``floor``."""
     fit_with_norm = normalizer + fit_score + slack
     check_residual = valid & jnp.isfinite(fit_with_norm) & (fit_with_norm < floor)
 
     def certify(inputs):
-        x, curvature, rhs, pr, fit_norm, fl, rnd = inputs
-        if rhs is None:
-            rhs = apply_source_data_adjoint(
+        z, curvature, rhs_s, pr, fit_norm, fl, rnd = inputs
+        if rhs_s is None:
+            rhs_s = apply_source_data_adjoint(
                 data_1d / noise_1d**2, curvature.data,
             )
-        ax = curvature.matvec(x)
+        inv_scale = curvature.data.regularization.inv_scale
+        if inv_scale is None and curvature.data.regularization.scale is not None:
+            inv_scale, _ = safe_inv_scale(curvature.data.regularization.scale)
+        rhs = rhs_s if inv_scale is None else inv_scale.astype(rhs_s.dtype) * rhs_s
+        ax = curvature.matvec(z)
         residual = jnp.linalg.norm(rhs - ax)
         residual = residual + rnd * (jnp.linalg.norm(rhs) + jnp.linalg.norm(ax))
         # The optimum can improve the conditional energy by at most
-        # r.T @ A^-1 @ r / 2 <= ||r||^2 / (2 * prior).
+        # r.T @ H_z^-1 @ r / 2 <= ||r||^2 / (2 * prior).
         upper = fit_norm + 0.5 * (residual / jnp.sqrt(pr)) ** 2
         return jnp.isfinite(upper) & (upper < fl)
 
@@ -178,7 +185,7 @@ def certify_residual_evidence_floor(
         certify,
         lambda _: jnp.asarray(False),
         stop_gradient_inexact(
-            (source, source_operator, source_rhs, prior, fit_with_norm, floor, roundoff)
+            (z_source, source_operator, source_rhs, prior, fit_with_norm, floor, roundoff)
         ),
     )
 
@@ -264,17 +271,31 @@ def solve_and_certify_evidence_floor(
             *stop_gradient_inexact((b_box, lam, r_data, op_d, d_lf, p_aux))
         )
         src_op = build_source_operator(b_box, lam, r_data, op_d)
-        linear_params, solver_info = solve_source(
+        solved = solve_source(
             b_box, lam, r_data, precond, op_d, s_rhs, src_op,
         )
+        if len(solved) == 3:
+            linear_params, solver_info, z_source = solved
+        else:
+            linear_params, solver_info = solved
+            source_s = linear_params[:n_source]
+            if r_data.scale is not None:
+                safe_s = jnp.where(
+                    jnp.isfinite(r_data.scale) & (r_data.scale > 0),
+                    r_data.scale,
+                    jnp.ones_like(r_data.scale),
+                )
+                z_source = safe_s.astype(source_s.dtype) * source_s
+            else:
+                z_source = source_s
         source = linear_params[:n_source]
         model_source = forward_model(source, b_box, op_d)
         e_d = 0.5 * jnp.sum(((data_1d - model_source) / noise_1d) ** 2)
-        e_s = 0.5 * jnp.dot(source, reg_matvec(source, r_data))
+        e_s = 0.5 * jnp.dot(z_source, reg_matvec(z_source, r_data))
         fit_score = -e_d - lam * e_s
-        return (linear_params, model_source, fit_score), (solver_info, src_op)
+        return (linear_params, model_source, fit_score), (solver_info, src_op, z_source)
 
-    ((linear_aval, model_aval, fit_aval), (info_aval, _)) = jax.eval_shape(
+    ((linear_aval, model_aval, fit_aval), (info_aval, _, _)) = jax.eval_shape(
         run_solve_and_fit, diff_init, nondiff_init, aux_diff, aux_nondiff,
     )
 
@@ -294,13 +315,13 @@ def solve_and_certify_evidence_floor(
 
         def solve_branch(args):
             dl, nl, adl, anl, vld, pr, norm, rnd, slk = args
-            (linear_params, model_source, fit_score), (solver_info, src_op) = (
+            (linear_params, model_source, fit_score), (solver_info, src_op, z_source) = (
                 run_solve_and_fit(dl, nl, adl, anl)
             )
             _, _, _, _, s_rhs = unpack_solve(dl, nl)
             _, floor_val, _ = unpack_aux(adl, anl)
             certified_low = certify_residual_evidence_floor(
-                linear_params[:n_source],
+                z_source,
                 src_op,
                 s_rhs,
                 vld,
@@ -355,7 +376,7 @@ def solve_and_certify_evidence_floor(
 
         def solve_branch(args):
             dl, nl, adl, anl, vld, pr, norm, rnd, slk = args
-            (linear_params, model_source, fit_score), pb_solve, (solver_info, src_op) = (
+            (linear_params, model_source, fit_score), pb_solve, (solver_info, src_op, z_source) = (
                 jax.vjp(
                     lambda d_in: run_solve_and_fit(d_in, nl, adl, anl),
                     dl,
@@ -365,7 +386,7 @@ def solve_and_certify_evidence_floor(
             _, _, _, _, s_rhs = unpack_solve(dl, nl)
             _, floor_val, _ = unpack_aux(adl, anl)
             certified_low = certify_residual_evidence_floor(
-                linear_params[:n_source],
+                z_source,
                 src_op,
                 s_rhs,
                 vld,
@@ -569,7 +590,8 @@ def score_with_evidence_floor(
         score_unpruned,
         (term_inputs, fit_score, position_penalty),
     )
-    raw_valid = solver_converged & jnp.isfinite(raw_score)
+    _, scale_valid = safe_inv_scale(reg_data.scale)
+    raw_valid = solver_converged & scale_valid & jnp.isfinite(raw_score)
     evidence_valid = raw_valid & ~certified_low
     penalty = jnp.full_like(raw_score, -1.0e10)
     if position_penalty is not None:

@@ -511,7 +511,7 @@ class PixelizedImageProbModel(ck.Module):
         dtype = jnp.result_type(
             self.image_data, *source_bbox, *((scale,) if scale is not None else ()),
         )
-        return jnp.asarray(self.reg_builder.matrix(*source_bbox, scale=scale), dtype=dtype)
+        return self.reg_builder.matrix(*source_bbox, scale=scale, dtype=dtype)
 
     def _evidence_logdet(self, source_bbox, reg_matrix: Array) -> Array:
         """Return the regularization log determinant added to the evidence.

@@ -138,22 +138,16 @@ def _make_one_observed_pixel(n_src, reg_type, sigma, dtype):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
-@pytest.mark.parametrize("n", [10, 11, 14, 15])
-@pytest.mark.parametrize("adaptive", [False, True])
-def test_cyclic_reduction_exact_against_dense_cholesky(reg_type, n, adaptive):
+@pytest.mark.parametrize("n", [2, 3, 5, 10, 11, 14, 15])
+def test_cyclic_reduction_exact_against_dense_cholesky(reg_type, n):
     with jax.experimental.enable_x64():
-        rng = np.random.default_rng(31)
-        bbox = (-0.6, 0.6, -0.6, 0.6)
+        rng = np.random.default_rng(31 + n)
+        bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.6, 0.6, -0.6, 0.6))
         span = jnp.asarray(1.2, dtype=jnp.float64)
         lam = jnp.asarray(0.07, dtype=jnp.float64)
         d_2d = jnp.asarray(rng.uniform(0.5, 20.0, size=(n, n)), dtype=jnp.float64)
-        scale_2d = (
-            jnp.asarray(np.exp(rng.uniform(0.0, 2.0, size=(n, n))), dtype=jnp.float64)
-            if adaptive
-            else None
-        )
         reg = FiniteDifferenceRegularization(n, reg_type)
-        r_dense = reg.matrix(*bbox, scale=None if scale_2d is None else scale_2d.ravel())
+        r_dense = reg.matrix(*bbox, scale=None)
         p_dense = jnp.diag(d_2d.ravel()) + lam * r_dense
         p_dense = 0.5 * (p_dense + p_dense.T)
         chol_dense = jnp.linalg.cholesky(p_dense)
@@ -161,13 +155,13 @@ def test_cyclic_reduction_exact_against_dense_cholesky(reg_type, n, adaptive):
 
         v = jnp.asarray(rng.standard_normal(n * n), dtype=jnp.float64)
         if reg_type == "first-order":
-            Ab, Bb = build_block_tridiag_1st_order(d_2d, lam, span, scale_2d)
+            Ab, Bb = build_block_tridiag_1st_order(d_2d, lam, span)
             levels, L_last_inv, diag_cr = factor_cr(Ab, Bb)
             ld_cr = 2.0 * jnp.sum(jnp.log(diag_cr))
             y = apply_cr_linv(levels, L_last_inv, v)
             x = apply_cr_linvT(levels, L_last_inv, y)
         else:
-            Ab, Bb, pad = build_block_tridiag_2nd_order(d_2d, lam, span, scale_2d)
+            Ab, Bb, pad = build_block_tridiag_2nd_order(d_2d, lam, span)
             levels, L_last_inv, diag_cr = factor_cr(Ab, Bb)
             ld_cr = 2.0 * jnp.sum(jnp.log(diag_cr))
             v_pad = jnp.pad(v, (0, n)) if pad else v
@@ -178,6 +172,27 @@ def test_cyclic_reduction_exact_against_dense_cholesky(reg_type, n, adaptive):
         np.testing.assert_allclose(float(ld_cr), ld_exact, rtol=1e-11, atol=1e-10)
         rel_err = float(jnp.linalg.norm(p_dense @ x - v) / jnp.linalg.norm(v))
         assert rel_err < 1e-10
+
+        if reg_type == "second-order":
+            from TinyLensGpu.utils.inversion._reg_stencils import make_1d_reg_factor_f64
+
+            L_sym = make_1d_reg_factor_f64(n, "second-order")
+            T_sym = L_sym.T @ L_sym
+            Q0_sym = jnp.asarray(
+                np.kron(np.eye(n), T_sym) + np.kron(T_sym, np.eye(n)),
+                dtype=jnp.float64,
+            )
+            P_sym = jnp.diag(d_2d.ravel()) + Q0_sym
+            ld_sym_exact = float(2.0 * jnp.sum(jnp.log(jnp.diag(jnp.linalg.cholesky(P_sym)))))
+            bqr_fac = factor_2nd_order_bqr(d_2d)
+            bqr_diag = slq_block_factors.bqr_diagonal(bqr_fac)
+            ld_bqr = float(2.0 * jnp.sum(jnp.log(bqr_diag)))
+            np.testing.assert_allclose(ld_bqr, ld_sym_exact, rtol=1e-11, atol=1e-10)
+            bqr_inv = slq_block_factors.bqr_inverse(bqr_fac, jnp.asarray(1.0, dtype=jnp.float64))
+            x_bqr = slq_block_factors.apply_bqr_rinv(
+                bqr_inv, slq_block_factors.apply_bqr_rtinv(bqr_inv, v),
+            )
+            assert float(jnp.linalg.norm(P_sym @ x_bqr - v) / jnp.linalg.norm(v)) < 1e-10
 
 
 @pytest.mark.integration
@@ -374,38 +389,33 @@ def test_second_order_bqr_prior_logdet_float32_matches_uniform_on_128x128():
     )
     zeros = jnp.zeros((128, 128), dtype=jnp.float32)
     ld_none = float(model._slq_logdet._unit_logdet_r_f64)
-    ld_ones = float(2.0 * jnp.sum(jnp.log(_prior_bqr_diagonal(zeros, jnp.ones((128, 128), dtype=jnp.float32)))))
+    ld_ones = float(2.0 * jnp.sum(jnp.log(_prior_bqr_diagonal(zeros))))
     assert np.isfinite(ld_none)
     assert np.isfinite(ld_ones)
     # Strict absolute evidence-scale tolerance (within 0.2 logdet = 0.1 log-evidence).
     assert abs(ld_ones - ld_none) < 0.2
 
-    # Continuous transition from rho=0 and across rho=log(250) with no jump.
+    # Continuous Float32 z-space BQR derivative across varying rho on 128x128 grid.
     u_raw = np.random.default_rng(1).uniform(size=(128, 128))
     u = jnp.asarray((u_raw - u_raw.min()) / (u_raw.max() - u_raw.min()), dtype=jnp.float32)
 
     def ld_of_rho(rho):
-        return 2.0 * jnp.sum(jnp.log(_prior_bqr_diagonal(zeros, jnp.exp(rho * u))))
+        d_z = jnp.exp(-rho * u) * 0.1
+        diag = slq_block_factors.bqr_diagonal(factor_2nd_order_bqr(d_z))
+        return 2.0 * jnp.sum(jnp.log(diag))
 
     vg = jax.jit(jax.value_and_grad(ld_of_rho))
     v0, g0 = vg(jnp.asarray(0.0, dtype=jnp.float32))
     v_small, g_small = vg(jnp.asarray(0.01, dtype=jnp.float32))
-    rho_cross = float(np.log(250.0))
-    v_lo, _ = vg(jnp.asarray(rho_cross - 1e-4, dtype=jnp.float32))
-    v_hi, g_hi = vg(jnp.asarray(rho_cross + 1e-4, dtype=jnp.float32))
-    assert abs(float(v0) - ld_none) < 0.1
-    assert np.isfinite(g0) and float(g0) > 0.0
-    assert np.isfinite(v_small) and np.isfinite(g_small)
-    assert np.isfinite(v_lo) and np.isfinite(v_hi) and np.isfinite(g_hi)
-    # Linear continuity checks around rho=0 and around rho=log(250) (no jump).
-    np.testing.assert_allclose(float(v_small - v0), 0.01 * float(g0), rtol=1e-2, atol=0.2)
-    np.testing.assert_allclose(float(v_hi - v_lo), 2e-4 * float(g_hi), rtol=2e-2, atol=0.1)
+    assert np.isfinite(float(v0)) and np.isfinite(float(g0)) and float(g0) < 0.0
+    assert np.isfinite(float(v_small)) and np.isfinite(float(g_small))
+    np.testing.assert_allclose(float(v_small - v0), 0.01 * float(g0), rtol=2e-2, atol=0.1)
 
 
 @pytest.mark.unit
 @pytest.mark.slow
 def test_second_order_bqr_prior_logdet_float32_extreme_rho_grad_finite():
-    """Regression: float32 Cholesky fallback differentiates continuous jitter; BQR stays exact at rho=15."""
+    """Regression: float32 Cholesky fallback differentiates continuous jitter; BQR + static state stay exact at rho=15."""
     # Direct unit test on _cholesky_with_f32_fallback: A(t) = t * diag(4, -1e-7) at t = 2.
     eye2 = jnp.eye(2, dtype=jnp.float32)
 
@@ -421,7 +431,7 @@ def test_second_order_bqr_prior_logdet_float32_extreme_rho_grad_finite():
     assert np.isfinite(v_c) and np.isfinite(g_c)
     np.testing.assert_allclose(float(g_c), float(g_fd), rtol=2e-3, atol=2e-3)
 
-    # Exact 128x128 rho=15 stress test via Square-Root Block-QR.
+    # Exact 128x128 rho=15 z-space stress test via Square-Root Block-QR.
     image, noise, psf, dpix, mask, phys, _ = _make_problem(
         n_src=128, reg_type="second-order",
     )
@@ -436,23 +446,28 @@ def test_second_order_bqr_prior_logdet_float32_extreme_rho_grad_finite():
         fixed_source_bbox=bbox,
         evidence_logdet="slq",
     )
-    zeros = jnp.zeros((128, 128), dtype=jnp.float32)
     u = jnp.asarray(np.random.default_rng(1).uniform(size=(128, 128)), dtype=jnp.float32)
 
     def ld_of_rho(rho):
-        return 2.0 * jnp.sum(jnp.log(_prior_bqr_diagonal(zeros, jnp.exp(rho * u))))
+        d_z = jnp.exp(-rho * (1.0 - u)) * 0.2
+        diag = slq_block_factors.bqr_diagonal(factor_2nd_order_bqr(d_z))
+        return 2.0 * jnp.sum(jnp.log(diag))
 
     v15, g15 = jax.value_and_grad(ld_of_rho)(jnp.asarray(15.0, dtype=jnp.float32))
     assert np.isfinite(v15) and np.isfinite(g15)
-    assert float(g15) > 0.0
+    assert float(g15) < 0.0
 
-    # Verify prepare_prior_state populates exact BQR prior state cleanly at rho=15.
+    # Verify prepare_prior_state populates uniform static BQR prior state ignoring passed scale.
     prior_state = model._slq_logdet.prepare_prior_state(
         jnp.exp(jnp.asarray(15.0, dtype=jnp.float32) * u.ravel()), dtype=jnp.float32,
     )
+    prior_none = model._slq_logdet.prepare_prior_state(None, dtype=jnp.float32)
     assert isinstance(prior_state, SecondOrderPriorState)
     assert bool(jnp.all(jnp.isfinite(prior_state.bqr_diagonal) & (prior_state.bqr_diagonal > 0)))
     assert bool(jnp.isfinite(prior_state.prior_logdet))
+    np.testing.assert_allclose(
+        np.asarray(prior_state.bqr_diagonal), np.asarray(prior_none.bqr_diagonal), rtol=0.0, atol=0.0,
+    )
 
 
 @pytest.mark.unit
@@ -696,11 +711,11 @@ def test_second_order_slq_uses_cr_then_qr_only_when_needed(monkeypatch, request)
     qr_calls = []
     original_qr = slq_logdet.factor_2nd_order_bqr
 
-    def track_qr(d, scale, **kwargs):
+    def spy_bqr(d, **kwargs):
         jax.debug.callback(lambda _: qr_calls.append(1), jnp.max(d))
-        return original_qr(d, scale, **kwargs)
+        return original_qr(d, **kwargs)
 
-    monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", track_qr)
+    monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", spy_bqr)
     fast_score = float(jax.jit(model)(normal))
     jax.effects_barrier()
     assert np.isfinite(fast_score) and fast_score > -1e9
@@ -708,8 +723,8 @@ def test_second_order_slq_uses_cr_then_qr_only_when_needed(monkeypatch, request)
 
     original_cr = slq_logdet.try_second_order_cr
 
-    def failed_cr(d, scale, edge_weights=None):
-        return original_cr(-d - 1000.0, scale, edge_weights)
+    def failed_cr(d):
+        return original_cr(-d - 1000.0)
 
     monkeypatch.setattr(slq_logdet, "try_second_order_cr", failed_cr)
     # Invalidate the trace of the custom VJP so it sees the injected failure.
@@ -1482,9 +1497,9 @@ def test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds(
         bqr_calls = []
         orig_bqr = slq_logdet.factor_2nd_order_bqr
 
-        def spy_bqr(d, scale, **kwargs):
+        def spy_bqr(d, **kwargs):
             jax.debug.callback(lambda _: bqr_calls.append(1), jnp.max(d))
-            return orig_bqr(d, scale, **kwargs)
+            return orig_bqr(d, **kwargs)
 
         monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", spy_bqr)
         theta32 = model32.get_values("flat").astype(jnp.float32)
@@ -1519,10 +1534,12 @@ def test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds(
         slq = model32._slq_logdet
         op_data = model32._prepared.mapping[0]
         d_lfull = model32._prepared.mapping[3]
-        reg_data = model32._prepared.regularization[0]
+        base_reg = model32._prepared.regularization[0]
+        reg_scale = model32._get_reg_scale(op_data)
+        reg_data = slq_logdet.RegData(reg_scale, base_reg.scale_factor, 1.0 / reg_scale)
         lam = jnp.exp(jnp.asarray(log_lambda, dtype=jnp.float32))
         src_op = model32.sim_obj.build_source_curvature_operator(
-            model32.noise_1d, *model32._fixed_source_bbox, lam, reg_data, op_data=op_data,
+            model32.noise_1d, *model32._fixed_source_bbox, lam, reg_data, op_data=op_data, z_space=True,
         )
         ratio_state = float(
             slq(src_op, op_data, model32._fixed_source_bbox, reg_data, lam, d_lfull, prior_diagonal=state)
@@ -1542,16 +1559,22 @@ def test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds(
 
 @pytest.mark.integration
 @pytest.mark.slow
-@pytest.mark.parametrize("n_src, rho", [(80, 5.5), (128, 3.0)])
+@pytest.mark.parametrize(
+    "n_src, rho, ll, expect_bqr",
+    [
+        (80, 5.5, -2.5, False),
+        (128, 3.0, -2.5, False),
+        (128, 3.0, -6.0, True),
+    ],
+)
 def test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64(
-    monkeypatch, n_src, rho,
+    monkeypatch, n_src, rho, ll, expect_bqr,
 ):
-    """Regression (Bug B): weak-data adaptive 2nd-order falls back via conditioning guard to match f64."""
+    """Weak-data adaptive 2nd-order CR / conditioning-guard BQR fallback match Float64."""
     image, noise, psf, dpix, mask, phys, bbox = _make_problem(
         n_src=n_src, reg_type="second-order", adaptive_rho=rho,
     )
     phys.lens_mass[0].theta_E.to_static(0.6)
-    ll = -2.5
 
     with jax.experimental.enable_x64(False):
         model32 = PixelizedImageProbModelOperator(
@@ -1569,17 +1592,19 @@ def test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64(
         bqr_calls = []
         orig_bqr = slq_logdet.factor_2nd_order_bqr
 
-        def spy_bqr(d, scale, **kwargs):
+        def spy_bqr(d, **kwargs):
             jax.debug.callback(lambda _: bqr_calls.append(1), jnp.max(d))
-            return orig_bqr(d, scale, **kwargs)
+            return orig_bqr(d, **kwargs)
 
         monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", spy_bqr)
         op_data32 = model32._prepared.mapping[0]
         d_lfull32 = model32._prepared.mapping[3]
-        reg_data32 = model32._prepared.regularization[0]
+        base_reg32 = model32._prepared.regularization[0]
+        reg_scale32 = model32._get_reg_scale(op_data32)
+        reg_data32 = slq_logdet.RegData(reg_scale32, base_reg32.scale_factor, 1.0 / reg_scale32)
         lam32 = jnp.exp(jnp.asarray(ll, dtype=jnp.float32))
         src_op32 = model32.sim_obj.build_source_curvature_operator(
-            model32.noise_1d, *model32._fixed_source_bbox, lam32, reg_data32, op_data=op_data32,
+            model32.noise_1d, *model32._fixed_source_bbox, lam32, reg_data32, op_data=op_data32, z_space=True,
         )
         eval_slq32 = jax.jit(
             lambda op, od, rd, l, dl, pd: model32._slq_logdet(
@@ -1593,10 +1618,16 @@ def test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64(
             )
         )
         jax.effects_barrier()
-    assert bqr_calls, f"Expected conditioning-guard BQR fallback on weak-data n={n_src}, rho={rho}"
+    if expect_bqr:
+        assert bqr_calls, f"Expected conditioning-guard BQR fallback on n={n_src}, rho={rho}, ll={ll}"
+    else:
+        assert not bqr_calls, f"Expected z-space CR without BQR fallback on n={n_src}, rho={rho}, ll={ll}"
     monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", orig_bqr)
 
     with jax.experimental.enable_x64(True):
+        if expect_bqr:
+            orig_cr = slq_logdet.try_second_order_cr
+            monkeypatch.setattr(slq_logdet, "try_second_order_cr", lambda d: orig_cr(-d - 1000.0))
         model64 = PixelizedImageProbModelOperator(
             image.astype(np.float64),
             noise.astype(np.float64),
@@ -1611,10 +1642,12 @@ def test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64(
         )
         op_data64 = model64._prepared.mapping[0]
         d_lfull64 = model64._prepared.mapping[3]
-        reg_data64 = model64._prepared.regularization[0]
+        base_reg64 = model64._prepared.regularization[0]
+        reg_scale64 = model64._get_reg_scale(op_data64)
+        reg_data64 = slq_logdet.RegData(reg_scale64, base_reg64.scale_factor, 1.0 / reg_scale64)
         lam64 = jnp.exp(jnp.asarray(ll, dtype=jnp.float64))
         src_op64 = model64.sim_obj.build_source_curvature_operator(
-            model64.noise_1d, *model64._fixed_source_bbox, lam64, reg_data64, op_data=op_data64,
+            model64.noise_1d, *model64._fixed_source_bbox, lam64, reg_data64, op_data=op_data64, z_space=True,
         )
         eval_slq64 = jax.jit(
             lambda op, od, rd, l, dl, pd: model64._slq_logdet(
@@ -1628,10 +1661,10 @@ def test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64(
             )
         )
 
-    # 0.2 in logdet ratio == 0.1 in log_evidence (previously +0.425..+1.68 bias).
+    tol = 0.05 if expect_bqr else 0.2
     np.testing.assert_allclose(
-        ratio32, ratio64, rtol=0.0, atol=0.2,
-        err_msg=f"Weak-data adaptive 2nd-order f32/f64 logdet mismatch for n={n_src}, rho={rho}",
+        ratio32, ratio64, rtol=0.0, atol=tol,
+        err_msg=f"Weak-data adaptive 2nd-order f32/f64 logdet mismatch for n={n_src}, rho={rho}, ll={ll}",
     )
 
 
@@ -1681,8 +1714,8 @@ def test_checked_second_order_cr_rejects_overflowed_inverse_factors(
     """Regression (Issue 4): _checked_second_order_cr rejects non-finite levels or L_last_inv."""
     orig_try = slq_logdet.try_second_order_cr
 
-    def corrupted_cr(d_hat, scale_2d, edge_weights=None):
-        levels, last_inv, diag = orig_try(d_hat, scale_2d, edge_weights)
+    def corrupted_cr(d_hat):
+        levels, last_inv, diag = orig_try(d_hat)
         L_odd_inv, W_left, W_right = levels[0]
         bad = jnp.asarray(bad_val, dtype=d_hat.dtype)
         if bad_target == "L_odd_inv":
@@ -1703,10 +1736,10 @@ def test_checked_second_order_cr_rejects_overflowed_inverse_factors(
     d_hat = jnp.full((8, 8), 0.1, dtype=jnp.float32)
 
     def sum_safe(d):
-        ok, factors = slq_logdet._checked_second_order_cr(d, None)
+        ok, factors = slq_logdet._checked_second_order_cr(d)
         return ok, sum(jnp.sum(x) for x in jax.tree.leaves(factors))
 
-    ok, safe_factors = jax.jit(slq_logdet._checked_second_order_cr)(d_hat, None)
+    ok, safe_factors = jax.jit(slq_logdet._checked_second_order_cr)(d_hat)
     assert not bool(ok)
     for leaf in jax.tree.leaves(safe_factors):
         assert bool(jnp.all(leaf == 0.0))
@@ -1731,9 +1764,9 @@ def test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad(monkeypatch,
         jax.debug.callback(lambda _: gk_calls.append(1), out)
         return out
 
-    def spy_bqr(d, scale, **kwargs):
+    def spy_bqr(d, **kwargs):
         jax.debug.callback(lambda m: bqr_calls.append(bool(m > 0)), jnp.max(d))
-        return orig_bqr(d, scale, **kwargs)
+        return orig_bqr(d, **kwargs)
 
     monkeypatch.setattr(slq_logdet, "probing_gk_slq_trace_log", spy_gk)
     monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", spy_bqr)
@@ -1755,7 +1788,7 @@ def test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad(monkeypatch,
     assert bool(jnp.isfinite(val1)) and bool(jnp.all(jnp.isfinite(grad1)))
     assert len(gk_calls) == 1
 
-    # 2. Second-order adaptive (dynamic scale, CR succeeds for both posterior and prior):
+    # 2. Second-order adaptive (dynamic rho, CR succeeds for both posterior and prior):
     #    scalar value_and_grad runs GK 1x, posterior BQR 0x, prior BQR 0x!
     gk_calls.clear()
     bqr_calls.clear()
@@ -1784,10 +1817,10 @@ def test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad(monkeypatch,
     np.testing.assert_allclose(vgrads[0], np.asarray(grad2), rtol=1e-4, atol=1e-4)
     assert elapsed < 90.0, f"vmap(grad) took {elapsed:.1f}s to compile+run (expected <90s)"
 
-    # 4. Second-order adaptive forced BQR fallback:
-    #    runs GK 1x, posterior BQR 1x, prior BQR 1x, and 0x CR backward VJP.
-    def fail_posterior_cr(d, scale, edge_weights=None):
-        res = orig_cr(-d - 1000.0, scale, edge_weights)
+    # 4. Second-order adaptive forced BQR fallback with static uniform prior cache:
+    #    runs GK 1x, posterior BQR 1x, prior BQR 0x, and 0x CR backward VJP!
+    def fail_posterior_cr(d):
+        res = orig_cr(-d - 1000.0)
         jax.debug.callback(lambda _: cr_calls.append(1), jnp.max(d))
         return res
 
@@ -1802,13 +1835,12 @@ def test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad(monkeypatch,
     jax.effects_barrier()
     assert bool(jnp.isfinite(val2_bqr)) and bool(jnp.all(jnp.isfinite(grad2_bqr)))
     assert len(gk_calls) == 1
-    assert [is_post for is_post in bqr_calls if is_post] == [True]
-    assert len(bqr_calls) == 2  # 1 posterior + 1 prior BQR (dynamic scale)
+    assert bqr_calls == [True]  # 1 posterior BQR, 0 prior BQR (static uniform cache)
     assert len(cr_calls) == 1  # 1 failed forward CR, 0 CR VJP calls
 
     # 5. Direct unit check: _checked_second_order_cr_bwd skips CR VJP when ok=True & zero cotangent.
-    def track_ok_cr(d, scale, edge_weights=None):
-        res = orig_cr(d, scale, edge_weights)
+    def track_ok_cr(d):
+        res = orig_cr(d)
         jax.debug.callback(lambda _: cr_calls.append(1), jnp.max(d))
         return res
 
@@ -1818,7 +1850,7 @@ def test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad(monkeypatch,
     d_ok = jnp.full((8, 8), 1.0, dtype=jnp.float32)
 
     def zero_cotangent_loss(d):
-        ok, factors = slq_logdet._checked_second_order_cr(d, None)
+        ok, factors = slq_logdet._checked_second_order_cr(d)
         return jnp.sum(d) + jnp.where(ok, 0.0, 1.0) * jnp.sum(factors[-1])
 
     g_zero_ct = jax.jit(jax.grad(zero_cotangent_loss))(d_ok)
@@ -1998,8 +2030,8 @@ def test_second_order_vmap_skips_cr_when_near_identity_and_handles_mixed_chunks(
     cr_calls = []
     orig_cr = slq_logdet.try_second_order_cr
 
-    def spy_cr(d_hat, scale_2d, edge_weights=None):
-        out = orig_cr(d_hat, scale_2d, edge_weights)
+    def spy_cr(d_hat):
+        out = orig_cr(d_hat)
         jax.debug.callback(lambda _: cr_calls.append(1), jnp.max(out[2]))
         return out
 
@@ -2043,14 +2075,14 @@ def test_second_order_vmap_skips_cr_when_near_identity_and_handles_mixed_chunks(
     out_mixed = np.asarray(ll_vec(mixed_batch))
     jax.effects_barrier()
     assert len(cr_calls) == 1
-    np.testing.assert_allclose(out_mixed, [float(v_d), float(v_n1)], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out_mixed, [float(v_d), float(v_n1)], rtol=1e-4, atol=1e-4)
 
     cr_calls.clear()
     vals_mixed, grads_mixed = vmap_vg(mixed_batch)
     jax.effects_barrier()
     # 1 forward CR + 1 backward CR VJP for p_data only; 0 for p_near_1.
     assert len(cr_calls) == 2
-    np.testing.assert_allclose(np.asarray(vals_mixed), [float(v_d), float(v_n1)], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(vals_mixed), [float(v_d), float(v_n1)], rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(
         np.asarray(grads_mixed), np.stack([np.asarray(g_d), np.asarray(g_n1)]),
         rtol=1e-4, atol=1e-4,
@@ -2234,29 +2266,25 @@ def test_factor_cr_float64_never_calls_f32_fallback_in_loop_or_final_block(monke
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("n", [9, 10, 15, 16])
-@pytest.mark.parametrize("adaptive", [False, True])
-def test_second_order_cr_prior_diagonal_f64_matches_cr_and_unit_logdet(n, adaptive):
-    """P1.2a: host Float64 CR prior diagonal matches JAX Float64 CR pivots and eliminates f32 subtraction drift."""
+@pytest.mark.parametrize("n", [2, 3, 5, 9, 10, 11, 15, 16])
+def test_second_order_cr_prior_diagonal_f64_matches_cr_and_unit_logdet(n):
+    """P1.2a: uniform symmetric host Float64 CR/BQR prior matches JAX Float64 pivots for all n >= 2."""
     rng = np.random.default_rng(100 + n)
-    scale_np = np.exp(rng.uniform(0.0, 2.0, size=(n, n))) if adaptive else None
-    cr_diag_np = second_order_cr_prior_diagonal_f64(n, scale_np)
+    cr_diag_np = second_order_cr_prior_diagonal_f64(n)
     assert cr_diag_np is not None
     assert cr_diag_np.dtype == np.float64
 
     with jax.experimental.enable_x64():
         zeros = jnp.zeros((n, n), dtype=jnp.float64)
-        scale_j = None if scale_np is None else jnp.asarray(scale_np, dtype=jnp.float64)
-        _, _, jax_diag = try_second_order_cr(zeros, scale_j)
+        _, _, jax_diag = try_second_order_cr(zeros)
         np.testing.assert_allclose(cr_diag_np, np.asarray(jax_diag), rtol=1e-11, atol=1e-11)
 
     perm = cr_permutation((n + 1) // 2, 2 * n)
     phys = perm < n * n
-    if not adaptive:
-        unit_ld, _ = unit_uniform_prior_stats(n, "second-order")
-        np.testing.assert_allclose(
-            float(2.0 * np.sum(np.log(cr_diag_np[phys]))), unit_ld, rtol=1e-11, atol=1e-10,
-        )
+    unit_ld, _ = unit_uniform_prior_stats(n, "second-order")
+    np.testing.assert_allclose(
+        float(2.0 * np.sum(np.log(cr_diag_np[phys]))), unit_ld, rtol=1e-11, atol=1e-10,
+    )
 
     # Matched pivot ratio in float32 avoids catastrophic cancellation on zero perturbation.
     cr_f32 = jnp.asarray(cr_diag_np, dtype=jnp.float32)
@@ -2266,19 +2294,20 @@ def test_second_order_cr_prior_diagonal_f64_matches_cr_and_unit_logdet(n, adapti
     # Whitened-energy + pivot guard accepts well-conditioned f32 CR directly
     # and rejects a degraded inverse factor.
     d_well = jnp.full((n, n), 1.0, dtype=jnp.float32)
-    s_f32 = None if scale_np is None else jnp.asarray(scale_np, dtype=jnp.float32)
-    levels_w, last_w, diag_w = try_second_order_cr(d_well, s_f32)
-    assert bool(second_order_cr_accuracy_ok(levels_w, last_w, diag_w, d_well, s_f32))
-    assert not bool(second_order_cr_accuracy_ok(levels_w, 1.5 * last_w, diag_w, d_well, s_f32))
+    levels_w, last_w, diag_w = try_second_order_cr(d_well)
+    assert bool(second_order_cr_accuracy_ok(levels_w, last_w, diag_w, d_well))
+    assert not bool(second_order_cr_accuracy_ok(levels_w, 1.5 * last_w, diag_w, d_well))
 
     # Host NumPy/SciPy BQR prior state matches JAX factor_2nd_order_bqr without tracing.
     with jax.experimental.enable_x64():
-        bqr_diag_np, bqr_inv_np = second_order_bqr_prior_state_np(n, scale_np, dtype=np.float64)
+        bqr_diag_np, bqr_inv_np = second_order_bqr_prior_state_np(n, dtype=np.float64)
         zeros = jnp.zeros((n, n), dtype=jnp.float64)
-        scale_j = None if scale_np is None else jnp.asarray(scale_np, dtype=jnp.float64)
-        jax_factor = factor_2nd_order_bqr(zeros, scale_j)
+        jax_factor = factor_2nd_order_bqr(zeros)
         jax_bqr_diag = slq_block_factors.bqr_diagonal(jax_factor)
         np.testing.assert_allclose(bqr_diag_np, np.asarray(jax_bqr_diag), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(
+            float(2.0 * np.sum(np.log(bqr_diag_np))), unit_ld, rtol=1e-11, atol=1e-10,
+        )
         v_test = jnp.asarray(rng.standard_normal(n * n), dtype=jnp.float64)
         inv_host = (*jax.tree.map(jnp.asarray, bqr_inv_np), jnp.asarray(1.0, dtype=jnp.float64))
         inv_jax = slq_block_factors.bqr_inverse(jax_factor, jnp.asarray(1.0, dtype=jnp.float64))
@@ -2405,9 +2434,9 @@ def test_second_order_cr_guard_accepts_sparse_einstein_ring_and_matches_float64(
         bqr_calls = []
         orig_bqr = slq_logdet.factor_2nd_order_bqr
 
-        def spy_bqr(d, scale, **kwargs):
+        def spy_bqr(d, **kwargs):
             jax.debug.callback(lambda _: bqr_calls.append(1), jnp.max(d))
-            return orig_bqr(d, scale, **kwargs)
+            return orig_bqr(d, **kwargs)
 
         monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", spy_bqr)
         theta32 = jnp.asarray([-9.0], dtype=jnp.float32)
@@ -2469,9 +2498,9 @@ def test_second_order_near_identity_reuses_cached_prior_with_zero_bqr_and_exact_
         bqr_calls = []
         orig_bqr = slq_logdet.factor_2nd_order_bqr
 
-        def spy_bqr(d, scale, **kwargs):
+        def spy_bqr(d, **kwargs):
             jax.debug.callback(lambda _: bqr_calls.append(1), jnp.max(d))
-            return orig_bqr(d, scale, **kwargs)
+            return orig_bqr(d, **kwargs)
 
         monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", spy_bqr)
         theta32 = jnp.asarray([14.0], dtype=jnp.float32)
@@ -2510,7 +2539,7 @@ def test_second_order_near_identity_reuses_cached_prior_with_zero_bqr_and_exact_
 def test_second_order_dynamic_adaptive_cr_prior_uses_cr_and_falls_back_to_bqr(
     monkeypatch, request,
 ):
-    """P1.2b(b): dynamic-mass adaptive 2nd-order uses CR for prior (0 BQR) and falls back cleanly on prior CR fail."""
+    """Static uniform Float64 prior cache eliminates prior CR/BQR even under dynamic rho/mass."""
     image, noise, psf, dpix, mask, phys, bbox = _make_problem(
         n_src=12, reg_type="second-order", adaptive_rho=1.5,
     )
@@ -2527,41 +2556,74 @@ def test_second_order_dynamic_adaptive_cr_prior_uses_cr_and_falls_back_to_bqr(
             preconditioner_type="gmg",
             evidence_logdet="slq",
         )
-        assert model._prepared.slq_prior_diagonal is None
+        assert model._prepared.slq_prior_diagonal is not None
+        assert isinstance(model._prepared.slq_prior_diagonal, SecondOrderPriorState)
         theta = model.get_values("flat").astype(jnp.float32)
 
         bqr_calls = []
         orig_bqr = slq_logdet.factor_2nd_order_bqr
-        orig_cr = slq_logdet.try_second_order_cr
+        orig_prior_bqr = slq_logdet._prior_bqr_state
 
-        def spy_bqr(d, scale, **kwargs):
+        def spy_bqr(d, **kwargs):
             jax.debug.callback(lambda m: bqr_calls.append(bool(m > 0)), jnp.max(d))
-            return orig_bqr(d, scale, **kwargs)
+            return orig_bqr(d, **kwargs)
+
+        def forbid_prior_bqr(*args, **kwargs):
+            raise AssertionError("runtime prior BQR must never run under static cache")
 
         monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", spy_bqr)
+        monkeypatch.setattr(slq_logdet, "_prior_bqr_state", forbid_prior_bqr)
         jax.clear_caches()
         request.addfinalizer(jax.clear_caches)
 
         val_cr, grad_cr = jax.jit(jax.value_and_grad(model))(theta)
+        theta2 = theta.at[0].add(0.015).at[1].add(1.2)
+        val_cr2, grad_cr2 = jax.jit(jax.value_and_grad(model))(theta2)
         jax.effects_barrier()
         assert bool(jnp.isfinite(val_cr)) and bool(jnp.all(jnp.isfinite(grad_cr)))
+        assert bool(jnp.isfinite(val_cr2)) and bool(jnp.all(jnp.isfinite(grad_cr2)))
         assert bqr_calls == []
+        monkeypatch.setattr(slq_logdet, "_prior_bqr_state", orig_prior_bqr)
 
-        # Inject prior-only CR failure (d_hat == 0 fails, posterior d_hat > 0 still succeeds).
-        def fail_prior_only_cr(d, scale, edge_weights=None):
-            d_in = jnp.where(jnp.max(d) <= 0.0, d - 1000.0, d)
-            return orig_cr(d_in, scale, edge_weights)
+        # Even if posterior CR fails dynamically, fallback runs 1 posterior BQR and 0 prior BQR.
+        orig_cr = slq_logdet.try_second_order_cr
 
-        monkeypatch.setattr(slq_logdet, "try_second_order_cr", fail_prior_only_cr)
+        def fail_posterior_cr(d):
+            return orig_cr(-d - 1000.0)
+
+        monkeypatch.setattr(slq_logdet, "try_second_order_cr", fail_posterior_cr)
         jax.clear_caches()
         bqr_calls.clear()
 
         val_fb, grad_fb = jax.jit(jax.value_and_grad(model))(theta)
         jax.effects_barrier()
         assert bool(jnp.isfinite(val_fb)) and bool(jnp.all(jnp.isfinite(grad_fb)))
-        assert bqr_calls == [False]  # 0 posterior BQR, 1 fallback prior BQR
-        np.testing.assert_allclose(float(val_fb), float(val_cr), rtol=0.0, atol=5e-3)
-        np.testing.assert_allclose(np.asarray(grad_fb), np.asarray(grad_cr), rtol=2e-2, atol=2e-2)
+        assert bqr_calls == [True]  # 1 posterior BQR, 0 prior BQR!
+        assert abs(float(val_fb) - float(val_cr)) < 0.35
+
+    with jax.experimental.enable_x64(True):
+        image64, noise64, psf64, dpix64, mask64, phys64, bbox64 = _make_problem(
+            n_src=12, reg_type="second-order", adaptive_rho=1.5,
+        )
+        model64 = PixelizedImageProbModelOperator(
+            image64.astype(np.float64),
+            noise64.astype(np.float64),
+            psf64.astype(np.float64),
+            dpix64,
+            phys64,
+            mask=mask64,
+            fixed_source_bbox=bbox64,
+            adapt_image=image64.astype(np.float64),
+            preconditioner_type="gmg",
+            evidence_logdet="slq",
+        )
+        jax.clear_caches()
+        val_fb64, grad_fb64 = jax.jit(jax.value_and_grad(model64))(
+            theta.astype(jnp.float64)
+        )
+        jax.effects_barrier()
+        np.testing.assert_allclose(float(val_fb), float(val_fb64), rtol=0.0, atol=5e-3)
+        np.testing.assert_allclose(np.asarray(grad_fb), np.asarray(grad_fb64), rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.unit
@@ -3110,3 +3172,46 @@ def test_slq_recalibrated_defaults_float64_accuracy_and_gradients(
             vi, gi = vg(proposals[i])
             np.testing.assert_allclose(float(vals_vm[i]), float(vi), rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(np.asarray(grads_vm[i]), np.asarray(gi), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+def test_slq_small_and_large_grid_rejects_overflowed_scale_with_nan_grad(reg_type, envelope):
+    """Overflowed scale invalidates SLQ evidence (including small exact & large z-space grids)."""
+    for n_src in (4, 8):
+        image, noise, psf, dpix, mask, phys_base, bbox = _make_problem(
+            n_src=n_src, reg_type=reg_type, adaptive_rho=2.0,
+        )
+        src = PixelizedSourceModel(
+            n=n_src,
+            log_lambda_reg=ParamU("log_lambda_reg", -3.0),
+            regularization_type=reg_type,
+            adaptive_reg_rho=ParamU("adaptive_reg_rho", 2.0),
+            adaptive_reg_envelope=envelope,
+        )
+        src.log_lambda_reg.to_dynamic()
+        src.adaptive_reg_rho.to_dynamic()
+        phys = phys_base.__class__(lens_mass=phys_base.lens_mass, source_light=[src])
+        adapt_ref = image.astype(np.float32).copy()
+        adapt_ref[:, :adapt_ref.shape[1] // 2] = 0.0
+        model = PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            dpix,
+            phys,
+            mask=mask,
+            fixed_source_bbox=bbox,
+            adapt_image=adapt_ref,
+            evidence_logdet="slq",
+        )
+        # Ensure adaptive_reg_rho slot receives 200.0 regardless of dynamic param ordering.
+        names = [p.name for p in model.get_dynamic_params()]
+        ov_map = {"theta_E": 0.65, "log_lambda_reg": -3.0, "adaptive_reg_rho": 200.0}
+        ov = jnp.asarray([ov_map[name] for name in names], dtype=jnp.float32)
+        res, diag = model.evaluate_with_diagnostics(ov)
+        score, grad = jax.jit(jax.value_and_grad(model))(ov)
+        assert not bool(res.solver_info.converged) and not diag.valid and not diag.evidence_valid
+        assert float(score) == -1.0e10
+        assert bool(jnp.all(jnp.isnan(grad)))

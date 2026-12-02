@@ -607,33 +607,28 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
 
     def _get_slq_prior_state(self, dtype=None):
-        """Lazily compute and cache the fixed-scale SLQ prior state (tracer-safe)."""
+        """Lazily compute and cache the uniform symmetric SLQ prior state (tracer-safe)."""
         if self._prepared._slq_prior_override is not _UNSET:
             return self._prepared._slq_prior_override
-        regularization = self._prepared.regularization
-        if self._slq_logdet is None or (
-            regularization is None and self._adapt_brightness is not None
-        ):
+        if self._slq_logdet is None:
             return None
         target_dtype = (
             self._default_slq_prior_dtype if dtype is None else jnp.dtype(dtype)
         )
         canon_dtype = jax.dtypes.canonicalize_dtype(target_dtype)
-        scale = None if regularization is None else regularization[0].scale
         cache_key = (
             canon_dtype,
             getattr(jax.config, "jax_default_device", None),
-            id(scale),
         )
         cache = self._slq_prior_cache
         if cache_key in cache:
             return cache[cache_key]
         if hasattr(self._slq_logdet, "prepare_prior_state"):
             state = self._slq_logdet.prepare_prior_state(
-                scale, dtype=canon_dtype,
+                None, dtype=canon_dtype,
             )
         elif hasattr(self._slq_logdet, "prepare_prior_diagonal"):
-            state = self._slq_logdet.prepare_prior_diagonal(scale)
+            state = self._slq_logdet.prepare_prior_diagonal(None)
         else:
             return None
         # Never cache JAX tracers when first invoked inside jax.jit/vmap; cache
@@ -1284,7 +1279,7 @@ class PixelizedImageProbModelOperator(ck.Module):
 
             def _build_src_op(b_box, lam, r_data, op_d):
                 return self.sim_obj.build_source_curvature_operator(
-                    self.noise_1d, *b_box, lam, r_data, op_data=op_d,
+                    self.noise_1d, *b_box, lam, r_data, op_data=op_d, z_space=True,
                 )
 
             def _run_solve(b_box, lam, r_data, precond, op_d, s_rhs, src_op):
@@ -1297,6 +1292,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     source_rhs=s_rhs,
                     lens_matrix=None,
                     source_operator=src_op,
+                    return_z=True,
                 )
 
             (
@@ -1325,7 +1321,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 forward_model=lambda s, b_box, op_d: self.sim_obj.forward_model(
                     s, *b_box, op_data=op_d,
                 ),
-                reg_matvec=self._reg_matvec,
+                reg_matvec=self._uniform_reg_matvec,
                 apply_source_data_adjoint=self.sim_obj.apply_source_data_adjoint,
             )
             source = linear_params[:n_source]
@@ -1417,7 +1413,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             if evidence_floor is not None:
                 log_evidence, evidence_valid = score_with_evidence_floor(
                     certified_low=certified_low,
-                    solver_converged=solver_info.converged,
+                    solver_converged=primary_converged,
                     fit_score=fit_score,
                     position_penalty=position_penalty,
                     n_data=self.data_1d.size,

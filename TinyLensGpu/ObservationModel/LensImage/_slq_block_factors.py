@@ -17,8 +17,6 @@ import scipy.linalg as spla
 from jax import Array, lax
 
 from TinyLensGpu.utils.inversion._reg_stencils import (
-    AdaptiveEdgeWeights,
-    compute_adaptive_edge_weights,
     make_1d_reg_factor_f64,
     second_order_diag,
 )
@@ -33,38 +31,20 @@ CR_2ND_ORDER_PRIOR_ENERGY_MAX_TOL = 0.15
 CR_2ND_ORDER_PRIOR_COARSE_MAX_TOL = 0.10
 
 
-def _resolve_first_order_weights(
-    n: int,
-    dtype,
-    scale_2d: Array | None,
-    edge_weights: AdaptiveEdgeWeights | None = None,
-) -> tuple[Array, Array]:
-    ew = (
-        edge_weights
-        if edge_weights is not None
-        else compute_adaptive_edge_weights(scale_2d, "first-order")
-    )
-    w_x = jnp.ones((n, n - 1), dtype=dtype) if ew.w_x is None else ew.w_x.astype(dtype)
-    w_y = jnp.ones((n - 1, n), dtype=dtype) if ew.w_y is None else ew.w_y.astype(dtype)
-    return w_x, w_y
+def _top_boundary_qr_factor_f64(n: int) -> np.ndarray:
+    """Return exact ``(2n, 2n)`` upper-triangular top-boundary factor for 2nd-order ``L_sym``.
 
-
-def _resolve_second_order_weights(
-    n: int,
-    dtype,
-    scale_2d: Array | None,
-    edge_weights: AdaptiveEdgeWeights | None = None,
-) -> tuple[Array, Array, Array, Array]:
-    ew = (
-        edge_weights
-        if edge_weights is not None
-        else compute_adaptive_edge_weights(scale_2d, "second-order")
-    )
-    w_x2 = jnp.ones((n, n - 2), dtype=dtype) if ew.w_x2 is None else ew.w_x2.astype(dtype)
-    w_y2 = jnp.ones((n - 2, n), dtype=dtype) if ew.w_y2 is None else ew.w_y2.astype(dtype)
-    w_xn = jnp.ones((n,), dtype=dtype) if ew.w_x2n is None else ew.w_x2n.astype(dtype)
-    w_yn = jnp.ones((n,), dtype=dtype) if ew.w_y2n is None else ew.w_y2n.astype(dtype)
-    return w_x2, w_y2, w_xn, w_yn
+    The top 0th-order row ``x_0`` and top 1st-difference row ``x_1 - x_0`` have
+    joint Gram ``[[2 I_n, -I_n], [-I_n, I_n]] = R_top^T R_top``.
+    """
+    m = 2 * n
+    r_top = np.zeros((m, m), dtype=np.float64)
+    idx = np.arange(n)
+    inv_sqrt2 = 1.0 / np.sqrt(2.0)
+    r_top[idx, idx] = np.sqrt(2.0)
+    r_top[idx, n + idx] = -inv_sqrt2
+    r_top[n + idx, n + idx] = inv_sqrt2
+    return r_top
 
 
 def cr_permutation(n_blocks: int, block_dim: int) -> np.ndarray:
@@ -119,31 +99,31 @@ def build_block_tridiag_1st_order(
     d_2d: Array,
     lam: Array,
     span: Array,
-    scale_2d: Array | None = None,
-    *,
-    edge_weights: AdaptiveEdgeWeights | None = None,
 ) -> tuple[Array, Array]:
-    """Build block-tridiagonal ``(A_blocks, B_blocks)`` for 1st-order ``D + lam * R``."""
+    """Build block-tridiagonal ``(A_blocks, B_blocks)`` for uniform symmetric 1st-order ``D + lam * Q0_sym``."""
     n = d_2d.shape[0]
     dtype = d_2d.dtype
-    lam_sf = lam * (((n - 1) / span) ** 2)
-    w_x, w_y = _resolve_first_order_weights(n, dtype, scale_2d, edge_weights)
-
-    dx = jnp.pad(w_x, ((0, 0), (0, 1))) + jnp.pad(w_x, ((0, 0), (1, 0)))
-    dx = dx.at[:, -1].add(1.0)
-    dy = jnp.pad(w_y, ((0, 1), (0, 0))) + jnp.pad(w_y, ((1, 0), (0, 0)))
-    dy = dy.at[-1, :].add(1.0)
-    diag_rows = d_2d + lam_sf * (dx + dy)
-    off_x = -lam_sf * w_x
-    b_diag = -lam_sf * w_y
+    lam_sf = (
+        lam * (((n - 1) / span) ** 2)
+        if n > 1
+        else jnp.asarray(lam, dtype=dtype)
+    )
+    L_sym = make_1d_reg_factor_f64(n, "first-order")
+    T_sym = 0.5 * (L_sym.T @ L_sym + (L_sym.T @ L_sym).T)
+    v0 = jnp.asarray(np.diag(T_sym), dtype=dtype)
+    diag_rows = d_2d + lam_sf * (v0[None, :] + v0[:, None])
 
     idx_d = jnp.arange(n)
-    idx_o = jnp.arange(n - 1)
-    A_blocks = jnp.zeros((n, n, n), dtype=dtype)
-    A_blocks = A_blocks.at[:, idx_d, idx_d].set(diag_rows)
-    A_blocks = A_blocks.at[:, idx_o, idx_o + 1].set(off_x)
-    A_blocks = A_blocks.at[:, idx_o + 1, idx_o].set(off_x)
-    B_blocks = jax.vmap(jnp.diag)(b_diag)
+    A_blocks = jnp.zeros((n, n, n), dtype=dtype).at[:, idx_d, idx_d].set(diag_rows)
+    if n > 1:
+        v1 = jnp.asarray(np.diag(T_sym, 1), dtype=dtype)
+        off_x = lam_sf * v1[None, :]
+        idx_o = jnp.arange(n - 1)
+        A_blocks = A_blocks.at[:, idx_o, idx_o + 1].set(off_x).at[:, idx_o + 1, idx_o].set(off_x)
+        b_diag = lam_sf * jnp.broadcast_to(v1[:, None], (n - 1, n))
+        B_blocks = jax.vmap(jnp.diag)(b_diag)
+    else:
+        B_blocks = jnp.zeros((0, n, n), dtype=dtype)
     return A_blocks, B_blocks
 
 
@@ -151,11 +131,8 @@ def build_block_tridiag_2nd_order(
     d_2d: Array,
     lam: Array,
     span: Array,
-    scale_2d: Array | None = None,
-    *,
-    edge_weights: AdaptiveEdgeWeights | None = None,
 ) -> tuple[Array, Array, int]:
-    """Build row-paired block-tridiagonal ``(A_blocks, B_blocks, pad)`` for 2nd-order ``D + lam * R``.
+    """Build row-paired block-tridiagonal ``(A_blocks, B_blocks, pad)`` for uniform symmetric 2nd-order ``D + lam * Q0_sym``.
 
     Grouping consecutive rows ``(2k, 2k + 1)`` turns the block-pentadiagonal
     second-order system into an exact block-tridiagonal matrix with
@@ -164,40 +141,30 @@ def build_block_tridiag_2nd_order(
     """
     n = d_2d.shape[0]
     dtype = d_2d.dtype
-    lam_sf = lam * (((n - 1) / span) ** 4)
+    lam_sf = (
+        lam * (((n - 1) / span) ** 4)
+        if n > 1
+        else jnp.asarray(lam, dtype=dtype)
+    )
     pad = n % 2
     n_pad = n + pad
     n_pairs = n_pad // 2
     m = 2 * n
 
-    w_x2, w_y2, w_xn, w_yn = _resolve_second_order_weights(
-        n, dtype, scale_2d, edge_weights,
+    L_sym = make_1d_reg_factor_f64(n, "second-order")
+    T_sym = 0.5 * (L_sym.T @ L_sym + (L_sym.T @ L_sym).T)
+    T_j = lam_sf * jnp.asarray(T_sym, dtype=dtype)
+    v0 = lam_sf * jnp.asarray(np.diag(T_sym), dtype=dtype)[:, None]
+    v1 = lam_sf * jnp.broadcast_to(
+        jnp.asarray(np.diag(T_sym, 1), dtype=dtype)[:, None], (max(n - 1, 0), n),
+    )
+    v2 = lam_sf * jnp.broadcast_to(
+        jnp.asarray(np.diag(T_sym, 2), dtype=dtype)[:, None], (max(n - 2, 0), n),
     )
 
-    v0 = jnp.zeros((n, n), dtype=dtype)
-    v1 = jnp.zeros((n - 1, n), dtype=dtype)
-    v2 = jnp.zeros((n - 2, n), dtype=dtype)
-    v0 = v0.at[:-2].add(w_y2).at[1:-1].add(4.0 * w_y2).at[2:].add(w_y2)
-    v1 = v1.at[:-1].add(-2.0 * w_y2).at[1:].add(-2.0 * w_y2)
-    v2 = v2 + w_y2
-    v0 = v0.at[n - 2].add(w_yn).at[n - 1].add(w_yn + 1.0)
-    v1 = v1.at[n - 2].add(-w_yn)
-    v0, v1, v2 = lam_sf * v0, lam_sf * v1, lam_sf * v2
-
-    H = jnp.zeros((n, n, n), dtype=dtype)
-    ix0 = jnp.arange(n - 2)
-    ix1 = jnp.arange(n - 1)
     ixd = jnp.arange(n)
-    h0 = jnp.zeros((n, n), dtype=dtype)
-    h0 = h0.at[:, :-2].add(w_x2).at[:, 1:-1].add(4.0 * w_x2).at[:, 2:].add(w_x2)
-    h0 = h0.at[:, n - 2].add(w_xn).at[:, n - 1].add(w_xn + 1.0)
-    h1 = jnp.zeros((n, n - 1), dtype=dtype)
-    h1 = h1.at[:, :-1].add(-2.0 * w_x2).at[:, 1:].add(-2.0 * w_x2)
-    h1 = h1.at[:, n - 2].add(-w_xn)
-    h2 = w_x2
-    H = H.at[:, ixd, ixd].set(d_2d + lam_sf * h0 + v0)
-    H = H.at[:, ix1, ix1 + 1].set(lam_sf * h1).at[:, ix1 + 1, ix1].set(lam_sf * h1)
-    H = H.at[:, ix0, ix0 + 2].set(lam_sf * h2).at[:, ix0 + 2, ix0].set(lam_sf * h2)
+    H = jnp.broadcast_to(T_j[None, :, :], (n, n, n))
+    H = H.at[:, ixd, ixd].add(d_2d + v0)
 
     if pad:
         H = jnp.concatenate([H, jnp.eye(n, dtype=dtype)[None, :, :]], axis=0)
@@ -211,9 +178,10 @@ def build_block_tridiag_2nd_order(
     A_p = A_p.at[:, ixd, n + ixd].set(v1[0::2])
 
     B_p = jnp.zeros((n_pairs - 1, m, m), dtype=dtype)
-    B_p = B_p.at[:, ixd, ixd].set(v2[0::2][: n_pairs - 1])
-    B_p = B_p.at[:, ixd, n + ixd].set(v1[1::2][: n_pairs - 1])
-    B_p = B_p.at[:, n + ixd, n + ixd].set(v2[1::2][: n_pairs - 1])
+    if n_pairs > 1:
+        B_p = B_p.at[:, ixd, ixd].set(v2[0::2][: n_pairs - 1])
+        B_p = B_p.at[:, ixd, n + ixd].set(v1[1::2][: n_pairs - 1])
+        B_p = B_p.at[:, n + ixd, n + ixd].set(v2[1::2][: n_pairs - 1])
     return A_p, B_p, pad
 
 
@@ -267,16 +235,12 @@ def _cr_diagonal_f64_np(A_blocks: np.ndarray, B_blocks: np.ndarray) -> np.ndarra
     return result
 
 
-def second_order_cr_prior_diagonal_f64(
-    n: int,
-    scale_2d: np.ndarray | None = None,
-) -> np.ndarray | None:
-    """Compute exact Float64 CR pivots of the unit-spacing 2nd-order prior.
+def second_order_cr_prior_diagonal_f64(n: int) -> np.ndarray | None:
+    """Compute exact Float64 CR pivots of the unit-spacing uniform symmetric 2nd-order prior.
 
     Runs row-paired Parallel Cyclic Reduction in host Float64 (independent of
     ``jax_enable_x64``) so Float32 posterior CR can form elementwise matched
     pivot ratios without subtracting large ``O(n^2)`` log-determinant sums.
-    Returns ``None`` if Float64 Cholesky fails (e.g. extreme adaptive contrast).
     """
     n = int(n)
     pad = n % 2
@@ -284,59 +248,15 @@ def second_order_cr_prior_diagonal_f64(
     n_pairs = n_pad // 2
     m = 2 * n
 
-    if scale_2d is None:
-        w_x2 = np.ones((n, max(n - 2, 0)), dtype=np.float64)
-        w_y2 = np.ones((max(n - 2, 0), n), dtype=np.float64)
-        w_xn = np.ones((n,), dtype=np.float64)
-        w_yn = np.ones((n,), dtype=np.float64)
-    else:
-        s = np.asarray(scale_2d, dtype=np.float64).reshape(n, n)
-        log_s = np.log(np.maximum(s, 1e-30))
-        if n > 2:
-            w_x2 = np.exp((log_s[:, :-2] + log_s[:, 1:-1] + log_s[:, 2:]) / 3.0)
-            w_y2 = np.exp((log_s[:-2, :] + log_s[1:-1, :] + log_s[2:, :]) / 3.0)
-        else:
-            w_x2 = np.ones((n, 0), dtype=np.float64)
-            w_y2 = np.ones((0, n), dtype=np.float64)
-        w_xn = np.exp(0.5 * (log_s[:, -2] + log_s[:, -1]))
-        w_yn = np.exp(0.5 * (log_s[-2, :] + log_s[-1, :]))
+    L_sym = make_1d_reg_factor_f64(n, "second-order")
+    T_sym = 0.5 * (L_sym.T @ L_sym + (L_sym.T @ L_sym).T)
+    v0 = np.diag(T_sym)[:, None]
+    v1 = np.broadcast_to(np.diag(T_sym, 1)[:, None], (max(n - 1, 0), n)).copy()
+    v2 = np.broadcast_to(np.diag(T_sym, 2)[:, None], (max(n - 2, 0), n)).copy()
 
-    v0 = np.zeros((n, n), dtype=np.float64)
-    v1 = np.zeros((n - 1, n), dtype=np.float64)
-    v2 = np.zeros((max(n - 2, 0), n), dtype=np.float64)
-    if n > 2:
-        v0[:-2] += w_y2
-        v0[1:-1] += 4.0 * w_y2
-        v0[2:] += w_y2
-        v1[:-1] += -2.0 * w_y2
-        v1[1:] += -2.0 * w_y2
-        v2 += w_y2
-    v0[n - 2] += w_yn
-    v0[n - 1] += w_yn + 1.0
-    v1[n - 2] += -w_yn
-
-    h0 = np.zeros((n, n), dtype=np.float64)
-    h1 = np.zeros((n, n - 1), dtype=np.float64)
-    if n > 2:
-        h0[:, :-2] += w_x2
-        h0[:, 1:-1] += 4.0 * w_x2
-        h0[:, 2:] += w_x2
-        h1[:, :-1] += -2.0 * w_x2
-        h1[:, 1:] += -2.0 * w_x2
-    h0[:, n - 2] += w_xn
-    h0[:, n - 1] += w_xn + 1.0
-    h1[:, n - 2] += -w_xn
-
-    H = np.zeros((n, n, n), dtype=np.float64)
     ixd = np.arange(n)
-    ix1 = np.arange(n - 1)
-    H[:, ixd, ixd] = h0 + v0
-    H[:, ix1, ix1 + 1] = h1
-    H[:, ix1 + 1, ix1] = h1
-    if n > 2:
-        ix0 = np.arange(n - 2)
-        H[:, ix0, ix0 + 2] = w_x2
-        H[:, ix0 + 2, ix0] = w_x2
+    H = np.broadcast_to(T_sym[None, :, :], (n, n, n)).copy()
+    H[:, ixd, ixd] += v0
 
     if pad:
         H = np.concatenate([H, np.eye(n, dtype=np.float64)[None, :, :]], axis=0)
@@ -360,70 +280,41 @@ def second_order_cr_prior_diagonal_f64(
 
 def second_order_bqr_prior_state_np(
     n: int,
-    scale_2d: np.ndarray | None = None,
     dtype=np.float32,
 ) -> tuple[np.ndarray, tuple]:
     """Compute host NumPy/SciPy Square-Root BQR prior pivots and inverse factor.
 
-    Evaluates the dimensionless unit-spacing 2nd-order prior (``d_hat = 0``) in
-    pure NumPy/SciPy (matching *dtype* for Householder QR pivot parity and
-    using Float64 triangular inversion cast to *dtype*) so
-    ``prepare_prior_state`` never invokes JAX-traced ``factor_2nd_order_bqr``
-    and always yields concrete host arrays even when called lazily inside
-    ``jax.jit``.
+    Evaluates the unit-spacing uniform symmetric 2nd-order prior (``d_hat = 0``)
+    in pure Float64 NumPy/SciPy using the symmetric ``(n + 2, n)`` factor
+    ``L_sym`` and exact top-boundary factor ``R_top``, then casts outputs to
+    ``dtype`` so ``prepare_prior_state`` never invokes JAX-traced BQR and always
+    caches concrete static arrays.
     """
     n = int(n)
     dt = np.dtype(dtype)
     m = 2 * n
 
-    if scale_2d is None:
-        wx2 = np.ones((n, max(n - 2, 0)), dtype=dt)
-        wxn = np.ones((n,), dtype=dt)
-        wy2 = np.ones((max(n - 2, 0), n), dtype=dt)
-        wyn = np.ones((n,), dtype=dt)
-    else:
-        s = np.asarray(scale_2d, dtype=np.float64).reshape(n, n)
-        log_s = np.log(np.maximum(s, 1e-30))
-        if n > 2:
-            wx2 = np.exp((log_s[:, :-2] + log_s[:, 1:-1] + log_s[:, 2:]) / 6.0).astype(dt)
-            wy2 = np.exp((log_s[:-2, :] + log_s[1:-1, :] + log_s[2:, :]) / 6.0).astype(dt)
-        else:
-            wx2 = np.ones((n, 0), dtype=dt)
-            wy2 = np.ones((0, n), dtype=dt)
-        wxn = np.exp(0.25 * (log_s[:, -2] + log_s[:, -1])).astype(dt)
-        wyn = np.exp(0.25 * (log_s[-2, :] + log_s[-1, :])).astype(dt)
+    L_sym = make_1d_reg_factor_f64(n, "second-order")
+    _, R_x = np.linalg.qr(L_sym, mode="reduced")
+    R_blk = np.zeros((m, m), dtype=np.float64)
+    R_blk[:n, :n] = R_x
+    R_blk[n:, n:] = R_x
 
-    # For d_hat == 0, Lx is already upper triangular (positive diagonal via
-    # sign flip on row n-2 leaves Lx^T Lx identical).
-    Lx = np.zeros((n, n, n), dtype=dt)
+    c0 = np.zeros((n, n), dtype=np.float64)
+    c1 = np.zeros((n, n), dtype=np.float64)
+    c2 = np.zeros((n, n), dtype=np.float64)
     if n > 2:
-        ix0 = np.arange(n - 2)
-        Lx[:, ix0, ix0] = wx2
-        Lx[:, ix0, ix0 + 1] = -2.0 * wx2
-        Lx[:, ix0, ix0 + 2] = wx2
-    Lx[:, n - 2, n - 2] = wxn
-    Lx[:, n - 2, n - 1] = -wxn
-    Lx[:, n - 1, n - 1] = 1.0
-
-    c0 = np.zeros((n, n), dtype=dt)
-    c1 = np.zeros((n, n), dtype=dt)
-    c2 = np.zeros((n, n), dtype=dt)
-    if n > 2:
-        c0[: n - 2] = wy2
-        c1[: n - 2] = -2.0 * wy2
-        c2[: n - 2] = wy2
-    c0[n - 2] = -wyn
+        c0[: n - 2] = 1.0
+        c1[: n - 2] = -2.0
+        c2[: n - 2] = 1.0
+    c0[n - 2] = -1.0
     c0[n - 1] = 1.0
-    c1[n - 2] = wyn
+    c1[n - 2] = 1.0
 
     n_even_pairs = n // 2
     ixd = np.arange(n)
-    H = np.zeros((n_even_pairs, m, m), dtype=dt)
-    H[:, :n, :n] = Lx[0 : 2 * n_even_pairs : 2]
-    H[:, n:, n:] = Lx[1 : 2 * n_even_pairs : 2]
-
-    C = np.zeros((n_even_pairs, m, m), dtype=dt)
-    D = np.zeros((n_even_pairs, m, m), dtype=dt)
+    C = np.zeros((n_even_pairs, m, m), dtype=np.float64)
+    D = np.zeros((n_even_pairs, m, m), dtype=np.float64)
     C[:, ixd, ixd] = c0[0 : 2 * n_even_pairs : 2]
     C[:, ixd, n + ixd] = c1[0 : 2 * n_even_pairs : 2]
     D[:, ixd, ixd] = c2[0 : 2 * n_even_pairs : 2]
@@ -431,14 +322,14 @@ def second_order_bqr_prior_state_np(
     D[:, n + ixd, ixd] = c1[1 : 2 * n_even_pairs : 2]
     D[:, n + ixd, n + ixd] = c2[1 : 2 * n_even_pairs : 2]
 
-    R_carry = np.zeros((m, m), dtype=dt)
+    R_carry = _top_boundary_qr_factor_f64(n)
     R_diag_list = []
     R_off_list = []
-    M_buf = np.zeros((3 * m, 2 * m), dtype=dt)
+    M_buf = np.zeros((3 * m, 2 * m), dtype=np.float64)
     for k in range(n_even_pairs - 1):
         M_buf[:m, :m] = R_carry
         M_buf[:m, m:] = 0.0
-        M_buf[m : 2 * m, :m] = H[k]
+        M_buf[m : 2 * m, :m] = R_blk
         M_buf[m : 2 * m, m:] = 0.0
         M_buf[2 * m :, :m] = C[k]
         M_buf[2 * m :, m:] = D[k]
@@ -448,24 +339,24 @@ def second_order_bqr_prior_state_np(
         R_carry = R[m:, m:]
 
     if n % 2 == 0:
-        M_last = np.concatenate([R_carry, H[-1], C[-1]], axis=0)
+        M_last = np.concatenate([R_carry, R_blk, C[-1]], axis=0)
         R_fin = np.linalg.qr(M_last, mode="r")
         R_diag_list.append(R_fin)
         tail_r = None
     else:
-        D_pen = np.zeros((m, n), dtype=dt)
-        D_pen[ixd, ixd] = c2[n - 3]
+        D_pen = np.zeros((m, n), dtype=np.float64)
+        D_pen[ixd, ixd] = c2[n - 3] if n > 2 else 1.0
         D_pen[n + ixd, ixd] = c1[n - 2]
-        M_pen = np.zeros((3 * m, m + n), dtype=dt)
+        M_pen = np.zeros((3 * m, m + n), dtype=np.float64)
         M_pen[:m, :m] = R_carry
-        M_pen[m : 2 * m, :m] = H[-1]
+        M_pen[m : 2 * m, :m] = R_blk
         M_pen[2 * m :, :m] = C[-1]
         M_pen[2 * m :, m:] = D_pen
         R_pen = np.linalg.qr(M_pen, mode="r")
         R_diag_list.append(R_pen[:m, :m].copy())
         R_off_tail = R_pen[:m, m:].copy()
         R_last_n = R_pen[m:, m:]
-        M_last = np.concatenate([R_last_n, Lx[-1], np.diag(c0[-1])], axis=0)
+        M_last = np.concatenate([R_last_n, R_x, np.diag(c0[-1])], axis=0)
         R_fin = np.linalg.qr(M_last, mode="r")
         tail_r = (R_fin, R_off_tail)
 
@@ -473,7 +364,7 @@ def second_order_bqr_prior_state_np(
     R_off = (
         np.stack(R_off_list, axis=0)
         if R_off_list
-        else np.zeros((0, m, m), dtype=dt)
+        else np.zeros((0, m, m), dtype=np.float64)
     )
     diag = np.abs(np.diagonal(R_diag, axis1=-2, axis2=-1).ravel()).astype(dt, copy=False)
     if tail_r is not None:
@@ -483,7 +374,7 @@ def second_order_bqr_prior_state_np(
     R_diag_inv = np.stack(
         [
             spla.solve_triangular(
-                blk.astype(np.float64), eye_m_f64, lower=False, check_finite=False,
+                blk, eye_m_f64, lower=False, check_finite=False,
             ).astype(dt)
             for blk in R_diag
         ],
@@ -492,7 +383,7 @@ def second_order_bqr_prior_state_np(
     if tail_r is not None:
         eye_n_f64 = np.eye(n, dtype=np.float64)
         R_fin_inv = spla.solve_triangular(
-            tail_r[0].astype(np.float64), eye_n_f64, lower=False, check_finite=False,
+            tail_r[0], eye_n_f64, lower=False, check_finite=False,
         ).astype(dt)
         tail_inv = (R_fin_inv, tail_r[1].astype(dt, copy=False))
     else:
@@ -618,43 +509,24 @@ def _compress_row_sqrt_bwd(res, g_R):
 compress_row_sqrt.defvjp(_compress_row_sqrt_fwd, _compress_row_sqrt_bwd)
 
 
-def factor_2nd_order_bqr(
-    d_hat: Array,
-    scale_2d: Array | None,
-    *,
-    edge_weights: AdaptiveEdgeWeights | None = None,
-):
-    """Block-upper-bidiagonal square root of the dimensionless prior plus data diagonal."""
+def factor_2nd_order_bqr(d_hat: Array):
+    """Block-upper-bidiagonal square root of uniform symmetric ``diag(d_hat) + Q0_sym``."""
     n = d_hat.shape[0]
     dtype = d_hat.dtype
     m = 2 * n
 
-    w_x2, w_y2, w_xn, w_yn = _resolve_second_order_weights(
-        n, dtype, scale_2d, edge_weights,
-    )
-    if scale_2d is None and edge_weights is None:
-        wx2, wxn, wy2, wyn = w_x2, w_xn, w_y2, w_yn
-    else:
-        wx2 = jnp.sqrt(w_x2)
-        wxn = jnp.sqrt(w_xn)
-        wy2 = jnp.sqrt(w_y2)
-        wyn = jnp.sqrt(w_yn)
-
-    ix0 = jnp.arange(n - 2)
-    Lx = jnp.zeros((n, n, n), dtype=dtype)
-    Lx = Lx.at[:, ix0, ix0].set(wx2)
-    Lx = Lx.at[:, ix0, ix0 + 1].set(-2.0 * wx2)
-    Lx = Lx.at[:, ix0, ix0 + 2].set(wx2)
-    Lx = Lx.at[:, n - 2, n - 2].set(-wxn).at[:, n - 2, n - 1].set(wxn)
-    Lx = Lx.at[:, n - 1, n - 1].set(1.0)
-    Lx_hat = jax.vmap(compress_row_sqrt)(d_hat, Lx)
+    L_sym = jnp.asarray(make_1d_reg_factor_f64(n, "second-order"), dtype=dtype)
+    Lx_hat = jax.vmap(lambda d_row: compress_row_sqrt(d_row, L_sym))(d_hat)
 
     c0 = jnp.zeros((n, n), dtype=dtype)
     c1 = jnp.zeros((n, n), dtype=dtype)
     c2 = jnp.zeros((n, n), dtype=dtype)
-    c0 = c0.at[: n - 2].set(wy2).at[n - 2].set(-wyn).at[n - 1].set(1.0)
-    c1 = c1.at[: n - 2].set(-2.0 * wy2).at[n - 2].set(wyn)
-    c2 = c2.at[: n - 2].set(wy2)
+    if n > 2:
+        c0 = c0.at[: n - 2].set(1.0)
+        c1 = c1.at[: n - 2].set(-2.0)
+        c2 = c2.at[: n - 2].set(1.0)
+    c0 = c0.at[n - 2].set(-1.0).at[n - 1].set(1.0)
+    c1 = c1.at[n - 2].set(1.0)
 
     n_even_pairs = n // 2
     ixd = jnp.arange(n)
@@ -671,14 +543,14 @@ def factor_2nd_order_bqr(
     D = D.at[:, n + ixd, ixd].set(c1[1 : 2 * n_even_pairs : 2])
     D = D.at[:, n + ixd, n + ixd].set(c2[1 : 2 * n_even_pairs : 2])
 
-    zero_m = jnp.zeros((m, m), dtype=dtype)
+    R_top = jnp.asarray(_top_boundary_qr_factor_f64(n), dtype=dtype)
 
     def step(R_carry, inp):
         Hk, Ck, Dk = inp
         M = jnp.concatenate(
             [
-                jnp.concatenate([R_carry, zero_m], axis=1),
-                jnp.concatenate([Hk, zero_m], axis=1),
+                jnp.concatenate([R_carry, jnp.zeros((m, m), dtype=dtype)], axis=1),
+                jnp.concatenate([Hk, jnp.zeros((m, m), dtype=dtype)], axis=1),
                 jnp.concatenate([Ck, Dk], axis=1),
             ],
             axis=0,
@@ -686,17 +558,16 @@ def factor_2nd_order_bqr(
         _, R = jnp.linalg.qr(M, mode="reduced")
         return R[m:, m:], (R[:m, :m], R[:m, m:])
 
-    R_carry, (R_diag_mid, R_off) = lax.scan(step, zero_m, (H[:-1], C[:-1], D[:-1]))
+    R_carry, (R_diag_mid, R_off) = lax.scan(step, R_top, (H[:-1], C[:-1], D[:-1]))
     if n % 2 == 0:
         M_last = jnp.concatenate([R_carry, H[-1], C[-1]], axis=0)
         _, R_fin = jnp.linalg.qr(M_last, mode="reduced")
         R_diag = jnp.concatenate([R_diag_mid, R_fin[None, :, :]], axis=0)
         tail = None
     else:
-        # A slim forward block avoids rank-deficient padding in the last QR.
         zero_mn = jnp.zeros((m, n), dtype=dtype)
         D_pen = jnp.zeros((m, n), dtype=dtype)
-        D_pen = D_pen.at[ixd, ixd].set(c2[n - 3])
+        D_pen = D_pen.at[ixd, ixd].set(c2[n - 3] if n > 2 else jnp.asarray(1.0, dtype=dtype))
         D_pen = D_pen.at[n + ixd, ixd].set(c1[n - 2])
         M_pen = jnp.concatenate(
             [
@@ -875,58 +746,27 @@ def factor_cr(A_blocks: Array, B_blocks: Array, *, allow_jitter: bool = True):
     return scaled_levels, L_last_inv, sqrt_scale * jnp.concatenate(diagonals)
 
 
-def factor_first_order_cr(
-    d_hat: Array,
-    scale_2d: Array | None,
-    *,
-    edge_weights: AdaptiveEdgeWeights | None = None,
-):
-    """Factor unit-spacing 1st-order ``d_hat + R`` via Parallel Cyclic Reduction."""
+def factor_first_order_cr(d_hat: Array):
+    """Factor unit-spacing uniform symmetric 1st-order ``d_hat + Q0_sym`` via CR."""
     one = jnp.ones((), dtype=d_hat.dtype)
     unit_span = jnp.asarray(d_hat.shape[0] - 1, dtype=d_hat.dtype)
-    return factor_cr(
-        *build_block_tridiag_1st_order(
-            d_hat, one, unit_span, scale_2d, edge_weights=edge_weights,
-        )
-    )
+    return factor_cr(*build_block_tridiag_1st_order(d_hat, one, unit_span))
 
 
-def try_second_order_cr(
-    d_hat: Array,
-    scale_2d: Array | None,
-    edge_weights: AdaptiveEdgeWeights | None = None,
-):
-    """Attempt jitter-free 2nd-order Parallel Cyclic Reduction on ``d_hat + R``."""
+def try_second_order_cr(d_hat: Array):
+    """Attempt jitter-free 2nd-order Parallel Cyclic Reduction on ``d_hat + Q0_sym``."""
     one = jnp.ones((), dtype=d_hat.dtype)
     span = jnp.asarray(d_hat.shape[0] - 1, dtype=d_hat.dtype)
-    a, b, _ = build_block_tridiag_2nd_order(
-        d_hat, one, span, scale_2d, edge_weights=edge_weights,
-    )
+    a, b, _ = build_block_tridiag_2nd_order(d_hat, one, span)
     return factor_cr(a, b, allow_jitter=False)
 
 
-def second_order_unit_diag(
-    d_hat: Array,
-    scale_2d: Array | None,
-    *,
-    edge_weights: AdaptiveEdgeWeights | None = None,
-) -> Array:
-    """Row-paired diagonal blocks ``(n_pairs, 2n)`` of unit-spacing 2nd-order ``D + R``."""
+def second_order_unit_diag(d_hat: Array) -> Array:
+    """Row-paired diagonal blocks ``(n_pairs, 2n)`` of unit-spacing uniform 2nd-order ``D + Q0_sym``."""
     n = d_hat.shape[0]
     dtype = d_hat.dtype
-    ew = (
-        edge_weights
-        if edge_weights is not None
-        else compute_adaptive_edge_weights(scale_2d, "second-order")
-    )
     r_diag = second_order_diag(
-        n,
-        jnp.ones((), dtype=dtype),
-        ew.w_x2,
-        ew.w_y2,
-        ew.w_x2n,
-        ew.w_y2n,
-        dtype=dtype,
+        n, jnp.ones((), dtype=dtype), None, dtype=dtype,
     ).astype(dtype)
     diag_2d = jnp.maximum(d_hat + r_diag, jnp.asarray(0.0, dtype=dtype))
     if n % 2:
@@ -952,32 +792,12 @@ def second_order_cr_accuracy_ok(
     last_inv: Array,
     diagonals: Array,
     d_hat: Array,
-    scale_2d: Array | None,
     *,
-    edge_weights: AdaptiveEdgeWeights | None = None,
     mean_tol: float = CR_2ND_ORDER_ENERGY_MEAN_TOL,
     max_tol: float = CR_2ND_ORDER_ENERGY_MAX_TOL,
     coarse_tol: float = CR_2ND_ORDER_COARSE_MAX_TOL,
 ) -> Array:
-    """Validate 2nd-order CR accuracy via pivot, contrast, and whitened-energy checks.
-
-    Replaces the unbounded ``O(N * kappa * eps)`` cumulative trace heuristic
-    (which falsely rejected accurate sparse-ring CR solves) with direct checks on:
-
-    1. **Pivot lower bound**: ``min_i (L_ii^2 / P_ii) > 2 * eps`` over physical
-       nodes, catching catastrophic Schur-complement bit cancellation.
-    2. **Normal-equations contrast bound**: ``max_i (d_hat_i / R_ii) * eps <= 1e-2``,
-       routing extreme weak-regularization contrast (where ``d_hat + R`` truncates
-       ``R`` in normal-equations Cholesky) to Square-Root BQR.
-    3. **Square-root whitened energy identity**: for deterministic Rademacher
-       vectors ``z`` in CR-permuted order and ``x = L_CR^{-T} z``,
-       ``e(z) = x^T P_hat x - z^T z = z^T (L_CR^{-1} P_hat L_CR^{-T} - I) z``
-       amplifies roundoff by only ``sqrt(kappa)`` (instead of ``kappa``) and
-       has expectation ``tr(L_CR^{-1} P_hat L_CR^{-T} - I) ~= -Delta log|P|``.
-       Eight full-grid probes bound both the log-determinant trace drift and
-       Frobenius error, while four probes supported on the coarsest CR block
-       catch low-mode biharmonic loss.
-    """
+    """Validate 2nd-order CR accuracy via pivot, contrast, and whitened-energy checks."""
     n = d_hat.shape[0]
     n_pix = n * n
     n_pairs = (n + 1) // 2
@@ -988,19 +808,11 @@ def second_order_cr_accuracy_ok(
     tiny = jnp.asarray(1e-30, dtype=dtype)
 
     d_hat_sg = lax.stop_gradient(d_hat)
-    scale_sg = None if scale_2d is None else lax.stop_gradient(scale_2d)
-    ew = (
-        jax.tree.map(lax.stop_gradient, edge_weights)
-        if edge_weights is not None
-        else compute_adaptive_edge_weights(scale_sg, "second-order")
-    )
     levels_sg = jax.tree.map(lax.stop_gradient, levels)
     last_inv_sg = lax.stop_gradient(last_inv)
     diagonals_sg = lax.stop_gradient(diagonals)
 
-    r_diag = second_order_diag(
-        n, one, ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n, dtype=dtype,
-    ).astype(dtype)
+    r_diag = second_order_diag(n, one, None, dtype=dtype).astype(dtype)
     max_contrast = jnp.max(jnp.maximum(d_hat_sg, zero) / jnp.maximum(r_diag, tiny))
     contrast_ok = jnp.isfinite(max_contrast) & (
         max_contrast * eps <= jnp.asarray(CR_2ND_ORDER_CONTRAST_EPS_TOL, dtype=dtype)
@@ -1020,10 +832,7 @@ def second_order_cr_accuracy_ok(
         min_pivot_ratio > jnp.asarray(CR_2ND_ORDER_PIVOT_EPS_FACTOR, dtype=dtype) * eps
     )
 
-    w_x2 = None if ew.w_x2 is None else ew.w_x2.astype(dtype)
-    w_y2 = None if ew.w_y2 is None else ew.w_y2.astype(dtype)
-    w_x2n = None if ew.w_x2n is None else ew.w_x2n.astype(dtype)
-    w_y2n = None if ew.w_y2n is None else ew.w_y2n.astype(dtype)
+    L_sym = jnp.asarray(make_1d_reg_factor_f64(n, "second-order"), dtype=dtype)
     probes = jnp.asarray(_cr_guard_probes(n), dtype=dtype)
 
     def energy_diff(z: Array) -> Array:
@@ -1033,21 +842,9 @@ def second_order_cr_accuracy_ok(
         if n <= 1:
             e_r = zero
         else:
-            near_x = x[:, -1] - x[:, -2]
-            near_y = x[-1, :] - x[-2, :]
-            e_r = (
-                jnp.sum(near_x * near_x if w_x2n is None else w_x2n * (near_x * near_x))
-                + jnp.sum(near_y * near_y if w_y2n is None else w_y2n * (near_y * near_y))
-                + jnp.sum(x[:, -1] * x[:, -1])
-                + jnp.sum(x[-1, :] * x[-1, :])
-            )
-            if n > 2:
-                d2x = x[:, :-2] - 2.0 * x[:, 1:-1] + x[:, 2:]
-                d2y = x[:-2, :] - 2.0 * x[1:-1, :] + x[2:, :]
-                e_r = e_r + (
-                    jnp.sum(d2x * d2x if w_x2 is None else w_x2 * (d2x * d2x))
-                    + jnp.sum(d2y * d2y if w_y2 is None else w_y2 * (d2y * d2y))
-                )
+            rx = jnp.matmul(x, L_sym.T, precision="highest")
+            ry = jnp.matmul(L_sym, x, precision="highest")
+            e_r = jnp.sum(rx * rx) + jnp.sum(ry * ry)
         e_pad = jnp.sum(x_pad[n_pix:] * x_pad[n_pix:]) if (n % 2) else zero
         return (e_d + e_r + e_pad) - jnp.dot(z, z)
 
