@@ -38,11 +38,7 @@ from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import (
     is_pixelized_source_model,
 )
 from TinyLensGpu.utils.inversion._reg_stencils import (
-    AdaptiveEdgeWeights,
-    compute_adaptive_edge_weights,
     first_order_matvec,
-    geom_mean2 as _geom_mean,
-    geom_mean3 as _geom_mean3,
     second_order_matvec,
 )
 from TinyLensGpu.utils.inversion.regularization import (
@@ -106,6 +102,7 @@ class SourceCurvatureSpec(NamedTuple):
     n_render: int
     grid_size: int
     regularization_type: str
+    z_space: bool = False
 
 
 class JointCurvatureData(NamedTuple):
@@ -128,12 +125,16 @@ def _source_curvature_kernel(
     data: SourceCurvatureData,
     spec: SourceCurvatureSpec,
 ) -> Array:
-    """Apply source curvature from typed dynamic data and static topology."""
-    fitted = _source_data_forward(source, data, spec)
-    return (
-        _source_data_adjoint(fitted / data.noise_variance, data, spec)
-        + _source_prior_matvec(source, data, spec)
+    """Apply source curvature in physical ``s``-space or reparameterized ``z``-space."""
+    inv_scale = data.regularization.inv_scale if spec.z_space else None
+    phys_source = (
+        source if inv_scale is None else inv_scale.astype(source.dtype) * source
     )
+    fitted = _source_data_forward(phys_source, data, spec)
+    data_out = _source_data_adjoint(fitted / data.noise_variance, data, spec)
+    if inv_scale is not None:
+        data_out = inv_scale.astype(data_out.dtype) * data_out
+    return data_out + _source_prior_matvec(source, data, spec)
 
 
 @partial(jax.jit, static_argnames=("spec",))
@@ -142,17 +143,23 @@ def _joint_curvature_kernel(
     data: JointCurvatureData,
     spec: JointCurvatureSpec,
 ) -> Array:
-    """Apply the joint source/lens-light curvature without forming F."""
+    """Apply joint source/lens-light curvature in ``s``-space or ``z``-space."""
     source_spec = spec.source
     n_source = source_spec.n_source
-    source = x[:n_source]
+    coeff = x[:n_source]
     lens = x[n_source:]
-    fitted = _source_data_forward(source, data.source, source_spec) + data.lens_matrix @ lens
-    weighted = fitted / data.source.noise_variance
-    source_out = (
-        _source_data_adjoint(weighted, data.source, source_spec)
-        + _source_prior_matvec(source, data.source, source_spec)
+    inv_scale = (
+        data.source.regularization.inv_scale if source_spec.z_space else None
     )
+    phys_source = (
+        coeff if inv_scale is None else inv_scale.astype(coeff.dtype) * coeff
+    )
+    fitted = _source_data_forward(phys_source, data.source, source_spec) + data.lens_matrix @ lens
+    weighted = fitted / data.source.noise_variance
+    data_out = _source_data_adjoint(weighted, data.source, source_spec)
+    if inv_scale is not None:
+        data_out = inv_scale.astype(data_out.dtype) * data_out
+    source_out = data_out + _source_prior_matvec(coeff, data.source, source_spec)
     lens_out = data.lens_matrix.T @ weighted + data.lens_light_regularization * lens
     return jnp.concatenate([source_out, lens_out])
 
@@ -205,18 +212,10 @@ def _weighted_first_order_matvec_jit(
     scale: Array | None,
     scale_factor: Array,
     n: int,
-    edge_weights: AdaptiveEdgeWeights | None = None,
 ) -> Array:
-    """Edge-weighted first-order Laplacian ``R @ s``."""
-    s_2d = s.reshape(n, n)
-    if edge_weights is not None:
-        w_x, w_y = edge_weights.w_x, edge_weights.w_y
-    elif scale is not None:
-        ew = compute_adaptive_edge_weights(scale.reshape(n, n), "first-order")
-        w_x, w_y = ew.w_x, ew.w_y
-    else:
-        w_x = w_y = None
-    return first_order_matvec(s_2d, scale_factor, w_x, w_y).ravel()
+    """Congruence symmetric first-order ``D * Q0_1st_sym * D @ s``."""
+    scale_2d = None if scale is None else scale.reshape(n, n)
+    return first_order_matvec(s.reshape(n, n), scale_factor, scale_2d).ravel()
 
 
 def _weighted_second_order_matvec_jit(
@@ -224,45 +223,29 @@ def _weighted_second_order_matvec_jit(
     scale: Array | None,
     scale_factor: Array,
     n: int,
-    edge_weights: AdaptiveEdgeWeights | None = None,
 ) -> Array:
-    """Edge-weighted second-order curvature ``R @ s``."""
-    s_2d = s.reshape(n, n)
-    if edge_weights is not None:
-        w_x2, w_y2, w_x2n, w_y2n = (
-            edge_weights.w_x2,
-            edge_weights.w_y2,
-            edge_weights.w_x2n,
-            edge_weights.w_y2n,
-        )
-    elif scale is not None:
-        ew = compute_adaptive_edge_weights(scale.reshape(n, n), "second-order")
-        w_x2, w_y2, w_x2n, w_y2n = ew.w_x2, ew.w_y2, ew.w_x2n, ew.w_y2n
-    else:
-        w_x2 = w_y2 = w_x2n = w_y2n = None
-    return second_order_matvec(
-        s_2d, scale_factor, w_x2, w_y2, w_x2n, w_y2n,
-    ).ravel()
+    """Congruence symmetric second-order ``D * Q0_2nd_sym * D @ s``."""
+    scale_2d = None if scale is None else scale.reshape(n, n)
+    return second_order_matvec(s.reshape(n, n), scale_factor, scale_2d).ravel()
 
 
 def _source_prior_matvec(s: Array, data: SourceCurvatureData, spec: SourceCurvatureSpec) -> Array:
-    """Apply the source prior in the same normal operator as the PSF response."""
+    """Apply the source prior in the same coordinate space as ``spec.z_space``."""
     reg = data.regularization
-    scale, scale_factor, edge_weights = reg.scale, reg.scale_factor, reg.edge_weights
+    scale_factor = reg.scale_factor
+    scale = None if spec.z_space else reg.scale
     n, reg_type = spec.grid_size, spec.regularization_type
     if reg_type == "zero-order":
-        reg_term = scale * s if scale is not None else s
+        if scale is not None:
+            d = scale.astype(s.dtype)
+            reg_term = (d * d) * s
+        else:
+            reg_term = s
     elif reg_type == "first-order":
-        reg_term = _weighted_first_order_matvec_jit(
-            s, scale, scale_factor, n, edge_weights=edge_weights,
-        )
+        reg_term = _weighted_first_order_matvec_jit(s, scale, scale_factor, n)
     elif reg_type == "second-order":
-        reg_term = _weighted_second_order_matvec_jit(
-            s, scale, scale_factor, n, edge_weights=edge_weights,
-        )
+        reg_term = _weighted_second_order_matvec_jit(s, scale, scale_factor, n)
     else:
-        # Unreachable: reg_type is a static arg validated in __init__ to be
-        # one of {zero, first, second}-order.  Kept for type-narrowing.
         raise ValueError(f"Unsupported reg_type for operator backend: {reg_type!r}")
     return data.lambda_reg * reg_term
 
@@ -605,6 +588,8 @@ class PixelizedLensOperator:
         image_adjoint: Array | None = None,
         source_rhs: Array | None = None,
         lens_matrix: Array | None = None,
+        *,
+        z_space: bool = False,
     ) -> tuple[CurvatureOperator, Array, Array]:
         """Build the joint curvature operator, right-hand side, and lens matrix."""
         source_operator = self.build_source_curvature_operator(
@@ -616,6 +601,7 @@ class PixelizedLensOperator:
             lambda_reg,
             reg_data,
             op_data=op_data,
+            z_space=z_space,
         )
         if lens_matrix is None:
             lens_matrix = self.build_lens_light_matrix()
@@ -628,7 +614,7 @@ class PixelizedLensOperator:
         joint_operator = CurvatureOperator(
             data=joint_data,
             kernel=_joint_curvature_kernel,
-            spec=JointCurvatureSpec(source=self._source_curvature_spec),
+            spec=JointCurvatureSpec(source=source_operator.spec),
             size=self.n_source_pixels + self.n_lens_light,
         )
         if source_rhs is None:
@@ -642,6 +628,8 @@ class PixelizedLensOperator:
                 op_data=op_data,
                 image_adjoint=image_adjoint,
             )
+        if z_space and reg_data.inv_scale is not None:
+            source_rhs = reg_data.inv_scale.astype(source_rhs.dtype) * source_rhs
         lens_rhs = lens_matrix.T @ (jnp.asarray(data_1d) / (jnp.asarray(noise_1d) ** 2))
         return joint_operator, jnp.concatenate([source_rhs, lens_rhs]), lens_matrix
 
@@ -866,13 +854,10 @@ class PixelizedLensOperator:
         lambda_reg: Array,
         reg_data: RegData,
         op_data: LensOperatorData | None = None,
+        *,
+        z_space: bool = False,
     ) -> CurvatureOperator:
-        """Build source curvature as a typed JAX PyTree operator.
-
-        ``reg_data`` is a :class:`~TinyLensGpu.utils.inversion.regularization.RegData`
-        tuple holding the per-pixel adaptive ``scale`` array and physical spacing
-        factors for the edge-weighted finite-difference regularisation term.
-        """
+        """Build source curvature as a typed JAX PyTree operator."""
         if op_data is None:
             op_data = self.precompute_operator_data(xmin, xmax, ymin, ymax)
 
@@ -888,10 +873,11 @@ class PixelizedLensOperator:
             w_perm=op_data.w_perm,
             i_perm=op_data.i_perm,
         )
+        spec = self._source_curvature_spec._replace(z_space=bool(z_space))
         return CurvatureOperator(
             data=data,
             kernel=_source_curvature_kernel,
-            spec=self._source_curvature_spec,
+            spec=spec,
             size=self.n_source_pixels,
         )
 
@@ -1025,12 +1011,9 @@ class PixelizedLensOperator:
         noise_weights=None,
         data_blocks=None,
         reg_blocks=None,
+        inv_node_scale: Array | None = None,
     ) -> tuple[Array | list[Array], Array | list[Array]]:
-        """Factor G_k + lambda R_k, reusing fixed blocks when available.
-
-        Uniform grids are stacked; ragged edge blocks retain their individual
-        shapes. Jitter and the native-mapping approximation are unchanged.
-        """
+        """Factor ``G_k + lambda R_k`` (or ``W_k G_k W_k + lambda Q0_k`` when ``inv_node_scale`` is set)."""
         if data_blocks is None:
             data_blocks = self.build_data_blocks(
                 noise_1d,
@@ -1052,7 +1035,10 @@ class PixelizedLensOperator:
             )
         matrices, masks = data_blocks
 
-        def factor(data, regularization):
+        def factor(data, regularization, mask):
+            if inv_node_scale is not None:
+                w_blk = inv_node_scale[mask].astype(data.dtype)
+                data = w_blk[:, None] * data * w_blk[None, :]
             block = data + lambda_reg * regularization
             block = 0.5 * (block + block.T)
             jitter = 1e-6 * jnp.maximum(jnp.mean(jnp.abs(jnp.diag(block))), 1e-8)
@@ -1061,9 +1047,12 @@ class PixelizedLensOperator:
             )
 
         if isinstance(matrices, (list, tuple)):
-            chols = [factor(data, reg) for data, reg in zip(matrices, reg_blocks)]
+            chols = [
+                factor(data, reg, mask)
+                for data, reg, mask in zip(matrices, reg_blocks, masks)
+            ]
         else:
-            chols = jax.vmap(factor)(matrices, reg_blocks)
+            chols = jax.vmap(factor)(matrices, reg_blocks, masks)
         return chols, masks
 
     # ------------------------------------------------------------------

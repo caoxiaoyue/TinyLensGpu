@@ -23,10 +23,7 @@ import numpy as np
 from jax import Array
 
 from TinyLensGpu.utils.inversion._reg_stencils import (
-    build_dense_reg_2d,
-    compute_adaptive_edge_weights as _precompute_reg_weights,
     make_1d_reg_factor_f64,
-    reg_diag_2d as _reg_diag_2d,
     reg_matvec_2d as _reg_matvec_2d,
 )
 
@@ -202,7 +199,7 @@ class GMGPreconditioner:
         inv_diags: tuple[Array, ...],
         lam_sfs: tuple[Array, ...],
         coarse_linv: Array | None,
-        adapt_weights: tuple | None,
+        inv_node_scale: Array | None,
         diag_flat: Array,
         hierarchy: StaticGMGHierarchy,
         nu: int,
@@ -211,7 +208,7 @@ class GMGPreconditioner:
         self.inv_diags = inv_diags
         self.lam_sfs = lam_sfs
         self.coarse_linv = coarse_linv
-        self.adapt_weights = adapt_weights
+        self.inv_node_scale = inv_node_scale
         self.diag_flat = diag_flat
         self.hierarchy = hierarchy
         self.nu = int(nu)
@@ -222,7 +219,7 @@ class GMGPreconditioner:
             self.inv_diags,
             self.lam_sfs,
             self.coarse_linv,
-            self.adapt_weights,
+            self.inv_node_scale,
             self.diag_flat,
         )
         aux = (self.hierarchy, self.nu)
@@ -231,8 +228,8 @@ class GMGPreconditioner:
     @classmethod
     def tree_unflatten(cls, aux, children):
         hierarchy, nu = aux
-        Ds, inv_diags, lam_sfs, coarse_linv, adapt_weights, diag_flat = children
-        return cls(Ds, inv_diags, lam_sfs, coarse_linv, adapt_weights, diag_flat, hierarchy, nu)
+        Ds, inv_diags, lam_sfs, coarse_linv, inv_node_scale, diag_flat = children
+        return cls(Ds, inv_diags, lam_sfs, coarse_linv, inv_node_scale, diag_flat, hierarchy, nu)
 
 
 def build_gmg_preconditioner(
@@ -244,12 +241,15 @@ def build_gmg_preconditioner(
     *,
     nu: int | None = None,
     diag_data_2d: Array | None = None,
+    scale_factor: Array | None = None,
 ) -> GMGPreconditioner:
-    """Build a per-proposal :class:`GMGPreconditioner` from the static hierarchy.
+    """Build a uniform symmetric Galerkin :class:`GMGPreconditioner`.
 
-    ``d_lfull_2d`` is used inside the V-cycle operator so ``P >= A`` in Loewner
-    order; optional ``diag_data_2d`` supplies a tighter true-diagonal estimate
-    for ``diag_flat`` (used by PNPG / Schur-APG / PCG equilibration).
+    When ``scale_2d`` is omitted, builds directly in ``z = D s`` coordinates
+    against uniform ``Q0_sym``. When standalone physical ``scale_2d`` (``d_i``)
+    is passed, runs the same uniform V-cycle on ``d_lfull * w^2`` wrapped
+    symmetrically by ``inv_node_scale = w = 1 / d`` and reports physical
+    ``diag_flat = eq_data + d^2 * r_diag_0``.
     """
     dtype = d_lfull_2d.dtype
     n = hierarchy.n
@@ -259,7 +259,11 @@ def build_gmg_preconditioner(
     eq_data_2d = d_lfull_2d if diag_data_2d is None else diag_data_2d.astype(dtype)
 
     if reg_type == "zero-order":
-        r_diag = lam * (scale_2d if scale_2d is not None else jnp.ones((n, n), dtype=dtype))
+        if scale_2d is None:
+            r_diag = lam * jnp.ones((n, n), dtype=dtype)
+        else:
+            d_arr = scale_2d.astype(dtype)
+            r_diag = lam * (d_arr * d_arr)
         diag0 = d_lfull_2d + r_diag
         inv_diag0 = 1.0 / jnp.maximum(diag0, jnp.asarray(1e-30, dtype=dtype))
         return GMGPreconditioner(
@@ -267,101 +271,59 @@ def build_gmg_preconditioner(
             inv_diags=(inv_diag0,),
             lam_sfs=(lam,),
             coarse_linv=None,
-            adapt_weights=None,
+            inv_node_scale=None,
             diag_flat=(eq_data_2d + r_diag).ravel(),
             hierarchy=hierarchy,
             nu=0,
         )
 
     if nu is None:
-        if reg_type == "first-order":
-            nu = 1
-        else:
-            nu = 3 if scale_2d is not None else 2
+        nu = 1 if reg_type == "first-order" else 2
 
     mats = hierarchy.arrays_for_dtype(dtype)
-    P1ds = mats["P1ds"]
     Q1ds = mats["Q1ds"]
     r_diags_unit = mats["r_diags_unit"]
     eye_c = mats["eye_c"]
     eps_floor = jnp.asarray(1e-30, dtype=dtype)
 
+    if scale_factor is not None:
+        sf0 = jnp.asarray(scale_factor, dtype=dtype)
+    elif n > 1:
+        sf0 = ((n - 1) / span) ** (2 if reg_type == "first-order" else 4)
+    else:
+        sf0 = jnp.asarray(1.0, dtype=dtype)
+    lam_sf = lam * sf0
+
+    d_arr = None
+    if scale_2d is not None:
+        d_arr = scale_2d.astype(dtype)
+        ok = jnp.isfinite(d_arr) & (d_arr > 0.0)
+        safe_d = jnp.where(ok, d_arr, jnp.ones_like(d_arr))
+        w_2d = jnp.where(ok, 1.0 / safe_d, jnp.zeros_like(d_arr))
+        D_cur = d_lfull_2d * (w_2d * w_2d)
+        inv_node_scale = w_2d.ravel()
+    else:
+        D_cur = d_lfull_2d
+        inv_node_scale = None
+
     Ds, inv_diags, lam_sfs = [], [], []
-    D_cur = d_lfull_2d
     n_levels = len(hierarchy.sizes)
-
-    if scale_2d is None:
-        sf0 = ((n - 1) / span) ** (2 if reg_type == "first-order" else 4) if n > 1 else jnp.asarray(1.0, dtype=dtype)
-        lam_sf = lam * sf0
-        diag0_flat = None
-        for idx in range(n_levels):
-            r_diag_l = lam_sf * r_diags_unit[idx]
-            diag_l = D_cur + r_diag_l
-            if idx == 0:
-                diag0_flat = (eq_data_2d + r_diag_l).ravel()
-            Ds.append(D_cur)
-            inv_diags.append(1.0 / jnp.maximum(diag_l, eps_floor))
-            lam_sfs.append(lam_sf)
-            if idx < n_levels - 1:
-                Q = Q1ds[idx]
-                D_cur = jnp.matmul(
-                    jnp.matmul(Q.T, D_cur, precision="highest"), Q, precision="highest",
-                )
-        A_c = jnp.diag(Ds[-1].ravel()) + lam_sf * mats["Rc_unit"]
-        A_c = 0.5 * (A_c + A_c.T)
-        jitter = jnp.asarray(1e-6, dtype=dtype) * jnp.maximum(
-            jnp.mean(jnp.abs(jnp.diag(A_c))), jnp.asarray(1e-8, dtype=dtype)
-        )
-        L_c = jnp.linalg.cholesky(A_c + jitter * eye_c)
-        L_c_inv = jsl.solve_triangular(L_c, eye_c, lower=True)
-        return GMGPreconditioner(
-            Ds=tuple(Ds),
-            inv_diags=tuple(inv_diags),
-            lam_sfs=tuple(lam_sfs),
-            coarse_linv=L_c_inv,
-            adapt_weights=None,
-            diag_flat=diag0_flat,
-            hierarchy=hierarchy,
-            nu=nu,
-        )
-
-    S_cur = scale_2d
-    adapt_w = []
     diag0_flat = None
-    for idx, nl in enumerate(hierarchy.sizes):
-        sf_l = ((nl - 1) / span) ** (2 if reg_type == "first-order" else 4) if nl > 1 else jnp.asarray(1.0, dtype=dtype)
-        lam_sf = lam * sf_l * jnp.asarray((n / nl) ** 2, dtype=dtype)
-        ws = _precompute_reg_weights(S_cur, reg_type)
-        r_diag = _reg_diag_2d(nl, reg_type, ws, lam_sf, dtype=dtype)
-        diag_l = D_cur + r_diag
+    for idx in range(n_levels):
+        r_diag_l = lam_sf * r_diags_unit[idx]
+        diag_l = D_cur + r_diag_l
         if idx == 0:
-            diag0_flat = (eq_data_2d + r_diag).ravel()
+            r_diag_phys = r_diag_l if d_arr is None else (d_arr * d_arr) * r_diag_l
+            diag0_flat = (eq_data_2d + r_diag_phys).ravel()
         Ds.append(D_cur)
         inv_diags.append(1.0 / jnp.maximum(diag_l, eps_floor))
         lam_sfs.append(lam_sf)
-        adapt_w.append(ws)
         if idx < n_levels - 1:
-            P = P1ds[idx]
             Q = Q1ds[idx]
             D_cur = jnp.matmul(
                 jnp.matmul(Q.T, D_cur, precision="highest"), Q, precision="highest",
             )
-            col_sum = jnp.maximum(jnp.sum(jnp.abs(P), axis=0), jnp.asarray(1e-12, dtype=dtype))
-            P_avg = jnp.abs(P) / col_sum[None, :]
-            log_s = jnp.log(jnp.maximum(S_cur, eps_floor))
-            S_cur = jnp.exp(
-                jnp.matmul(
-                    jnp.matmul(P_avg.T, log_s, precision="highest"),
-                    P_avg,
-                    precision="highest",
-                )
-            )
-
-    nc = hierarchy.sizes[-1]
-    ws_c = adapt_w[-1]
-    A_c = jnp.diag(Ds[-1].ravel()) + build_dense_reg_2d(
-        nc, reg_type, ws_c, lam_sfs[-1], dtype=dtype,
-    )
+    A_c = jnp.diag(Ds[-1].ravel()) + lam_sf * mats["Rc_unit"]
     A_c = 0.5 * (A_c + A_c.T)
     jitter = jnp.asarray(1e-6, dtype=dtype) * jnp.maximum(
         jnp.mean(jnp.abs(jnp.diag(A_c))), jnp.asarray(1e-8, dtype=dtype)
@@ -373,7 +335,7 @@ def build_gmg_preconditioner(
         inv_diags=tuple(inv_diags),
         lam_sfs=tuple(lam_sfs),
         coarse_linv=L_c_inv,
-        adapt_weights=tuple(adapt_w),
+        inv_node_scale=inv_node_scale,
         diag_flat=diag0_flat,
         hierarchy=hierarchy,
         nu=nu,
@@ -387,16 +349,16 @@ def apply_gmg(gmg: GMGPreconditioner, r_flat: Array) -> Array:
     if reg_type == "zero-order":
         return r_flat * gmg.inv_diags[0].ravel()
 
-    dtype = r_flat.dtype
     n0 = hier.n
-    r2d = r_flat.reshape(n0, n0)
-    uniform = gmg.adapt_weights is None
+    w_scale = gmg.inv_node_scale
+    r_in = r_flat if w_scale is None else w_scale.astype(r_flat.dtype) * r_flat
+    r2d = r_in.reshape(n0, n0)
+    dtype = r2d.dtype
     n_lvls = len(hier.sizes)
     mats = hier.arrays_for_dtype(dtype)
     P1ds = mats["P1ds"]
     Ts = mats["Ts"]
     Ms = mats["Ms"]
-    adapt_lmax = 2.05 if reg_type == "first-order" else 3.10
 
     def vcycle(idx: int, rhs: Array) -> Array:
         nl = hier.sizes[idx]
@@ -404,19 +366,17 @@ def apply_gmg(gmg: GMGPreconditioner, r_flat: Array) -> Array:
             w = gmg.coarse_linv @ rhs.ravel()
             return (gmg.coarse_linv.T @ w).reshape(nl, nl)
 
-        lmax = hier.lmaxs[idx] if uniform else adapt_lmax
+        lmax = hier.lmaxs[idx]
         taus = _chebyshev_smooth_weights(gmg.nu, 0.2 * lmax, lmax)
         D = gmg.Ds[idx]
         inv_d = gmg.inv_diags[idx]
         lam_sf = gmg.lam_sfs[idx]
 
         def mv(u: Array) -> Array:
-            if uniform:
-                if idx == 0:
-                    return D * u + _reg_matvec_2d(u, reg_type, None, lam_sf)
-                T, M = Ts[idx], Ms[idx]
-                return D * u + lam_sf * (M @ u @ T + T @ u @ M)
-            return D * u + _reg_matvec_2d(u, reg_type, gmg.adapt_weights[idx], lam_sf)
+            if idx == 0:
+                return D * u + _reg_matvec_2d(u, reg_type, None, lam_sf)
+            T, M = Ts[idx], Ms[idx]
+            return D * u + lam_sf * (M @ u @ T + T @ u @ M)
 
         u = taus[0] * inv_d * rhs
         for tau in taus[1:]:
@@ -431,7 +391,8 @@ def apply_gmg(gmg: GMGPreconditioner, r_flat: Array) -> Array:
             u = u + tau * inv_d * (rhs - mv(u))
         return u
 
-    return vcycle(0, r2d).ravel()
+    out = vcycle(0, r2d).ravel()
+    return out if w_scale is None else w_scale.astype(out.dtype) * out
 
 
 __all__ = [

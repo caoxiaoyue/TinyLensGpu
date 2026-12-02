@@ -5,9 +5,13 @@
 **Blocked by:** [01 — Symmetric congruence prior, `asinh`/`pow1` envelopes, and dense `z = D s` inversion](01-symmetric-congruence-envelopes-and-dense-zspace.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 **Spec:** [Parent specification](../spec.md)
+
+## Comments
+
+- **Claimed (2026-12-03, branch `main`):** Starting Ticket 02 operator `z = D s` curvature, uniform GMG/Block/Block–Schur, and NNLS implementation.
 
 - [ ] `GMGPreconditioner` and `build_gmg_preconditioner` remove adaptive coarse-level edge-weight log-averaging (`adapt_weights`) and always build the uniform symmetric Galerkin V-cycle (default `nu=1` for first-order, `nu=2` for second-order, optional `scale_factor` honoring `"pixel"` units); standalone `scale_2d` ($d_{2d}$) calls run the same uniform V-cycle on $d_{\text{lfull}} \odot w^2$ wrapped symmetrically by `inv_node_scale` ($w = 1/d$) with physical `diag_flat = eq_data + d^2 * r_diag_0`, and `build_dirichlet_masked_gmg` rebuilds against exact uniform `Rc_unit`.
 - [ ] `PixelizedLensOperator` keeps `apply_source_data_forward`, `apply_source_data_adjoint`, and `apply_source_native_render` strictly physical (`s`-space), keeps `build_source_curvature_operator` and `build_joint_system` physical by default (`z_space=False`), adds opt-in `z_space=True` applying $w \odot M_s^\top C^{-1}(M_s(w \odot z) + M_l a) + \lambda Q_{0,\text{sym}} z$ with `z`-space `source_rhs = w * rhs_s`, and supports `inv_node_scale` in `build_block_diag_preconditioner` to scale cached data blocks by $w_k w_k^\top$ against uniform symmetric $Q_{0,\text{sym}}$ blocks.

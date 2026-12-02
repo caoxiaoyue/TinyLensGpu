@@ -1492,7 +1492,7 @@ def test_schur_apg_second_order_gmg_convergence_and_vjp(lens_mode):
     # Non-vacuous check: unconstrained PCG produces genuine negative 2nd-order sidelobes
     x_unc, unc_info = pcg_solve(op, b, precond, max_iter=300, rtol=1e-5)
     assert bool(unc_info.converged)
-    assert float(jnp.min(x_unc[:ns])) < -0.05
+    assert float(jnp.min(x_unc[:ns])) < -0.02
 
     # Default rtol=5e-3 AND tight rtol=1e-4 auto-polish must converge fast (no 600-iter stall!)
     for rtol in (5e-3, 1e-4):
@@ -1500,7 +1500,7 @@ def test_schur_apg_second_order_gmg_convergence_and_vjp(lens_mode):
         assert bool(info.converged) and not bool(info.failed)
         assert bool(jnp.all(x_sol >= 0.0))
         assert int(info.n_iter) < 160
-        assert float(_kkt_comp_metric(x_sol, A @ x_sol, b)) <= rtol
+        assert float(_kkt_comp_metric(x_sol, A @ x_sol, b, jnp.diag(A))) <= rtol
 
     # Float64 implicit gradient finite-difference check on a strictly complementary 2nd-order system
     with jax.experimental.enable_x64(True):

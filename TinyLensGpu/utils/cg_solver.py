@@ -133,22 +133,18 @@ def build_dirichlet_masked_gmg(
         eps_floor = jnp.asarray(1e-30, dtype=dtype)
         pen = jnp.asarray(penalty_mult, dtype=dtype)
         one = jnp.asarray(1.0, dtype=dtype)
-        zero = jnp.asarray(0.0, dtype=dtype)
 
         f2d = free_s.reshape(n, n)
         diag0_2d = gmg.diag_flat.reshape(n, n).astype(dtype)
+        if gmg.inv_node_scale is not None:
+            w_2d = gmg.inv_node_scale.reshape(n, n).astype(dtype)
+            diag0_2d = diag0_2d * (w_2d * w_2d)
         D_cur = jnp.where(f2d > 0.5, gmg.Ds[0], gmg.Ds[0] + pen * diag0_2d)
 
         Ds_new = []
         inv_diags_new = []
         for idx in range(n_levels):
-            if gmg.adapt_weights is None:
-                r_diag_l = gmg.lam_sfs[idx] * r_diags_unit[idx]
-            else:
-                r_diag_l = jnp.maximum(
-                    one / jnp.maximum(gmg.inv_diags[idx], eps_floor) - gmg.Ds[idx],
-                    zero,
-                )
+            r_diag_l = gmg.lam_sfs[idx] * r_diags_unit[idx]
             Ds_new.append(D_cur)
             inv_diags_new.append(one / jnp.maximum(D_cur + r_diag_l, eps_floor))
             if idx < n_levels - 1:
@@ -163,14 +159,7 @@ def build_dirichlet_masked_gmg(
                     precision="highest",
                 )
 
-        if gmg.adapt_weights is None:
-            A_c = jnp.diag(Ds_new[-1].ravel()) + gmg.lam_sfs[-1] * mats["Rc_unit"]
-        else:
-            L_c_old = jsl.solve_triangular(gmg.coarse_linv, eye_c, lower=True)
-            A_c_old = jnp.matmul(L_c_old, L_c_old.T, precision="highest")
-            delta_d = jnp.maximum((Ds_new[-1] - gmg.Ds[-1]).ravel(), zero)
-            A_c = A_c_old + jnp.diag(delta_d)
-
+        A_c = jnp.diag(Ds_new[-1].ravel()) + gmg.lam_sfs[-1] * mats["Rc_unit"]
         A_c = jnp.asarray(0.5, dtype=dtype) * (A_c + A_c.T)
         jitter = jnp.asarray(1e-6, dtype=dtype) * jnp.maximum(
             jnp.mean(jnp.abs(jnp.diag(A_c))), jnp.asarray(1e-8, dtype=dtype)
@@ -182,7 +171,7 @@ def build_dirichlet_masked_gmg(
             inv_diags=tuple(inv_diags_new),
             lam_sfs=gmg.lam_sfs,
             coarse_linv=L_c_inv,
-            adapt_weights=gmg.adapt_weights,
+            inv_node_scale=gmg.inv_node_scale,
             diag_flat=gmg.diag_flat,
             hierarchy=hier,
             nu=gmg.nu,

@@ -277,7 +277,7 @@ def test_cache_tracks_transitive_and_actual_regularization_dependencies(vary):
     model = PixelizedImageProbModelOperator(image, noise, _blur_psf(), 0.08, phys, **kwargs)
     assert (model._prepared.mapping is None) == (vary == "mass_pointer")
     assert (model._prepared.projected_brightness is None) == (vary == "mass_pointer")
-    assert (model._prepared.regularization is None) == (vary != "fixed_rho")
+    assert model._prepared.regularization is not None
     changing, values = {
         "mass_pointer": ("driver", [0.1, 0.15]),
         "rho": ("adaptive_reg_rho", [0.5, 2.0]),
@@ -304,6 +304,7 @@ def test_reconstruction_skips_evidence_determinants(monkeypatch):
         raise AssertionError("evidence determinant requested")
 
     monkeypatch.setattr(model, "_regularization_logdet", unexpected)
+    monkeypatch.setattr(model.sim_obj, "logdet_block_diag", unexpected)
     image, source = model.forward_model(jnp.asarray([0.0, 1.0]), return_source=True)
     assert jnp.all(jnp.isfinite(image)) and jnp.any(source != 0)
     with pytest.raises(AssertionError, match="evidence determinant"):
@@ -2456,22 +2457,23 @@ def test_logdet_free_matches_dense(reg_type):
 @pytest.mark.unit
 @pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
 def test_edge_weighted_constant_source_has_zero_internal_energy(reg_type):
-    """Edge-weighted FD regularisation must vanish on constant source pixels
-    that are not on the global boundary (boundary fallbacks are numerical
-    stabilisers and are excluded from this check).
-    """
-    n = 5
+    """Symmetric congruence ``R = D Q0_sym D`` maps ``s = 1 / d`` to interior zero."""
+    n = 6
     builder = FiniteDifferenceRegularization(n, reg_type)
     xmin, xmax, ymin, ymax = -1.0, 1.0, -1.0, 1.0
-    scale = jnp.linspace(0.5, 1.5, n * n)  # deliberately non-uniform
-    s = jnp.ones(n * n)
+    scale = jnp.linspace(0.5, 1.5, n * n)
+    s_null = 1.0 / scale
 
-    Rs = builder.matvec_free(s, xmin, xmax, ymin, ymax, scale=scale)
+    Rs = builder.matvec_free(s_null, xmin, xmax, ymin, ymax, scale=scale)
     Rs_2d = np.array(Rs).reshape(n, n)
+    pad = 1 if reg_type == "first-order" else 2
+    np.testing.assert_allclose(Rs_2d[pad:-pad, pad:-pad], 0.0, atol=1e-5)
 
-    # Internal pixels (not on last row or last column) must be zero
-    internal = Rs_2d[:-1, :-1]
-    np.testing.assert_allclose(internal, 0.0, atol=1e-5)
+    s = jnp.sin(jnp.arange(n * n) * 0.7 + 0.2)
+    z = scale * s
+    e_phys = float(jnp.dot(s, builder.matvec_free(s, xmin, xmax, ymin, ymax, scale=scale)))
+    e_z = float(jnp.dot(z, builder.matvec_free(z, xmin, xmax, ymin, ymax, scale=None)))
+    np.testing.assert_allclose(e_phys, e_z, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.unit
@@ -3418,6 +3420,126 @@ def test_precompute_operator_data_populates_traced_beta_active_without_extra_def
     )
     assert manual.beta_x_active is None
     assert manual.beta_y_active is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+@pytest.mark.parametrize("solver_pair", [("cholesky", "pcg"), ("nnls", "pnpg"), ("nnls", "schur_apg")])
+@pytest.mark.parametrize("joint", [False, True])
+def test_operator_float64_congruence_parity_with_dense_and_block_evidence(
+    envelope, solver_pair, joint,
+):
+    """Float64 operator matches dense reconstruction (with PSF) and 1-block evidence (delta PSF)."""
+    from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import GaussianEllipse
+
+    dense_solver, op_solver = solver_pair
+    with jax.experimental.enable_x64(True):
+        npix = 10
+        dpix = 0.2
+        y_grid, x_grid = np.indices((npix, npix), dtype=np.float64)
+        rr = np.sqrt(((x_grid - 4.5) * dpix) ** 2 + ((y_grid - 4.5) * dpix) ** 2)
+        mask = rr > 0.95
+        sie = SIE(theta_E=0.45, e1=0.05, e2=-0.03, center_x=0.0, center_y=0.0)
+        sie.theta_E.to_dynamic()
+        lam = ParamU("log_lambda_reg", -2.5)
+        lam.to_dynamic()
+        rho = ParamU("adaptive_reg_rho", 4.0)
+        rho.to_dynamic()
+        src = PixelizedSourceModel(
+            n=4,
+            log_lambda_reg=lam,
+            regularization_type="second-order",
+            regularization_units="pixel",
+            adaptive_reg_rho=rho,
+            adaptive_reg_envelope=envelope,
+        )
+        lens_light = []
+        if joint:
+            ll = GaussianEllipse(
+                flux=1.0, sigma=0.35, e1=0.04, e2=0.0, center_x=0.01, center_y=-0.01,
+            )
+            ll.flux.to_static(1.0)
+            lens_light = [ll]
+        phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=lens_light)
+
+        img = jnp.asarray(
+            0.05 + 1.2 * np.exp(-0.5 * ((rr - 0.45) / 0.14) ** 2) + (0.6 * np.exp(-rr**2 / 0.12) if joint else 0.0),
+            dtype=jnp.float64,
+        )
+        noise = jnp.full((npix, npix), 0.04, dtype=jnp.float64)
+        adapt_img = np.maximum(np.asarray(img), 0.0)
+        bbox = (-0.5, 0.5, -0.5, 0.5)
+
+        def _make_pair(psf_arr):
+            dm = PixelizedImageProbModel(
+                img, noise, psf_arr, dpix, phys,
+                mask=mask,
+                fixed_source_bbox=bbox,
+                adapt_image=adapt_img,
+                solver_type=dense_solver,
+            )
+            om = PixelizedImageProbModelOperator(
+                img, noise, psf_arr, dpix, phys,
+                mask=mask,
+                fixed_source_bbox=bbox,
+                adapt_image=adapt_img,
+                solver_type=op_solver,
+                evidence_logdet="block",
+                block_size=4,
+                preconditioner_type="block",
+                pnpg_rtol=1e-10,
+                pnpg_max_iter=800,
+                schur_apg_rtol=1e-10,
+                schur_apg_comp_rel_tol=1e-8,
+            )
+            om.pcg_rtol = 1e-11
+            return dm, om
+
+        # 1. Blurred PSF: full solve parity in source, lens, and scale.
+        dense_blur, op_blur = _make_pair(jnp.asarray(_blur_psf(), dtype=jnp.float64))
+        theta = jnp.asarray(dense_blur.get_values(), dtype=jnp.float64)
+        res_d, diag_d = dense_blur.evaluate_with_diagnostics(theta)
+        res_o, diag_o = op_blur.evaluate_with_diagnostics(theta)
+        assert bool(res_o.solver_info.converged) and diag_o.valid and diag_o.evidence_valid
+        assert diag_d.adaptive_reg_envelope == diag_o.adaptive_reg_envelope == envelope
+        np.testing.assert_allclose(
+            np.asarray(diag_o.regularization_scale),
+            np.asarray(diag_d.regularization_scale),
+            rtol=1e-11,
+        )
+        np.testing.assert_allclose(
+            np.asarray(res_o.source_pixels),
+            np.asarray(res_d.source_pixels),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        if joint:
+            np.testing.assert_allclose(
+                np.asarray(res_o.lens_amplitudes),
+                np.asarray(res_d.lens_amplitudes),
+                rtol=1e-6,
+                atol=1e-6,
+            )
+
+        # 2. Delta PSF + single 4x4 block: exact Block evidence & effective_dof parity (up to 1e-6 block jitter).
+        dense_delta, op_delta = _make_pair(jnp.asarray(_delta_psf(), dtype=jnp.float64))
+        res_dd, diag_dd = dense_delta.evaluate_with_diagnostics(
+            theta, include_effective_dof=not joint,
+        )
+        res_od, diag_od = op_delta.evaluate_with_diagnostics(
+            theta, include_effective_dof=not joint,
+        )
+        assert bool(res_od.solver_info.converged) and diag_od.valid and diag_od.evidence_valid
+        np.testing.assert_allclose(
+            float(res_od.log_evidence), float(res_dd.log_evidence), rtol=1e-5, atol=5e-3,
+        )
+        if not joint:
+            np.testing.assert_allclose(
+                float(diag_od.effective_parameters),
+                float(diag_dd.effective_parameters),
+                rtol=1e-4,
+                atol=2e-3,
+            )
 
 
 if __name__ == "__main__":

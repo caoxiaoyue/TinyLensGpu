@@ -47,10 +47,7 @@ from TinyLensGpu.utils.schur_apg_solver import (
     schur_apg_nnls_solve_with_implicit_grad,
     SchurAPGInfo,
 )
-from TinyLensGpu.utils.inversion._reg_stencils import (
-    compute_adaptive_edge_weights,
-    reg_matvec_2d,
-)
+from TinyLensGpu.utils.inversion._reg_stencils import reg_matvec_2d
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
     RegData,
@@ -70,6 +67,7 @@ from ._pixelized_regularization import (
     adaptive_reg_scale,
     prepare_adapt_image,
     project_adapt_image,
+    safe_inv_scale,
 )
 from ._position_likelihood import (
     resolve_position_likelihood_attrs,
@@ -546,19 +544,23 @@ class PixelizedImageProbModelOperator(ck.Module):
                     seed=self.slq_seed,
                     fixed_geometry=fixed_geometry,
                 )
+            rho = self.source_model.adaptive_reg_rho
             if bbox is not None:
-                rho = self.source_model.adaptive_reg_rho
-                if _is_fixed(rho) and (self._adapt_brightness is None or mass_fixed):
-                    scale = adaptive_reg_scale(projected_brightness, rho)
-                    reg_data, blocks = self._build_regularization(bbox, scale)
-                    if evidence_logdet == "block":
-                        cached_logdet_h = self._regularization_logdet(bbox, scale, blocks)
-                    else:
-                        cached_logdet_h = None
-                    regularization = (reg_data, blocks, cached_logdet_h)
+                base_reg_data = self._regularization_data(*bbox, scale=None)
+                blocks = (
+                    self.reg_builder.block_matrices(
+                        *bbox, scale=None, block_size=self.block_size
+                    )
+                    if self._needs_blocks
+                    else None
+                )
+                if evidence_logdet == "block":
+                    cached_logdet_h = self._regularization_logdet(bbox, None, blocks)
+                else:
+                    cached_logdet_h = None
+                regularization = (base_reg_data, blocks, cached_logdet_h)
             default_slq_prior_dtype = None
             if self._slq_logdet is not None:
-                scale = None if regularization is None else regularization[0].scale
                 dtype_inputs = [
                     self.noise_1d,
                     self.sim_obj.psf_kernel,
@@ -570,8 +572,18 @@ class PixelizedImageProbModelOperator(ck.Module):
                     dtype_inputs.append(mapping[3])
                 if bbox is not None:
                     dtype_inputs.append(bbox[0])
-                if scale is not None:
-                    dtype_inputs.append(scale)
+                if (
+                    bbox is not None
+                    and _is_fixed(rho)
+                    and (self._adapt_brightness is None or mass_fixed)
+                ):
+                    dtype_scale = adaptive_reg_scale(
+                        projected_brightness,
+                        rho,
+                        envelope=self.source_model.adaptive_reg_envelope,
+                    )
+                    if dtype_scale is not None:
+                        dtype_inputs.append(dtype_scale)
                 if self.source_model.log_lambda_reg.value is not None:
                     dtype_inputs.append(jnp.asarray(self.source_model.log_lambda_reg.value))
                 default_slq_prior_dtype = jnp.result_type(*dtype_inputs)
@@ -770,7 +782,11 @@ class PixelizedImageProbModelOperator(ck.Module):
             if op_data is None:
                 _, op_data, _, _, _, _ = self._mapping_terms()
             projected_brightness = self._project_reference(op_data)
-        return adaptive_reg_scale(projected_brightness, self.source_model.adaptive_reg_rho)
+        return adaptive_reg_scale(
+            projected_brightness,
+            self.source_model.adaptive_reg_rho,
+            envelope=self.source_model.adaptive_reg_envelope,
+        )
 
     # ------------------------------------------------------------------
     # Source solve via configured iterative solver
@@ -840,7 +856,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         cross: Array | None = None,
         lens_block: Array | None = None,
     ) -> tuple[BlockSchurPreconditioner, Array]:
-        """Build a 1-solve SPD Block-Schur preconditioner and physical cross block."""
+        """Build a 1-solve SPD Block-Schur preconditioner and ``z``-space cross block."""
         if cross is None:
             noise_var = source_data.noise_variance
 
@@ -854,6 +870,9 @@ class PixelizedImageProbModelOperator(ck.Module):
                 cross_column, None, lens_matrix.T,
             )
             cross = cross_columns.T
+            inv_scale = source_data.regularization.inv_scale
+            if inv_scale is not None:
+                cross = inv_scale[:, None].astype(cross.dtype) * cross
         if lens_block is None:
             lens_block = self._build_lens_curvature_block(
                 source_data, lens_matrix,
@@ -917,7 +936,7 @@ class PixelizedImageProbModelOperator(ck.Module):
     def _logdet_lens_schur(
         self, source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
     ) -> tuple[Array, Array]:
-        """Compute the joint determinant correction from the physical cross block."""
+        """Compute the joint determinant correction from the ``z``-space cross block."""
         def solve_column(rhs):
             return pcg_solve_with_implicit_grad(
                 source_operator, rhs, source_preconditioner,
@@ -925,14 +944,21 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
 
         response, info = jax.vmap(solve_column, in_axes=1, out_axes=(1, 0))(cross)
+        data = source_operator.data
+        inv_scale = data.regularization.inv_scale
+        response_phys = (
+            response
+            if inv_scale is None
+            else inv_scale[:, None].astype(response.dtype) * response
+        )
         source_image = jax.vmap(
             lambda pixels: self.sim_obj.forward_model(pixels, *bbox, op_data=op_data),
             in_axes=1, out_axes=1,
-        )(response)
-        data = source_operator.data
+        )(response_phys)
         residual = (lens_matrix - source_image) / self.noise_1d[:, None]
+        uniform_reg = RegData(None, data.regularization.scale_factor, None)
         source_factor = jnp.sqrt(data.lambda_reg) * self.reg_builder.apply_factor_free(
-            response, data.regularization,
+            response, uniform_reg,
         )
         lens_strength = jnp.asarray(self.lens_light_regularization, dtype=residual.dtype)
         lens_factor = jnp.sqrt(lens_strength) * jnp.eye(self.n_lens_light, dtype=residual.dtype)
@@ -958,8 +984,13 @@ class PixelizedImageProbModelOperator(ck.Module):
         source_rhs=None,
         lens_matrix=None,
         source_operator=None,
-    ) -> tuple[Array, PCGInfo | PNPGInfo | SchurAPGInfo]:
-        """Solve for joint MAP linear parameters with the configured solver.
+        *,
+        return_z: bool = False,
+    ) -> (
+        tuple[Array, PCGInfo | PNPGInfo | SchurAPGInfo]
+        | tuple[Array, PCGInfo | PNPGInfo | SchurAPGInfo, Array]
+    ):
+        """Solve for joint MAP linear parameters in ``z = D s`` coordinates.
 
         ``preconditioner`` may be a :class:`GMGPreconditioner`,
         :class:`FastBlockDiagPreconditioner`, :class:`BlockSchurPreconditioner`,
@@ -969,9 +1000,16 @@ class PixelizedImageProbModelOperator(ck.Module):
         Block-Schur PCG and equilibration. Explicit Block evidence reuses its
         block-Cholesky determinant.
 
-        Returns ``(linear_params, solver_info)``. For constrained solvers, all
-        returned linear parameters are projected to be non-negative.
+        Returns ``(linear_params, solver_info)`` by default, or
+        ``(linear_params, solver_info, z_source)`` when ``return_z=True``.
+        For constrained solvers, all returned linear parameters are projected to
+        be non-negative.
         """
+        inv_scale = reg_data.inv_scale
+        if inv_scale is None and reg_data.scale is not None:
+            inv_scale, _ = safe_inv_scale(reg_data.scale)
+            reg_data = RegData(reg_data.scale, reg_data.scale_factor, inv_scale)
+
         if self.has_lens_light:
             operator, b, _ = self.sim_obj.build_joint_system(
                 self.noise_1d,
@@ -987,6 +1025,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 image_adjoint=self._prepared.image_adjoint,
                 source_rhs=source_rhs,
                 lens_matrix=lens_matrix,
+                z_space=True,
             )
         else:
             operator = (
@@ -1001,6 +1040,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     lambda_reg,
                     reg_data,
                     op_data=op_data,
+                    z_space=True,
                 )
             )
             b = source_rhs
@@ -1015,9 +1055,27 @@ class PixelizedImageProbModelOperator(ck.Module):
                     op_data=op_data,
                     image_adjoint=self._prepared.image_adjoint,
                 )
+            if inv_scale is not None:
+                b = inv_scale.astype(b.dtype) * b
+
+        n_source = self.sim_obj.n_source_pixels
+        initial_z = self._initial_linear
+        if initial_z is not None and reg_data.scale is not None:
+            safe_scale = jnp.where(
+                jnp.isfinite(reg_data.scale) & (reg_data.scale > 0),
+                reg_data.scale,
+                jnp.ones_like(reg_data.scale),
+            ).astype(initial_z.dtype)
+            z_init_source = safe_scale * initial_z[:n_source]
+            if initial_z.shape[0] > n_source:
+                initial_z = jnp.concatenate(
+                    [z_init_source, initial_z[n_source:]], axis=0,
+                )
+            else:
+                initial_z = z_init_source
 
         if self.solver_type == "pnpg":
-            warm_start = self._initial_linear
+            warm_start = initial_z
             if warm_start is None:
                 warm_start, warm_info = pcg_solve(
                     operator,
@@ -1031,7 +1089,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     warm_start,
                     jnp.zeros_like(warm_start),
                 )
-            source_pixels, solver_info = pnpg_nnls_solve_with_implicit_grad(
+            linear_z, solver_info = pnpg_nnls_solve_with_implicit_grad(
                 operator,
                 b,
                 preconditioner,
@@ -1044,11 +1102,11 @@ class PixelizedImageProbModelOperator(ck.Module):
                 backward_pcg_rtol=min(self.pcg_rtol, 1e-7),
             )
         elif self.solver_type == "schur_apg":
-            source_pixels, solver_info = schur_apg_nnls_solve_with_implicit_grad(
+            linear_z, solver_info = schur_apg_nnls_solve_with_implicit_grad(
                 operator,
                 b,
                 preconditioner,
-                x0=self._initial_linear,
+                x0=initial_z,
                 max_iter=self.schur_apg_max_iter,
                 rtol=self.schur_apg_rtol,
                 polish=self.schur_apg_polish,
@@ -1058,17 +1116,31 @@ class PixelizedImageProbModelOperator(ck.Module):
                 backward_pcg_rtol=min(self.pcg_rtol, 1e-7),
             )
         else:
-            source_pixels, solver_info = pcg_solve_with_implicit_grad(
+            linear_z, solver_info = pcg_solve_with_implicit_grad(
                 operator,
                 b,
                 preconditioner,
-                x0=self._initial_linear,
+                x0=initial_z,
                 max_iter=self.pcg_max_iter,
                 rtol=self.pcg_rtol,
                 backward_max_iter=2 * self.pcg_max_iter,
                 backward_rtol=min(self.pcg_rtol, 1e-7),
             )
-        return source_pixels, solver_info
+
+        z_source = linear_z[:n_source]
+        if inv_scale is not None:
+            source_pixels = inv_scale.astype(z_source.dtype) * z_source
+        else:
+            source_pixels = z_source
+        if self.has_lens_light:
+            linear_params = jnp.concatenate(
+                [source_pixels, linear_z[n_source:]], axis=0,
+            )
+        else:
+            linear_params = source_pixels
+        if return_z:
+            return linear_params, solver_info, z_source
+        return linear_params, solver_info
 
     # ------------------------------------------------------------------
     # Log evidence
@@ -1092,18 +1164,27 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
         return self.reg_builder.logdet_blocks(blocks)
 
-    def _reg_matvec(self, source: Array, reg_data: RegData) -> Array:
-        """Apply ``R @ source`` reusing precomputed ``reg_data.edge_weights``."""
+    def _uniform_reg_matvec(self, z: Array, reg_data: RegData) -> Array:
+        """Apply uniform symmetric ``Q0_sym @ z``."""
         if self.reg_type == "zero-order":
-            return reg_data.scale * source if reg_data.scale is not None else source
+            return z
         n = self.sim_obj.source_n
-        ew = reg_data.edge_weights
-        if ew is None and reg_data.scale is not None:
-            ew = compute_adaptive_edge_weights(
-                reg_data.scale.reshape(n, n), self.reg_type,
-            )
         return reg_matvec_2d(
-            source.reshape(n, n), self.reg_type, ew, reg_data.scale_factor,
+            z.reshape(n, n), self.reg_type, None, reg_data.scale_factor,
+        ).ravel()
+
+    def _reg_matvec(self, source: Array, reg_data: RegData) -> Array:
+        """Apply symmetric congruence regularization ``D Q0_sym D @ source``."""
+        scale = reg_data.scale
+        if self.reg_type == "zero-order":
+            if scale is None:
+                return source
+            d = scale.astype(source.dtype)
+            return (d * d) * source
+        n = self.sim_obj.source_n
+        scale_2d = None if scale is None else scale.reshape(n, n)
+        return reg_matvec_2d(
+            source.reshape(n, n), self.reg_type, scale_2d, reg_data.scale_factor,
         ).ravel()
 
     def _build_source_preconditioner(
@@ -1117,8 +1198,10 @@ class PixelizedImageProbModelOperator(ck.Module):
         data_blocks,
         reg_blocks,
     ):
-        """Build the source preconditioner and optional block Cholesky factors."""
-        scale = reg_data.scale
+        """Build the ``z``-space source preconditioner and optional block Cholesky factors."""
+        inv_scale = reg_data.inv_scale
+        if inv_scale is None and reg_data.scale is not None:
+            inv_scale, _ = safe_inv_scale(reg_data.scale)
         block_chols = block_masks = None
         if self._needs_blocks:
             block_chols, block_masks = self.sim_obj.build_block_diag_preconditioner(
@@ -1127,25 +1210,33 @@ class PixelizedImageProbModelOperator(ck.Module):
                 lambda_reg,
                 self.reg_builder,
                 block_size=self.block_size,
-                scale=scale,
+                scale=None,
                 noise_weights=self._prepared.noise_weights,
                 data_blocks=data_blocks,
                 reg_blocks=reg_blocks,
+                inv_node_scale=inv_scale,
             )
         if self._use_gmg:
             n_grid = self.sim_obj.source_n
-            scale_2d = None if scale is None else scale.reshape(n_grid, n_grid)
             if d_diag is None:
                 d_diag = self.sim_obj.compute_data_diagonal(
                     op_data, self._prepared.noise_weights,
                 )
+            if inv_scale is not None:
+                w2 = inv_scale * inv_scale
+                d_lfull_z = w2.astype(d_lfull.dtype) * d_lfull
+                d_diag_z = w2.astype(d_diag.dtype) * d_diag
+            else:
+                d_lfull_z = d_lfull
+                d_diag_z = d_diag
             source_preconditioner = build_gmg_preconditioner(
                 self._gmg_hierarchy,
-                d_lfull.reshape(n_grid, n_grid),
+                d_lfull_z.reshape(n_grid, n_grid),
                 lambda_reg,
                 bbox[1] - bbox[0],
-                scale_2d,
-                diag_data_2d=d_diag.reshape(n_grid, n_grid),
+                None,
+                diag_data_2d=d_diag_z.reshape(n_grid, n_grid),
+                scale_factor=reg_data.scale_factor,
             )
         else:
             source_preconditioner = self._wrap_block_preconditioner(
@@ -1163,12 +1254,14 @@ class PixelizedImageProbModelOperator(ck.Module):
         bbox, op_data, source_rhs, data_blocks, d_lfull, d_diag = self._mapping_terms()
 
         logdet_h = None
+        scale = self._get_reg_scale(op_data)
+        inv_scale, scale_valid = safe_inv_scale(scale)
         if self._prepared.regularization is not None:
-            reg_data, reg_blocks, logdet_h = self._prepared.regularization
-            scale = reg_data.scale
+            base_reg, reg_blocks, logdet_h = self._prepared.regularization
+            reg_data = RegData(scale, base_reg.scale_factor, inv_scale)
         else:
-            scale = self._get_reg_scale(op_data)
-            reg_data, reg_blocks = self._build_regularization(bbox, scale)
+            base_reg, reg_blocks = self._build_regularization(bbox, None)
+            reg_data = RegData(scale, base_reg.scale_factor, inv_scale)
 
         if self._needs_lumped_diag and d_lfull is None:
             d_lfull = self.sim_obj.compute_lumped_data_diagonal(
@@ -1259,6 +1352,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     lambda_reg,
                     reg_data,
                     op_data=op_data,
+                    z_space=True,
                 )
             if self.has_lens_light:
                 lens_matrix = self.sim_obj.build_lens_light_matrix()
@@ -1275,7 +1369,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             else:
                 preconditioner = source_preconditioner
 
-            linear_params, solver_info = self._solve_source(
+            solved = self._solve_source(
                 *bbox,
                 lambda_reg,
                 reg_data,
@@ -1284,18 +1378,35 @@ class PixelizedImageProbModelOperator(ck.Module):
                 source_rhs=source_rhs,
                 lens_matrix=lens_matrix,
                 source_operator=source_operator,
+                return_z=True,
             )
+            if len(solved) == 3:
+                linear_params, solver_info, z_source = solved
+            else:
+                linear_params, solver_info = solved
+                safe_s = jnp.where(scale_valid, scale, 1.0) if scale is not None else None
+                z_source = (
+                    linear_params[:n_source]
+                    if safe_s is None
+                    else safe_s.astype(linear_params.dtype) * linear_params[:n_source]
+                )
             source = linear_params[:n_source]
             lens = linear_params[n_source:] if self.has_lens_light else None
             model_source = self.sim_obj.forward_model(source, *bbox, op_data=op_data)
             model_lens = lens_matrix @ lens if lens is not None else None
             model = model_source + model_lens if model_lens is not None else model_source
 
+        primary_converged = solver_info.converged & scale_valid
+        if hasattr(solver_info, "_replace"):
+            solver_info = solver_info._replace(
+                converged=primary_converged,
+                failed=solver_info.failed | ~scale_valid,
+            )
         log_evidence = evidence_valid = schur_solved = overlap_overflow = None
         if compute_evidence:
             if evidence_floor is None:
                 e_d = 0.5 * jnp.sum(((self.data_1d - model) / self.noise_1d) ** 2)
-                e_s = 0.5 * jnp.dot(source, self._reg_matvec(source, reg_data))
+                e_s = 0.5 * jnp.dot(z_source, self._uniform_reg_matvec(z_source, reg_data))
                 fit_score = -e_d - lambda_reg * e_s
             position_penalty = (
                 self._position_likelihood_penalty_jax()
@@ -1339,7 +1450,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     else:
                         logdet_p = self.sim_obj.logdet_block_diag(block_chols)
                     if logdet_h is None:
-                        logdet_h = self._regularization_logdet(bbox, scale, reg_blocks)
+                        logdet_h = self._regularization_logdet(bbox, None, reg_blocks)
                     log_evidence = (
                         log_evidence - 0.5 * logdet_p
                         + 0.5 * n_source * log_lambda + 0.5 * logdet_h
@@ -1378,7 +1489,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                         - 0.5 * self.lens_light_regularization * jnp.sum(lens**2)
                         + 0.5 * self.n_lens_light * jnp.log(self.lens_light_regularization)
                     )
-                evidence_valid = solver_info.converged & jnp.isfinite(log_evidence)
+                evidence_valid = primary_converged & jnp.isfinite(log_evidence)
                 if overlap_overflow is not None:
                     evidence_valid = evidence_valid & ~overlap_overflow
                 if schur_solved is not None:
@@ -1392,16 +1503,19 @@ class PixelizedImageProbModelOperator(ck.Module):
                     # position penalty whenever their sum was finite.
                     primary_penalty = penalty + position_penalty
                     penalty = jnp.where(
-                        ~solver_info.converged & jnp.isfinite(primary_penalty),
+                        ~primary_converged & jnp.isfinite(primary_penalty),
                         primary_penalty, penalty,
                     )
                 log_evidence = penalize_invalid_evidence(log_evidence, evidence_valid, penalty)
 
         # Preserve forward_model's failure contract for every reconstruction output.
-        source = jnp.where(solver_info.converged, source, jnp.zeros_like(source))
-        model = jnp.where(solver_info.converged, model, jnp.zeros_like(model))
+        source = jnp.where(primary_converged, source, jnp.zeros_like(source))
+        model = jnp.where(primary_converged, model, jnp.zeros_like(model))
+        model_source = jnp.where(primary_converged, model_source, jnp.zeros_like(model_source))
+        if model_lens is not None:
+            model_lens = jnp.where(primary_converged, model_lens, jnp.zeros_like(model_lens))
         if lens is not None:
-            lens = jnp.where(solver_info.converged, lens, jnp.zeros_like(lens))
+            lens = jnp.where(primary_converged, lens, jnp.zeros_like(lens))
         image = jnp.zeros(self.image_data.size, dtype=model.dtype)
         image = (
             image.at[self.sim_obj.flat_indices]
@@ -1486,17 +1600,19 @@ class PixelizedImageProbModelOperator(ck.Module):
                 reg_blocks = details.reg_blocks
                 if block_chols is None or reg_blocks is None:
                     reg_blocks = self.reg_builder.block_matrices(
-                        *details.bbox, scale=details.scale, block_size=self.block_size,
+                        *details.bbox, scale=None, block_size=self.block_size,
                     )
+                    inv_scale, _ = safe_inv_scale(details.scale)
                     block_chols, _ = self.sim_obj.build_block_diag_preconditioner(
                         self.noise_1d,
                         *details.bbox,
                         details.lambda_reg,
                         self.reg_builder,
                         block_size=self.block_size,
-                        scale=details.scale,
+                        scale=None,
                         noise_weights=self._prepared.noise_weights,
                         reg_blocks=reg_blocks,
+                        inv_node_scale=inv_scale,
                     )
                 trace_inv_pr = sum(
                     jnp.trace(jsl.cho_solve((chol, True), rblock))
