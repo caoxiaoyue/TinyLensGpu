@@ -1,0 +1,16 @@
+# 03: Symmetric `z`-space Probing-SLQ, static prior caching, and `evidence_floor`
+
+**What to build:** A modeler running `evidence_logdet="slq"` (with or without `evidence_floor` pruning) gets symmetric-boundary uniform `z`-space Cyclic Reduction, Square-Root Block-QR, Golub–Kahan bidiagonalization, exact small-grid scoring, and permanent static Float64 prior caching that never recomputes adaptive prior factorizations even when `adaptive_reg_rho` or lens mass varies.
+
+**Blocked by:** [01 — Symmetric congruence prior, `asinh`/`pow1` envelopes, and dense `z = D s` inversion](01-symmetric-congruence-envelopes-and-dense-zspace.md), [02 — Operator `z = D s` curvature, uniform GMG/Block/Block–Schur solvers, and NNLS](02-operator-zspace-curvature-gmg-block-schur-and-nnls.md)
+
+**Status:** ready-for-agent
+**State:** open
+
+**Spec:** [Parent specification](../spec.md)
+
+- [ ] First- and second-order SLQ block factorizations (Cyclic Reduction, Square-Root Block-QR in JAX and host NumPy/SciPy, and the CR whitened-energy accuracy guard) operate purely on uniform symmetric $Q_{0,\text{sym}}$ with no adaptive edge-weight arguments; second-order BQR uses the $(n + 2) \times n$ symmetric 1D factor $L_{\text{sym}}$ and initializes `R_carry` to the exact top-boundary factor $R_{\text{top}} \in \mathbb{R}^{2n \times 2n}$, matching dense $\operatorname{diag}(d_{\text{hat}}) + Q_{0,\text{sym}}$ for even and odd grids including $n \in \{2, 3, 5, 10, 11\}$.
+- [ ] `ProbingSLQLogdet` executes first- and second-order scoring in `z`-space using $d_{\text{lfull},z} = w^2 \odot d_{\text{lfull}}$, uniform $Q_{0,\text{sym}}$ (`min_prior = unit_min_eigenvalue`), `u_size = n_observed + reg_builder.factor_row_count` in Golub–Kahan, and `w`-wrapped physical forward/adjoint actions; tiny exact grids ($n \le 6$) whiten `design * w[None, :]` against uniform symmetric $L_0$; zero-order SLQ retains log-space dynamic range using $\log r_i = \log\lambda + 2\log d_i$ and inverse amplitude scale $w_i = 1 / d_i$.
+- [ ] `ProbingSLQLogdet.prepare_prior_state` (preserving signature `(self, scale=None, dtype=None)` for test spy compatibility while ignoring `scale`) and `PixelizedImageProbModelOperator._get_slq_prior_state` permanently cache the concrete Float64 uniform symmetric prior state keyed by `(dtype, device)` even under dynamic `adaptive_reg_rho` and dynamic lens mass, verified via existing spy seams with zero runtime prior BQR recomputation across varying `rho`.
+- [ ] `evidence_floor` coarse upper bounds and post-solve residual certificates operate rigorously in `z`-space ($d_{\text{lfull},z}$, `z`, `rhs_z`, `z`-space `source_operator`, uniform symmetric prior bound, and `scale` validity guard) while preserving custom-VJP pruning and AD contracts.
+- [ ] SLQ and evidence-floor test suites pass across zero-, first-, and second-order, `"asinh"` and `"pow1"`, source-only and joint semi-linear inversion, Float64 exactness, Float32 accuracy/fallback, and invalid-scale rejection.
