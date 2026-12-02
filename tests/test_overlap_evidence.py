@@ -16,6 +16,9 @@ from TinyLensGpu.Inference.build_likelihood import (
     make_likelihood,
 )
 from TinyLensGpu.Inference.param_u import ParamU
+from TinyLensGpu.ObservationModel.LensImage._pixelized_regularization import (
+    adaptive_reg_scale,
+)
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
     PixelizedImageProbModelOperator,
 )
@@ -26,6 +29,8 @@ from TinyLensGpu.PhysicalModel import (
     SIE,
     SersicEllipse,
 )
+from TinyLensGpu.utils.inversion._reg_stencils import make_1d_reg_factor_f64
+from TinyLensGpu.utils.inversion.regularization import RegData
 from tests.test_adapt_image import _Translation, _reference_projection
 from tests.test_pixelized_interpolation_evidence import _evidence, _logdet
 
@@ -43,9 +48,8 @@ def test_single_overlap_window_scores_the_complete_small_source():
         _, _, design = _reference_projection(
             image, mask, image, psf, dpix, nsub, bbox, n, (0.0, 0.0),
         )
-        # On the smallest grid second order reduces to first-difference and
-        # outer zero-order boundary terms along each axis.
-        difference = np.array([[-1.0, 1.0], [0.0, 1.0]])
+        # On the smallest grid symmetric second-order combines boundary and inner difference rows.
+        difference = make_1d_reg_factor_f64(n, "second-order")
         axis_precision = difference.T @ difference
         prior = strength * (
             np.kron(np.eye(n), axis_precision) + np.kron(axis_precision, np.eye(n))
@@ -89,25 +93,18 @@ def test_single_overlap_window_scores_the_complete_small_source():
 
 
 def _finite_difference_prior(scale, spacing, order):
-    """Form a complete precision by applying every global difference row."""
+    """Build symmetric congruence prior D Q0_sym D (or diag(d^2) at 0th order)."""
     n = scale.shape[0]
+    d = scale.ravel()
     if order == 0:
-        return np.diag(scale.ravel())
-    nodes = np.arange(n**2).reshape(n, n)
-    unit = np.eye(n**2)
-    differences = []
-    weights = []
-    for axis_rows in (nodes, nodes.T):
-        for row in axis_rows:
-            for index in range(n):
-                support = row[index:index + order + 1]
-                differences.append(np.diff(unit[support], n=len(support) - 1, axis=0)[0])
-                weights.append(
-                    np.prod(scale.ravel()[support]) ** (1 / len(support))
-                    if len(support) > 1 else 1
-                )
-    differences = np.asarray(differences) / spacing**order
-    return differences.T @ (np.asarray(weights)[:, None] * differences)
+        return np.diag(d * d)
+    reg_type = ("zero-order", "first-order", "second-order")[order]
+    factor = make_1d_reg_factor_f64(n, reg_type)
+    axis_precision = factor.T @ factor
+    q0 = (np.kron(np.eye(n), axis_precision) + np.kron(axis_precision, np.eye(n))) / (
+        spacing ** (2 * order)
+    )
+    return d[:, None] * q0 * d[None, :]
 
 
 def _reference_overlap_ratio(prior, posterior, n, tile):
@@ -131,10 +128,11 @@ def _reference_overlap_ratio(prior, posterior, n, tile):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
 @pytest.mark.parametrize("order,interpolation", [
     (0, "bilinear"), (1, "cubic_hermite"), (2, "cubic_hermite"),
 ])
-def test_overlap_score_uses_exact_partial_windows_on_the_block_solution(order, interpolation):
+def test_overlap_score_uses_exact_partial_windows_on_the_block_solution(order, interpolation, envelope):
     with jax.experimental.enable_x64():
         n, tile, dpix, nsub, strength, rho = 5, 2, 0.25, 2, 0.4, 1.1
         bbox = tuple(np.float64(v) for v in (-1.5, 1.5, -1.5, 1.5))
@@ -148,7 +146,12 @@ def test_overlap_score_uses_exact_partial_windows_on_the_block_solution(order, i
         brightness, _, design = _reference_projection(
             image, mask, reference, psf, dpix, nsub, bbox, n, (0.0, 0.0), interpolation,
         )
-        scale = np.exp(rho * (1 - brightness)).reshape(n, n)
+        scale = np.asarray(
+            adaptive_reg_scale(
+                jnp.asarray(brightness, dtype=jnp.float64), rho, envelope=envelope,
+            ),
+            dtype=np.float64,
+        ).reshape(n, n)
         prior = strength * _finite_difference_prior(scale, 0.75, order)
         data, sigma = image[~mask], noise[~mask]
         white_design = design / sigma[:, None]
@@ -161,6 +164,7 @@ def test_overlap_score_uses_exact_partial_windows_on_the_block_solution(order, i
                 n, log_lambda_reg=np.log(strength),
                 regularization_type=("zero-order", "first-order", "second-order")[order],
                 interpolation=interpolation, adaptive_reg_rho=rho,
+                adaptive_reg_envelope=envelope,
             )
             model = PixelizedImageProbModelOperator(
                 image, noise, psf, dpix, PhysicalModel(lens_mass=[], source_light=[source]),
@@ -168,7 +172,7 @@ def test_overlap_score_uses_exact_partial_windows_on_the_block_solution(order, i
                 block_size=3, preconditioner_type="block",
                 evidence_logdet=mode, evidence_block_size=tile,
             )
-            model.pcg_rtol = 1e-12
+            model.pcg_rtol = 1e-13
             return model.evaluate()
 
         overlap, block = fit("overlap"), fit("block")
@@ -312,9 +316,11 @@ def _joint_problem(
     brightness, _, source_design = _reference_projection(
         image, mask, reference, psf, dpix, nsub, bbox, n, (0.0, 0.0), "cubic_hermite",
     )
-    source_prior = strength * _finite_difference_prior(
-        np.exp(rho * (1 - brightness)).reshape(n, n), 0.75 / (n - 1), order,
-    )
+    scale = np.asarray(
+        adaptive_reg_scale(jnp.asarray(brightness, dtype=jnp.float64), rho),
+        dtype=np.float64,
+    ).reshape(n, n)
+    source_prior = strength * _finite_difference_prior(scale, 0.75 / (n - 1), order)
 
     y_sub, x_sub = (np.indices((size * nsub, size * nsub)) + 0.5) * dpix / nsub - size * dpix / 2
     lens_bases, lens_columns = [], []
@@ -630,6 +636,7 @@ def _build_chromatic_problem(
     reg_units: str = "angular",
     interpolation: str = "cubic_hermite",
     adaptive_rho: float = 0.0,
+    envelope: str = "asinh",
     dynamic_mass: bool = True,
     dynamic_lambda: bool = True,
     dynamic_rho: bool = False,
@@ -673,6 +680,7 @@ def _build_chromatic_problem(
         regularization_units=reg_units,
         interpolation=interpolation,
         adaptive_reg_rho=rho_param,
+        adaptive_reg_envelope=envelope,
     )
     physical = PhysicalModel(
         lens_mass=[_Translation(shift_x, -0.015)],
@@ -873,12 +881,13 @@ def test_chromatic_overlap_tracks_moving_mass_in_jit_and_matches_finite_differen
 
 
 @pytest.mark.integration
-def test_chromatic_overlap_fixed_geometry_caches_window_grams_on_large_grid(monkeypatch):
+@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+def test_chromatic_overlap_fixed_geometry_caches_window_grams_on_large_grid(monkeypatch, envelope):
     with jax.experimental.enable_x64():
         cached = _build_chromatic_problem(
             source_n=24, tile=4, size=29, mask_radius=0.72, nsub=2,
             reg_type="first-order", interpolation="cubic_hermite",
-            adaptive_rho=0.6, dynamic_mass=False, dynamic_lambda=True, dynamic_rho=True,
+            adaptive_rho=0.6, envelope=envelope, dynamic_mass=False, dynamic_lambda=True, dynamic_rho=True,
             fixed_bbox=(-0.5, 0.5, -0.5, 0.5), dtype=np.float64,
         )
         assert cached._overlap_logdet._unmasked is False
@@ -887,7 +896,7 @@ def test_chromatic_overlap_fixed_geometry_caches_window_grams_on_large_grid(monk
         reference = _build_chromatic_problem(
             source_n=24, tile=4, size=29, mask_radius=0.72, nsub=2,
             reg_type="first-order", interpolation="cubic_hermite",
-            adaptive_rho=0.6, dynamic_mass=False, dynamic_lambda=True, dynamic_rho=True,
+            adaptive_rho=0.6, envelope=envelope, dynamic_mass=False, dynamic_lambda=True, dynamic_rho=True,
             fixed_bbox=(-0.5, 0.5, -0.5, 0.5), dtype=np.float64,
         )
         reference._overlap_logdet._fixed_grams = None
@@ -1386,6 +1395,110 @@ def test_joint_chromatic_overlap_isolates_primary_schur_and_overflow_failures():
 
     model.pcg_max_iter = orig_max_iter
     model.pcg_rtol = orig_rtol
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+def test_single_window_overlap_fixed_geometry_caches_gram_across_dynamic_rho(monkeypatch, envelope):
+    with jax.experimental.enable_x64():
+        kwargs = dict(
+            source_n=5, tile=4, size=13, dpix=0.125, mask_radius=0.6,
+            reg_type="second-order", interpolation="cubic_hermite",
+            adaptive_rho=0.8, envelope=envelope, dynamic_mass=False, dynamic_lambda=True, dynamic_rho=True,
+            fixed_bbox=(-0.5, 0.5, -0.5, 0.5), dtype=np.float64,
+        )
+        cached = _build_chromatic_problem(**kwargs)
+        reference = _build_chromatic_problem(**kwargs)
+        assert cached._overlap_logdet._windows == ()
+        assert cached._overlap_logdet._fixed_grams is not None
+        reference._overlap_logdet._fixed_grams = None
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("fixed_geometry re-built single-window Overlap Gram")
+
+        monkeypatch.setattr(cached._overlap_logdet, "_full_gram", unexpected)
+        proposals = jnp.asarray([[-3.0, 0.2], [-2.0, 1.8], [-1.5, 2.7]], dtype=jnp.float64)
+        actual = jax.jit(jax.vmap(cached.evaluate))(proposals)
+        expected = jax.jit(jax.vmap(reference.evaluate))(proposals)
+        assert np.all(actual.solver_info.converged)
+        np.testing.assert_allclose(actual.log_evidence, expected.log_evidence, atol=1e-10, rtol=0)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+@pytest.mark.parametrize("source_n,tile", [(5, 4), (24, 4)], ids=["single-window", "chromatic"])
+def test_overlap_invalid_scale_returns_nan_without_compaction_overflow(monkeypatch, envelope, source_n, tile):
+    coords = (np.arange(29, dtype=np.float64) - 14.0) * 0.05
+    xx, yy = np.meshgrid(coords, coords, indexing="xy")
+    mask = np.hypot(xx, yy) > 0.72
+    psf = _gaussian_psf(0.05, 0.035, 5, asymmetric=True)
+    true_src = np.exp(-0.5 * ((xx - 0.04) ** 2 + (yy + 0.03) ** 2) / 0.18**2)
+    image = (0.1 + true_src + 0.03 * np.cos(2.0 * xx - yy)).astype(np.float32)
+    noise = (0.05 + 0.005 * np.hypot(xx, yy)).astype(np.float32)
+    dark_ref = image.copy()
+    dark_ref[:, :22] = 0.0
+
+    rho_param = ParamU("adaptive_reg_rho", 0.5, limits=[0.0, 250.0])
+    rho_param.to_dynamic()
+    log_lam = ParamU("log_lambda_reg", -2.5)
+    log_lam.to_dynamic()
+    source = PixelizedSourceModel(
+        source_n,
+        log_lambda_reg=log_lam,
+        regularization_type="second-order",
+        interpolation="cubic_hermite",
+        adaptive_reg_rho=rho_param,
+        adaptive_reg_envelope=envelope,
+    )
+    shift_x = ParamU("shift_x", 0.02)
+    shift_x.to_static(0.02)
+    physical = PhysicalModel(lens_mass=[_Translation(shift_x, -0.015)], source_light=[source])
+    bbox = tuple(np.float32(v) for v in (-0.5, 0.5, -0.5, 0.5))
+    model = PixelizedImageProbModelOperator(
+        image, noise, psf, np.float32(0.05), physical,
+        mask=mask, nsub=2, fixed_source_bbox=bbox, adapt_image=dark_ref,
+        evidence_logdet="overlap", evidence_block_size=tile,
+    )
+    op_data = model._prepared.mapping[0]
+    sf = model._prepared.regularization[0].scale_factor
+    lam = jnp.asarray(np.exp(-2.5), dtype=jnp.float32)
+
+    for bad_val in (np.inf, 0.0, -1.0):
+        bad_scale = jnp.ones((source_n * source_n,), dtype=jnp.float32).at[0].set(np.float32(bad_val))
+        ratio, ovf = model._overlap_logdet(
+            op_data, model._fixed_source_bbox, RegData(bad_scale, sf, None), lam, return_status=True,
+        )
+        assert bool(jnp.isnan(ratio))
+        assert not bool(ovf)
+
+    # Overflowed adaptive rho invalidates primary + evidence without reporting compaction overflow.
+    theta_bad = jnp.asarray([-2.5, 200.0], dtype=jnp.float32)
+    res_bad, diag_bad = model.evaluate_with_diagnostics(theta_bad)
+    assert not bool(res_bad.solver_info.converged)
+    assert not diag_bad.valid and not diag_bad.evidence_valid
+    assert "overflow" not in (diag_bad.evidence_invalid_reason or "").lower()
+    score_bad, grad_bad = jax.jit(jax.value_and_grad(model))(theta_bad)
+    assert float(score_bad) == -1e10
+    assert bool(jnp.all(jnp.isnan(grad_bad)))
+
+    # Isolated invalid scale inside _overlap_logdet leaves valid reconstruction intact and marks nonfinite.
+    theta_ok = jnp.asarray([-2.5, 0.5], dtype=jnp.float32)
+    orig_overlap = model._overlap_logdet
+
+    def inject_bad_scale(od, bx, rd, s, *, return_status=False):
+        bad_s = jnp.where(jnp.isfinite(rd.scale), jnp.asarray(np.inf, dtype=rd.scale.dtype), rd.scale)
+        return orig_overlap(od, bx, RegData(bad_s, rd.scale_factor, None), s, return_status=return_status)
+
+    monkeypatch.setattr(model, "_overlap_logdet", inject_bad_scale)
+    res_iso, diag_iso = model.evaluate_with_diagnostics(theta_ok)
+    assert bool(res_iso.solver_info.converged) and diag_iso.valid
+    assert not diag_iso.evidence_valid
+    assert diag_iso.evidence_invalid_reason == "Evidence calculation returned a nonfinite value."
+    assert float(res_iso.log_evidence) == -1e10
+    assert bool(jnp.any(res_iso.model_image != 0))
+    score_iso, grad_iso = jax.jit(jax.value_and_grad(model))(theta_ok)
+    assert float(score_iso) == -1e10
+    assert bool(jnp.all(jnp.isnan(grad_iso)))
 
 
 

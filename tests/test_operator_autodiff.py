@@ -64,11 +64,11 @@ def _build_model(solver, joint=False, adaptive=False, interpolation="bilinear"):
         # Float32 finite differences at 1e-3 amplify forward-solve error.
         # Tighten both the forward and implicit-adjoint solves in this
         # verification fixture, without changing model defaults or assertions.
-        model.pcg_rtol = 1e-8
+        model.pcg_rtol = 1e-9
     # Use caskade's public vector interface, not mutation of parameters in a
     # traced Python closure. Its dynamic parameter ordering is authoritative.
     steps = [
-        1e-2 if p is lam else 1e-3 for p in model.get_dynamic_params()
+        1e-2 if (p is lam or p is rho) else 1e-3 for p in model.get_dynamic_params()
     ]
     return model, model.get_values(), jnp.asarray(steps)
 
@@ -255,6 +255,7 @@ def _build_chromatic_overlap_model(
     source_n: int = 32,
     tile: int = 4,
     size: int = 35,
+    envelope: str = "asinh",
 ):
     dpix, nsub = 0.05, 2
     coords = (np.arange(size, dtype=np.float64) - (size - 1) / 2.0) * dpix
@@ -288,6 +289,7 @@ def _build_chromatic_overlap_model(
         adaptive_reg_rho=rho,
         regularization_type="first-order",
         interpolation="cubic_hermite",
+        adaptive_reg_envelope=envelope,
     )
     lens_light = []
     if joint:
@@ -456,4 +458,41 @@ def test_chromatic_overlap_overflow_yields_nan_gradient_in_value_and_grad_and_vm
         scores, grads = jax.jit(jax.vmap(jax.value_and_grad(model)))(batch)
         assert np.all(np.asarray(scores) == -1e10)
         assert np.all(np.isnan(np.asarray(grads)))
+
+
+@pytest.mark.integration
+def test_chromatic_overlap_pow1_float64_grad_and_vmap_match_finite_differences():
+    with jax.experimental.enable_x64():
+        model = _build_chromatic_overlap_model(joint=True, assembly=None, envelope="pow1")
+        ov = model._overlap_logdet
+        assert ov._unmasked is False and ov._color_stride < 32
+        assert ov._assembly == "compact_gemm"
+
+        theta = jnp.asarray(model.get_values("flat"), dtype=jnp.float64)
+        jit_val = jax.jit(model)
+        jit_vg = jax.jit(jax.value_and_grad(model))
+        val, grad = jit_vg(theta)
+        assert val.dtype == jnp.float64
+        assert np.isfinite(val) and float(val) > -1e10
+        assert np.all(np.isfinite(grad))
+
+        eps = 1e-5
+        fd = np.array([
+            (float(jit_val(theta.at[i].add(eps))) - float(jit_val(theta.at[i].add(-eps))))
+            / (2.0 * eps)
+            for i in range(theta.size)
+        ])
+        assert np.all(np.abs(fd) > 1e-2)
+        np.testing.assert_allclose(np.asarray(grad), fd, rtol=5e-4, atol=1e-5)
+
+        pts = jnp.stack([theta, theta + 0.01 * jnp.ones_like(theta)])
+        vvals, vgrads = jax.jit(jax.vmap(jax.value_and_grad(model)))(pts)
+        val1, grad1 = jit_vg(pts[1])
+        np.testing.assert_allclose(
+            np.asarray(vvals), np.array([float(val), float(val1)]), rtol=1e-10, atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            np.asarray(vgrads), np.stack([np.asarray(grad), np.asarray(grad1)]),
+            rtol=1e-8, atol=1e-8,
+        )
 

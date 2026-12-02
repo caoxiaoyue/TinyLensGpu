@@ -11,6 +11,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array, lax
 
+from TinyLensGpu.utils.inversion.regularization import RegData
+from ._pixelized_regularization import safe_inv_scale
+
 
 class _WindowGroup(NamedTuple):
     pixels: Array
@@ -554,18 +557,22 @@ class OverlapLogdet:
         *,
         return_status: bool = False,
     ):
-        diag_r = self._builder.diag_R(*bbox, scale=reg_data.scale)
+        inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
+        diag_r = self._builder.diag_R(*bbox, scale=None)
         dtype = jnp.result_type(
             strength,
             diag_r,
             mapping.weights,
             self._noise,
             self._simulator.psf_kernel,
+            *((inv_scale,) if inv_scale is not None else ()),
         )
         strength_d = jnp.asarray(strength, dtype=dtype)
         diagonal = strength_d * diag_r.astype(dtype)
-        raw_bands = self._builder.scaled_off_diagonal_bands(reg_data, strength_d)
+        uniform_reg = RegData(None, jnp.asarray(reg_data.scale_factor, dtype=dtype), None)
+        raw_bands = self._builder.scaled_off_diagonal_bands(uniform_reg, strength_d)
         bands = tuple((offset, band.astype(dtype)) for offset, band in raw_bands)
+        w = None if inv_scale is None else inv_scale.astype(dtype)
 
         if not self._windows:
             gram = (
@@ -573,8 +580,11 @@ class OverlapLogdet:
                 if self._fixed_grams is None
                 else self._fixed_grams[0]
             ).astype(dtype)
+            if w is not None:
+                gram = (w[:, None] * gram) * w[None, :]
             prior = self._principal_prior(jnp.arange(self._n_source), diagonal, bands)
             ratio = _chol_logdet_diff(prior, prior + gram)
+            ratio = jnp.where(scale_valid, ratio, jnp.asarray(jnp.nan, dtype=dtype))
             if return_status:
                 return ratio, jnp.asarray(False)
             return ratio
@@ -591,10 +601,18 @@ class OverlapLogdet:
                 mapping, bbox, dtype,
             )
 
+        def group_diff(group: _WindowGroup, grams: Array) -> Array:
+            grams_d = grams.astype(dtype)
+            if w is not None:
+                w_win = w[group.pixels]
+                grams_d = (w_win[:, :, None] * grams_d) * w_win[:, None, :]
+            return _group_ie_diff(group, grams_d, diagonal, bands, dtype)
+
         ratio = sum(
-            _group_ie_diff(group, grams, diagonal, bands, dtype)
+            group_diff(group, grams)
             for group, grams in zip(self._windows, grams_per_group)
         )
+        ratio = jnp.where(scale_valid, ratio, jnp.asarray(jnp.nan, dtype=dtype))
         if return_status:
             return ratio, overflow
         return ratio
