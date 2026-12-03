@@ -14,8 +14,8 @@ TinyLensGpu supports a range of modeling approaches, from classical parametric f
 |---|---|---|---|
 | **Parametric image modeling** | `ImageProbModel`, `PhysicalModel`, `SIE`, `Shear`, `SersicEllipse`, `GaussianEllipse` | `lens_only/`, `lens_src/`, `lens_only_plus_sky/`, `src_only/` | Standard lens/source image fitting with Sérsic, Gaussian, and MGE-style components, linear intensity solving, and vectorized likelihoods |
 | **Point source position modeling** | `PointSourceProbModel` | `point_source/` | Fits lensed image positions by solving the lens equation and matching predicted/observed image positions with permutation invariance |
-| **Multi-band fitting** | `MultiBandImageProbModel`, `BandImageData` | `lens_src_multiband/`, `lens_src_multiband_galfitm/` | Simultaneous `g/r/i` image fitting with shared physical parameters and band-specific data/PSFs/alignment |
-| **GALFITM-style wavelength evolution** | `MultiBandImageProbModel`, Chebyshev utilities | `lens_src_multiband_galfitm/` | Multi-band fitting where Sérsic radius and index evolve with wavelength via Chebyshev polynomials |
+| **Multi-band fitting** | `MultiBandImageProbModel`, `BandImageData` | `lens_src_multiband/` | Simultaneous `g/r/i` image fitting with shared physical parameters and band-specific data/PSFs/alignment |
+| **GALFITM-style wavelength evolution** | `MultiBandImageProbModel`, Chebyshev utilities | `lens_src_multiband/` | Multi-band fitting where Sérsic radius and index evolve with wavelength via Chebyshev polynomials |
 | **Pixelated source modeling** | `PixelizedSourceModel`, `PixelizedImageProbModel` | `pix_src/` | Grid-based source reconstruction (e.g. 40×40) with Bayesian evidence and finite-difference regularization (zero-, first-, second-order) via dense or matrix-free operator backends |
 | **Source–potential reconstruction** | `PotentialCorrectionRenderer`, `SingleStepPotentialCorrection`, `IterativePotentialCorrection` | `potential_correction/` | Fixed-macro, signed pixelized source/potential fits with dense or coupled operator backends, explicit priors, evidence-method labels and bounded strength selection; [usage and limits](docs/guides/potential-correction.md) |
 | **Shapelet source modeling** | `ShapeletBasisFunction`, `build_shapelet_set()` | `shapelet_src/` | Refregier (2003) shapelet basis reconstruction with analytically solved linear amplitudes; supports source-only or joint with lens light |
@@ -154,7 +154,8 @@ cd TinyLensGpu/examples/lens_src
 python run_model.py           # SIE + Sérsic source
 
 cd ../lens_src_mge
-python run_model.py           # lens/source fitting with MGE
+python run_model_cpu.py       # lens/source MGE fitting on CPU
+python run_model_gpu.py       # lens/source MGE fitting on GPU
 ```
 
 ### Source-only
@@ -162,9 +163,7 @@ python run_model.py           # lens/source fitting with MGE
 ```bash
 cd TinyLensGpu/examples/src_only
 python run_model.py           # source-only image likelihood
-
-cd ../src_only_poslike
-python run_model.py           # source-only with position likelihood constraint
+python run_model_poslike.py   # source-only with position likelihood constraint
 ```
 
 ### Point source position modeling
@@ -180,9 +179,12 @@ python sim_data.py && python run_model.py
 cd TinyLensGpu/examples/lens_src_multiband
 python sim_data.py && python run_model.py   # joint g/r/i fitting
 
-cd ../lens_src_multiband_galfitm
-python sim_data.py && python run_model.py   # Chebyshev wavelength evolution
+python sim_data_galfitm.py && python run_model_galfitm.py  # Chebyshev wavelength evolution
 ```
+
+The shared-parameter example uses `data/` and `output/`; the GALFITM example
+uses `data/galfitm/` and `output/galfitm/`. Each simulation generates the data
+for its corresponding fitting script.
 
 ### Pixelated source modeling
 

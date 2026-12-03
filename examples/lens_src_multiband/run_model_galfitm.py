@@ -41,7 +41,7 @@ BANDS = ("g", "r", "i")
 # Toggle to fit alignment parameters for non-reference bands
 FIT_ALIGNMENT_PARAMS = True
 
-# Known apparent image misalignment injected in sim_data.py (arcsec for shifts, degrees for rotation)
+# Known apparent image misalignment injected in sim_data_galfitm.py (arcsec for shifts, degrees for rotation)
 BAND_ALIGNMENTS = {
     "g": {"shift_x": 0.0, "shift_y": 0.0, "rotation": 0.0},  # Reference band
     "r": {"shift_x": 0.02, "shift_y": -0.015, "rotation": 0.573},
@@ -356,8 +356,8 @@ if __name__ == "__main__":
     print("=" * 60)
 
     base_dir = Path(__file__).resolve().parent
-    data_dir = base_dir / "data"
-    output_dir = base_dir / "output"
+    data_dir = base_dir / "data" / "galfitm"
+    output_dir = base_dir / "output" / "galfitm"
 
     print("\n[Stage 0] Setting up Chebyshev polynomial wavelength evolution...")
     band_wavelengths = {"g": 4770.0, "r": 6231.0, "i": 7625.0}

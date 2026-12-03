@@ -1,21 +1,20 @@
-"""
-Source-only model (Programmatic API).
-
-This demo shows how to model a lensed source without position likelihood constraints.
-"""
+"""Source-only image fitting, with an optional position constraint."""
 
 import os
-import pickle
-import gzip
-import numpy as np
-import jax.numpy as jnp
-from astropy.io import fits
-from nautilus import Sampler
 
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
+import pickle
+import gzip
+import time
+from pathlib import Path
+
+import numpy as np
+import jax.numpy as jnp
+from nautilus import Sampler
 
 from TinyLensGpu.Inference import ParamU, nautilus_posterior_summary
 from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import SersicEllipse
@@ -27,23 +26,17 @@ from TinyLensGpu.Inference.build_likelihood import make_likelihood
 from TinyLensGpu.ObservationModel.LensImage import ImageProbModel
 from TinyLensGpu.visualizer import plot_model_results
 
+if __package__:
+    from .source_config import IMAGE_POSITIONS
+else:
+    from source_config import IMAGE_POSITIONS
 
-if __name__ == "__main__":
-    print("="*60)
-    print("Source-Only Model")
-    print("="*60)
 
-    # 1. Load data
-    print("\n[Stage 1] Loading data...")
-    image_data, noise_map, psf_kernel, mask = load_lens_data(
-        image_path="data/image.fits",
-        noise_path="data/noise.fits",
-        psf_path="data/psf.fits",
-    )
-    
-    # 2. Build model components
-    print("\n[Stage 2] Building model components...")
-    
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def build_problem(image_data, noise_map, psf_kernel, mask=None, *, with_positions=False):
+    """Build the same physical model with or without the position constraint."""
     # SIE mass profile
     sie = SIE(
         theta_E=ParamU("theta_E", 1.5, prior_type="uniform", 
@@ -101,8 +94,15 @@ if __name__ == "__main__":
     source.center_x.to_dynamic()
     source.center_y.to_dynamic()
     
-    # Build likelihood model
-    likelihood = ImageProbModel(
+    position_likelihood = None
+    if with_positions:
+        position_likelihood = {
+            "positions": IMAGE_POSITIONS,
+            "threshold_arcsec": 0.3,
+            "min_log_like": -1.0e10,
+        }
+
+    return ImageProbModel(
         image_data=image_data,
         noise_map=noise_map,
         psf_kernel=psf_kernel,
@@ -111,7 +111,34 @@ if __name__ == "__main__":
         phys_model=phys_model,
         use_linear=True,
         mask=mask,
-        solver_type='nnls'
+        solver_type='nnls',
+        position_likelihood=position_likelihood,
+    )
+
+
+def main(*, with_positions=False, data_dir=None, output_dir=None):
+    data_dir = Path(data_dir) if data_dir is not None else SCRIPT_DIR / "data"
+    if output_dir is None:
+        mode = "poslike" if with_positions else "image_only"
+        output_dir = SCRIPT_DIR / "output" / mode
+    output_dir = Path(output_dir)
+
+    print("="*60)
+    print("Source-Only Model" + (" with Position Likelihood" if with_positions else ""))
+    print("="*60)
+
+    # 1. Load data
+    print("\n[Stage 1] Loading data...")
+    image_data, noise_map, psf_kernel, mask = load_lens_data(
+        image_path=str(data_dir / "image.fits"),
+        noise_path=str(data_dir / "noise.fits"),
+        psf_path=str(data_dir / "psf.fits"),
+    )
+
+    # 2. Build model components
+    print("\n[Stage 2] Building model components...")
+    likelihood = build_problem(
+        image_data, noise_map, psf_kernel, mask, with_positions=with_positions
     )
 
     # 3. Extract prior and setup likelihood
@@ -137,7 +164,6 @@ if __name__ == "__main__":
         n_batch=200,
     )
     
-    import time
     start_time = time.time()
     sampler.run(verbose=True, n_eff=800)
     end_time = time.time()
@@ -152,14 +178,14 @@ if __name__ == "__main__":
 
     # 6. Save results
     print("\n[Stage 6] Saving results...")
-    os.makedirs('output', exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
     
-    np.savetxt('output/result_samples.csv', 
+    np.savetxt(output_dir / 'result_samples.csv',
                samples, 
                delimiter=',',
                header=','.join(param_names))
     
-    with open('output/result_summary.csv', 'w') as f:
+    with (output_dir / 'result_summary.csv').open('w') as f:
         f.write('parameter,median,lower,upper\n')
         for i, name in enumerate(param_names):
             f.write(f'{name},{q50_list[i]:.6f},{q16_list[i]:.6f},{q84_list[i]:.6f}\n')
@@ -170,17 +196,17 @@ if __name__ == "__main__":
         'log_z': log_z,
         'param_names': param_names
     }
-    with gzip.open('output/results.pkl.gz', 'wb') as f:
+    with gzip.open(output_dir / 'results.pkl.gz', 'wb') as f:
         pickle.dump(save_dict, f)
     
-    print("Results saved to output/")
+    print(f"Results saved to {output_dir}")
     
     # 7. Visualization
     print("\n[Stage 7] Generating visualization...")
     plot_model_results(
         likelihood, 
         jnp.array(q50_list), 
-        save_path='output/model_visualization.png',
+        save_path=str(output_dir / 'model_visualization.png'),
         title="Lens Model Fit Results",
         show_critical_lines=True,
         show_caustics=True,
@@ -194,3 +220,7 @@ if __name__ == "__main__":
     print("\n" + "="*60)
     print("Inference Complete!")
     print("="*60)
+
+
+if __name__ == "__main__":
+    main()

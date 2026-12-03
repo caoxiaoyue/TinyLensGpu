@@ -166,7 +166,7 @@ def main() -> None:
     print("  Lens R_sersic:   c0=1.05, c1=0.02, c2=-0.01")
     print("  Lens n_sersic:   c0=4.10, c1=-0.10, c2=0.05")
 
-    output_dir = Path(__file__).resolve().parent / "data"
+    output_dir = Path(__file__).resolve().parent / "data" / "galfitm"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Compute lens ellipticity (constant across bands)

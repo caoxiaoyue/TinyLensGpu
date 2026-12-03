@@ -6,10 +6,20 @@ light, programmatically.
 """
 
 import os
+os.environ["JAX_PLATFORMS"] = ""
+os.environ["JAX_PLATFORM_NAME"] = "gpu"
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
+import jax
+
+if __name__ == "__main__":
+    try:
+        print(f"GPU devices: {jax.devices()}")
+    except RuntimeError as exc:
+        raise RuntimeError("A working JAX GPU backend is required for run_model_gpu.py") from exc
 
 import numpy as np
 from TinyLensGpu.Inference import ParamU, nautilus_posterior_summary
@@ -232,27 +242,26 @@ if __name__ == "__main__":
 
     # 6. Save results
     print("\n[Stage 6] Saving results...")
-    if not os.path.exists('output'):
-        os.makedirs('output')
+    os.makedirs('output/gpu', exist_ok=True)
         
-    np.savetxt('output/result_samples.csv', 
+    np.savetxt('output/gpu/result_samples.csv', 
                samples, 
                delimiter=',',
                header=','.join(param_names))
     
-    with open('output/result_summary.csv', 'w') as f:
+    with open('output/gpu/result_summary.csv', 'w') as f:
         f.write('parameter,median,lower,upper\n')
         for i, name in enumerate(param_names):
             f.write(f'{name},{q50_list[i]:.6f},{q16_list[i]:.6f},{q84_list[i]:.6f}\n')
     
-    print("Results saved to output/")
+    print("Results saved to output/gpu/")
     
     # 7. Visualization
     print("\n[Stage 7] Generating visualization...")
     plot_model_results(
         likelihood, 
         jnp.array(q50_list), 
-        save_path='output/model_visualization.png',
+        save_path='output/gpu/model_visualization.png',
         title="Lens Model Fit Results",
         show_critical_lines=True,
         show_caustics=True,

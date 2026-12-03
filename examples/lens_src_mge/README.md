@@ -71,10 +71,18 @@ prob_model = ImageProbModel(
 2. **Fixed Width**: Gaussian width (sigma) is usually obtained from MGE fitting and kept fixed.
 3. **Linear Amplitude**: With `use_linear=True`, NNLS jointly solves the coefficients of the lens and source bases.
 
-## Current Status
+## Run the examples
 
-`run_model.py` uses the current programmatic API. Adjust its two sets of Gaussian widths and data paths for a specific dataset.
+From this directory, generate data once and select a fitting script:
 
-## References
+```bash
+python sim_data.py
+python run_model_cpu.py  # CPU, restricted to four available cores on Linux
+python run_model_gpu.py  # requires a working JAX GPU backend
+```
 
-- Complete runnable script: `run_model.py`
+The scripts use the same `data/` and save results to `output/cpu/` and
+`output/gpu/` respectively. The CPU script uses the sampler's default batch
+size; the GPU script uses `n_batch=200`. Adjust the Gaussian widths and data
+paths for a specific dataset. The `run_model_nonlinear_auto_diff_scipy.py` and
+`run_model_nonlinear_auto_diff_optax.py` scripts demonstrate optimization.

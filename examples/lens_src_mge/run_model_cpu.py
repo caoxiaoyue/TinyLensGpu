@@ -10,7 +10,7 @@ import os
 NCPUS = 4
 
 # Restrict this process and the worker threads subsequently created by XLA to
-# eight CPUs.  Select from the CPUs already allowed by the parent process so
+# four CPUs.  Select from the CPUs already allowed by the parent process so
 # this also works under task schedulers and inside containers.
 available_cpus = sorted(os.sched_getaffinity(0))
 if len(available_cpus) < NCPUS:
@@ -250,27 +250,26 @@ if __name__ == "__main__":
 
     # 6. Save results
     print("\n[Stage 6] Saving results...")
-    if not os.path.exists('output'):
-        os.makedirs('output')
+    os.makedirs('output/cpu', exist_ok=True)
         
-    np.savetxt('output/result_samples.csv', 
+    np.savetxt('output/cpu/result_samples.csv', 
                samples, 
                delimiter=',',
                header=','.join(param_names))
     
-    with open('output/result_summary.csv', 'w') as f:
+    with open('output/cpu/result_summary.csv', 'w') as f:
         f.write('parameter,median,lower,upper\n')
         for i, name in enumerate(param_names):
             f.write(f'{name},{q50_list[i]:.6f},{q16_list[i]:.6f},{q84_list[i]:.6f}\n')
     
-    print("Results saved to output/")
+    print("Results saved to output/cpu/")
     
     # 7. Visualization
     print("\n[Stage 7] Generating visualization...")
     plot_model_results(
         likelihood, 
         jnp.array(q50_list), 
-        save_path='output/model_visualization.png',
+        save_path='output/cpu/model_visualization.png',
         title="Lens Model Fit Results",
         show_critical_lines=True,
         show_caustics=True,

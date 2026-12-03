@@ -1,7 +1,7 @@
 """Fit MGE lens and source light jointly using JAX gradients and L-BFGS-B.
 
 This keeps the SIE + shear model and the two sets of 20 fixed Gaussian widths
-from run_model.py. All 40 Gaussian fluxes are dynamic and use_linear=False:
+from the CPU and GPU sampling examples. All 40 Gaussian fluxes are dynamic and use_linear=False:
 there is no NNLS or other linear solve, including during initialization.
 GaussianEllipse.flux is integrated flux, not central surface brightness.
 Its physical bounds are [0, infinity), so components can switch off exactly.
