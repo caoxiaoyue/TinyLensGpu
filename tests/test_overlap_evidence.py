@@ -1428,77 +1428,78 @@ def test_single_window_overlap_fixed_geometry_caches_gram_across_dynamic_rho(mon
 @pytest.mark.parametrize("envelope", ["asinh", "pow1"])
 @pytest.mark.parametrize("source_n,tile", [(5, 4), (24, 4)], ids=["single-window", "chromatic"])
 def test_overlap_invalid_scale_returns_nan_without_compaction_overflow(monkeypatch, envelope, source_n, tile):
-    coords = (np.arange(29, dtype=np.float64) - 14.0) * 0.05
-    xx, yy = np.meshgrid(coords, coords, indexing="xy")
-    mask = np.hypot(xx, yy) > 0.72
-    psf = _gaussian_psf(0.05, 0.035, 5, asymmetric=True)
-    true_src = np.exp(-0.5 * ((xx - 0.04) ** 2 + (yy + 0.03) ** 2) / 0.18**2)
-    image = (0.1 + true_src + 0.03 * np.cos(2.0 * xx - yy)).astype(np.float32)
-    noise = (0.05 + 0.005 * np.hypot(xx, yy)).astype(np.float32)
-    dark_ref = image.copy()
-    dark_ref[:, :22] = 0.0
+    with jax.experimental.enable_x64(False):
+        coords = (np.arange(29, dtype=np.float64) - 14.0) * 0.05
+        xx, yy = np.meshgrid(coords, coords, indexing="xy")
+        mask = np.hypot(xx, yy) > 0.72
+        psf = _gaussian_psf(0.05, 0.035, 5, asymmetric=True)
+        true_src = np.exp(-0.5 * ((xx - 0.04) ** 2 + (yy + 0.03) ** 2) / 0.18**2)
+        image = (0.1 + true_src + 0.03 * np.cos(2.0 * xx - yy)).astype(np.float32)
+        noise = (0.05 + 0.005 * np.hypot(xx, yy)).astype(np.float32)
+        dark_ref = image.copy()
+        dark_ref[:, :22] = 0.0
 
-    rho_param = ParamU("adaptive_reg_rho", 0.5, limits=[0.0, 250.0])
-    rho_param.to_dynamic()
-    log_lam = ParamU("log_lambda_reg", -2.5)
-    log_lam.to_dynamic()
-    source = PixelizedSourceModel(
-        source_n,
-        log_lambda_reg=log_lam,
-        regularization_type="second-order",
-        interpolation="cubic_hermite",
-        adaptive_reg_rho=rho_param,
-        adaptive_reg_envelope=envelope,
-    )
-    shift_x = ParamU("shift_x", 0.02)
-    shift_x.to_static(0.02)
-    physical = PhysicalModel(lens_mass=[_Translation(shift_x, -0.015)], source_light=[source])
-    bbox = tuple(np.float32(v) for v in (-0.5, 0.5, -0.5, 0.5))
-    model = PixelizedImageProbModelOperator(
-        image, noise, psf, np.float32(0.05), physical,
-        mask=mask, nsub=2, fixed_source_bbox=bbox, adapt_image=dark_ref,
-        evidence_logdet="overlap", evidence_block_size=tile,
-    )
-    op_data = model._prepared.mapping[0]
-    sf = model._prepared.regularization[0].scale_factor
-    lam = jnp.asarray(np.exp(-2.5), dtype=jnp.float32)
-
-    for bad_val in (np.inf, 0.0, -1.0):
-        bad_scale = jnp.ones((source_n * source_n,), dtype=jnp.float32).at[0].set(np.float32(bad_val))
-        ratio, ovf = model._overlap_logdet(
-            op_data, model._fixed_source_bbox, RegData(bad_scale, sf, None), lam, return_status=True,
+        rho_param = ParamU("adaptive_reg_rho", 0.5, limits=[0.0, 250.0])
+        rho_param.to_dynamic()
+        log_lam = ParamU("log_lambda_reg", -2.5)
+        log_lam.to_dynamic()
+        source = PixelizedSourceModel(
+            source_n,
+            log_lambda_reg=log_lam,
+            regularization_type="second-order",
+            interpolation="cubic_hermite",
+            adaptive_reg_rho=rho_param,
+            adaptive_reg_envelope=envelope,
         )
-        assert bool(jnp.isnan(ratio))
-        assert not bool(ovf)
+        shift_x = ParamU("shift_x", 0.02)
+        shift_x.to_static(0.02)
+        physical = PhysicalModel(lens_mass=[_Translation(shift_x, -0.015)], source_light=[source])
+        bbox = tuple(np.float32(v) for v in (-0.5, 0.5, -0.5, 0.5))
+        model = PixelizedImageProbModelOperator(
+            image, noise, psf, np.float32(0.05), physical,
+            mask=mask, nsub=2, fixed_source_bbox=bbox, adapt_image=dark_ref,
+            evidence_logdet="overlap", evidence_block_size=tile,
+        )
+        op_data = model._prepared.mapping[0]
+        sf = model._prepared.regularization[0].scale_factor
+        lam = jnp.asarray(np.exp(-2.5), dtype=jnp.float32)
 
-    # Overflowed adaptive rho invalidates primary + evidence without reporting compaction overflow.
-    theta_bad = jnp.asarray([-2.5, 200.0], dtype=jnp.float32)
-    res_bad, diag_bad = model.evaluate_with_diagnostics(theta_bad)
-    assert not bool(res_bad.solver_info.converged)
-    assert not diag_bad.valid and not diag_bad.evidence_valid
-    assert "overflow" not in (diag_bad.evidence_invalid_reason or "").lower()
-    score_bad, grad_bad = jax.jit(jax.value_and_grad(model))(theta_bad)
-    assert float(score_bad) == -1e10
-    assert bool(jnp.all(jnp.isnan(grad_bad)))
+        for bad_val in (np.inf, 0.0, -1.0):
+            bad_scale = jnp.ones((source_n * source_n,), dtype=jnp.float32).at[0].set(np.float32(bad_val))
+            ratio, ovf = model._overlap_logdet(
+                op_data, model._fixed_source_bbox, RegData(bad_scale, sf, None), lam, return_status=True,
+            )
+            assert bool(jnp.isnan(ratio))
+            assert not bool(ovf)
 
-    # Isolated invalid scale inside _overlap_logdet leaves valid reconstruction intact and marks nonfinite.
-    theta_ok = jnp.asarray([-2.5, 0.5], dtype=jnp.float32)
-    orig_overlap = model._overlap_logdet
+        # Overflowed adaptive rho invalidates primary + evidence without reporting compaction overflow.
+        theta_bad = jnp.asarray([-2.5, 200.0], dtype=jnp.float32)
+        res_bad, diag_bad = model.evaluate_with_diagnostics(theta_bad)
+        assert not bool(res_bad.solver_info.converged)
+        assert not diag_bad.valid and not diag_bad.evidence_valid
+        assert "overflow" not in (diag_bad.evidence_invalid_reason or "").lower()
+        score_bad, grad_bad = jax.jit(jax.value_and_grad(model))(theta_bad)
+        assert float(score_bad) == -1e10
+        assert bool(jnp.all(jnp.isnan(grad_bad)))
 
-    def inject_bad_scale(od, bx, rd, s, *, return_status=False):
-        bad_s = jnp.where(jnp.isfinite(rd.scale), jnp.asarray(np.inf, dtype=rd.scale.dtype), rd.scale)
-        return orig_overlap(od, bx, RegData(bad_s, rd.scale_factor, None), s, return_status=return_status)
+        # Isolated invalid scale inside _overlap_logdet leaves valid reconstruction intact and marks nonfinite.
+        theta_ok = jnp.asarray([-2.5, 0.5], dtype=jnp.float32)
+        orig_overlap = model._overlap_logdet
 
-    monkeypatch.setattr(model, "_overlap_logdet", inject_bad_scale)
-    res_iso, diag_iso = model.evaluate_with_diagnostics(theta_ok)
-    assert bool(res_iso.solver_info.converged) and diag_iso.valid
-    assert not diag_iso.evidence_valid
-    assert diag_iso.evidence_invalid_reason == "Evidence calculation returned a nonfinite value."
-    assert float(res_iso.log_evidence) == -1e10
-    assert bool(jnp.any(res_iso.model_image != 0))
-    score_iso, grad_iso = jax.jit(jax.value_and_grad(model))(theta_ok)
-    assert float(score_iso) == -1e10
-    assert bool(jnp.all(jnp.isnan(grad_iso)))
+        def inject_bad_scale(od, bx, rd, s, *, return_status=False):
+            bad_s = jnp.where(jnp.isfinite(rd.scale), jnp.asarray(np.inf, dtype=rd.scale.dtype), rd.scale)
+            return orig_overlap(od, bx, RegData(bad_s, rd.scale_factor, None), s, return_status=return_status)
+
+        monkeypatch.setattr(model, "_overlap_logdet", inject_bad_scale)
+        res_iso, diag_iso = model.evaluate_with_diagnostics(theta_ok)
+        assert bool(res_iso.solver_info.converged) and diag_iso.valid
+        assert not diag_iso.evidence_valid
+        assert diag_iso.evidence_invalid_reason == "Evidence calculation returned a nonfinite value."
+        assert float(res_iso.log_evidence) == -1e10
+        assert bool(jnp.any(res_iso.model_image != 0))
+        score_iso, grad_iso = jax.jit(jax.value_and_grad(model))(theta_ok)
+        assert float(score_iso) == -1e10
+        assert bool(jnp.all(jnp.isnan(grad_iso)))
 
 
 

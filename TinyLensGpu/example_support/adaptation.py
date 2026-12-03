@@ -7,8 +7,6 @@ import json
 
 import numpy as np
 
-from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import PIXELIZED_PSF_CONVENTION
-
 from .source import (
     normalize_source_bbox,
     resolve_source_interpolation,
@@ -44,6 +42,8 @@ def artifact_fingerprint(value):
 
 def pixelized_observation_provenance(likelihood):
     """Describe the native observation and the geometry used by the model."""
+    from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import PIXELIZED_PSF_CONVENTION
+
     config = likelihood.sim_obj.sim_config
     return {
         "image_data": array_fingerprint(likelihood.image_data),

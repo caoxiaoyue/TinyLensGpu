@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from TinyLensGpu.Inference import StagePosterior
+from TinyLensGpu.Inference.build_likelihood import DEFAULT_OVERLAP_CHUNK_SIZE
 
 
 class ControlledSampler:
@@ -93,7 +94,7 @@ def test_m2_and_m3_record_one_reference_and_calibrated_strengths(euclid, small_f
     assert m3["objective"]["fixed_strengths"] == strengths
     assert m1["objective"]["evidence_logdet"] == "overlap"
     assert m2["objective"]["evidence_logdet"] == "overlap"
-    assert m3["objective"]["sampling"]["vectorized_chunk_size"] == 1
+    assert m3["objective"]["sampling"]["vectorized_chunk_size"] == DEFAULT_OVERLAP_CHUNK_SIZE
 
 
 def _seed_upstream(euclid, small_fit, monkeypatch):

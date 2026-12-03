@@ -1198,47 +1198,48 @@ def test_operator_overflowed_adaptive_scale_rejects_with_penalty_and_nan_grad(
     """Overflowed/nonfinite scale invalidates operator solve, evidence, and AD gradients."""
     from TinyLensGpu.PhysicalModel import SIE
 
-    image, noise, _, mask, psf = _fixture()
-    bbox = (-0.49, 0.49, -0.49, 0.49)
-    adapt_image = np.zeros_like(image, dtype=np.float32)
-    adapt_image[mask == False] = np.linspace(0.0, 1.0, int(np.sum(~mask)), dtype=np.float32)
+    with jax.experimental.enable_x64(False):
+        image, noise, _, mask, psf = _fixture()
+        bbox = (-0.49, 0.49, -0.49, 0.49)
+        adapt_image = np.zeros_like(image, dtype=np.float32)
+        adapt_image[mask == False] = np.linspace(0.0, 1.0, int(np.sum(~mask)), dtype=np.float32)
 
-    log_lam = ParamU("log_lambda_reg", -3.0)
-    log_lam.to_dynamic()
-    rho = ParamU("adaptive_reg_rho", 2.0)
-    rho.to_dynamic()
-    source = PixelizedSourceModel(
-        n=6,
-        log_lambda_reg=log_lam,
-        adaptive_reg_rho=rho,
-        adaptive_reg_envelope=envelope,
-        regularization_type="second-order",
-    )
-    sie = SIE(theta_E=0.35, e1=0.05, e2=0.0, center_x=0.0, center_y=0.0)
-    phys = PhysicalModel(lens_mass=[sie], source_light=[source])
-    model = PixelizedImageProbModelOperator(
-        image.astype(np.float32),
-        noise.astype(np.float32),
-        psf.astype(np.float32),
-        0.2,
-        phys,
-        mask=mask,
-        fixed_source_bbox=bbox,
-        adapt_image=adapt_image,
-        evidence_logdet="block",
-        solver_type=solver_type,
-    )
-    overflow_point = jnp.asarray([-3.0, 200.0], dtype=jnp.float32)
-    res, diag = model.evaluate_with_diagnostics(
-        overflow_point, include_components=True, include_effective_dof=True,
-    )
-    score, grad = jax.jit(jax.value_and_grad(model))(overflow_point)
-    assert not bool(res.solver_info.converged)
-    assert bool(res.solver_info.failed)
-    assert not diag.valid and not diag.evidence_valid
-    assert diag.effective_dof_reason == diag.invalid_reason
-    np.testing.assert_array_equal(np.asarray(res.source_pixels), 0.0)
-    np.testing.assert_array_equal(np.asarray(res.model_image), 0.0)
-    np.testing.assert_array_equal(np.asarray(diag.source_image), 0.0)
-    assert float(score) == -1.0e10
-    assert bool(jnp.all(jnp.isnan(grad)))
+        log_lam = ParamU("log_lambda_reg", -3.0)
+        log_lam.to_dynamic()
+        rho = ParamU("adaptive_reg_rho", 2.0)
+        rho.to_dynamic()
+        source = PixelizedSourceModel(
+            n=6,
+            log_lambda_reg=log_lam,
+            adaptive_reg_rho=rho,
+            adaptive_reg_envelope=envelope,
+            regularization_type="second-order",
+        )
+        sie = SIE(theta_E=0.35, e1=0.05, e2=0.0, center_x=0.0, center_y=0.0)
+        phys = PhysicalModel(lens_mass=[sie], source_light=[source])
+        model = PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            0.2,
+            phys,
+            mask=mask,
+            fixed_source_bbox=bbox,
+            adapt_image=adapt_image,
+            evidence_logdet="block",
+            solver_type=solver_type,
+        )
+        overflow_point = jnp.asarray([-3.0, 200.0], dtype=jnp.float32)
+        res, diag = model.evaluate_with_diagnostics(
+            overflow_point, include_components=True, include_effective_dof=True,
+        )
+        score, grad = jax.jit(jax.value_and_grad(model))(overflow_point)
+        assert not bool(res.solver_info.converged)
+        assert bool(res.solver_info.failed)
+        assert not diag.valid and not diag.evidence_valid
+        assert diag.effective_dof_reason == diag.invalid_reason
+        np.testing.assert_array_equal(np.asarray(res.source_pixels), 0.0)
+        np.testing.assert_array_equal(np.asarray(res.model_image), 0.0)
+        np.testing.assert_array_equal(np.asarray(diag.source_image), 0.0)
+        assert float(score) == -1.0e10
+        assert bool(jnp.all(jnp.isnan(grad)))

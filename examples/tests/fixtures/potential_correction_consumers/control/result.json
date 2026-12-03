@@ -10,12 +10,12 @@
   "determinant_method": "full_cholesky",
   "evidence_is_exact": true,
   "evidence_image": "linear_model_image",
-  "log_evidence": 52.183122178333186,
-  "chi2": 44.601109242205744,
-  "regularization_penalty": 79.02127960478015,
-  "objective": 61.81119442349295,
-  "prior_logdet": 1056.425183061238,
-  "posterior_logdet": 1180.3527833772678,
+  "log_evidence": 55.287852633944574,
+  "chi2": 45.8816275492442,
+  "regularization_penalty": 80.29191833517181,
+  "objective": 63.08677294220801,
+  "prior_logdet": 1331.4111307402259,
+  "posterior_logdet": 1446.5781131076028,
   "noise_logdet": -476.8918740355175,
   "strengths": {
     "lambda_source": 0.0011364636663857258,
@@ -27,8 +27,8 @@
     "converged": true,
     "failed": false,
     "iterations": 1,
-    "residual_norm": 1.4419167443844083e-11,
-    "relative_residual": 4.045451896977577e-16,
+    "residual_norm": 1.5044240524235037e-11,
+    "relative_residual": 4.220821572582125e-16,
     "reason": null,
     "diagnostics": {}
   },
@@ -36,7 +36,8 @@
     "gradient_coordinates": "fixed_macro_image_subpixel_rays",
     "gradient_provider": "SourceTruth.gradient",
     "potential_linearization": "zero_potential",
-    "source": "analytic mock truth gradient; fixed macro rays"
+    "source": "analytic mock truth gradient; fixed macro rays",
+    "gradient_policy": "frozen_source_gradient_callback"
   },
   "configuration": {
     "case": "control",
@@ -74,7 +75,11 @@
   },
   "result_configuration": {
     "source_n": 9,
+    "source_interpolation": "bilinear",
+    "source_boundary": "hard_zero_outside_bbox",
+    "gradient_policy": "frozen_source_gradient_callback",
     "source_regularization": "second-order",
+    "source_adaptive_scale_fixed": false,
     "potential_spacing": 0.4,
     "potential_regularization": "complete_pixel_unit_fourth_differences",
     "potential_amplitude_prior": "independent_all_unknowns",
@@ -83,10 +88,12 @@
       12,
       12
     ],
+    "psf_response": "render_footprint_zero_extended_same",
+    "n_render": 124,
     "n_data": 68,
     "n_source": 81,
-    "n_potential": 81,
-    "n_core": 37,
+    "n_potential": 105,
+    "n_core": 49,
     "solve_rtol": 1e-08,
     "dtype": "float64"
   },
@@ -138,9 +145,9 @@
       0.0,
       0.0
     ],
-    "unknown_count": 81,
-    "core_count": 37,
-    "support_only_count": 44
+    "unknown_count": 105,
+    "core_count": 49,
+    "support_only_count": 56
   },
   "units": {
     "coordinates": "arcsec",
@@ -160,90 +167,90 @@
   "history": [],
   "scope": "fixed true macro reconstruction; no detection significance or mass confidence intervals",
   "summary": {
-    "source_relative_l2": 0.3259298625075946,
-    "source_rmse": 0.07216280253712469,
-    "source_negative_node_fraction": 0.5925925925925926,
-    "source_negative_to_positive_sum": 0.3769512123896191,
-    "potential_rmse_raw_center_zero_truth": 0.0074674994297232915,
-    "potential_rmse_mean_centered_truth": 0.0074674994297232915,
-    "potential_rms": 0.0074674994297232915,
-    "potential_mean": -2.401593142781931e-16,
-    "deflection_vector_rmse_discrete_truth": 0.021964538435457065,
+    "source_relative_l2": 0.21951780365960835,
+    "source_rmse": 0.04860254226782461,
+    "source_negative_node_fraction": 0.5432098765432098,
+    "source_negative_to_positive_sum": 0.19289420592092105,
+    "potential_rmse_raw_center_zero_truth": 0.00626973624823448,
+    "potential_rmse_mean_centered_truth": 0.00626973624823448,
+    "potential_rms": 0.00626973624823448,
+    "potential_mean": -1.6871734664120857e-16,
+    "deflection_vector_rmse_discrete_truth": 0.01916677703321368,
     "convergence": {
       "all_core": {
-        "count": 37,
-        "rmse_discrete_truth": 0.04631917642739275,
+        "count": 49,
+        "rmse_discrete_truth": 0.04137916252196674,
         "truth_discrete_rms": 0.0,
-        "rmse_analytic_point_truth": 0.04631917642739275,
-        "analytic_valid_count": 37,
-        "recovered_rms": 0.04631917642739275,
-        "recovered_mean": -0.007792725305687932,
+        "rmse_analytic_point_truth": 0.04137916252196674,
+        "analytic_valid_count": 49,
+        "recovered_rms": 0.04137916252196674,
+        "recovered_mean": -0.0019007821485861967,
         "truth_discrete_mean": 0.0,
-        "recovered_max": 0.0955965826875235,
+        "recovered_max": 0.09288875015422086,
         "truth_discrete_max": 0.0
       },
       "illuminated_core": {
         "count": 15,
-        "rmse_discrete_truth": 0.046882411480599656,
+        "rmse_discrete_truth": 0.04669314178365263,
         "truth_discrete_rms": 0.0,
-        "rmse_analytic_point_truth": 0.046882411480599656,
+        "rmse_analytic_point_truth": 0.04669314178365263,
         "analytic_valid_count": 15,
-        "recovered_rms": 0.046882411480599656,
-        "recovered_mean": -0.015713870231206867,
+        "recovered_rms": 0.04669314178365263,
+        "recovered_mean": -0.0157305556503485,
         "truth_discrete_mean": 0.0,
-        "recovered_max": 0.04185222018126925,
+        "recovered_max": 0.04181530267131864,
         "truth_discrete_max": 0.0
       },
       "local_core": {
-        "count": 18,
-        "rmse_discrete_truth": 0.0336439265186837,
+        "count": 20,
+        "rmse_discrete_truth": 0.03263657577141787,
         "truth_discrete_rms": 0.0,
-        "rmse_analytic_point_truth": 0.0336439265186837,
-        "analytic_valid_count": 18,
-        "recovered_rms": 0.0336439265186837,
-        "recovered_mean": -0.002989023390302845,
+        "rmse_analytic_point_truth": 0.03263657577141787,
+        "analytic_valid_count": 20,
+        "recovered_rms": 0.03263657577141787,
+        "recovered_mean": -0.0009650791894607668,
         "truth_discrete_mean": 0.0,
-        "recovered_max": 0.05768705618998119,
+        "recovered_max": 0.05876558550136371,
         "truth_discrete_max": 0.0
       }
     },
     "convergence_peak_xy_arcsec": [
       -1.2000000000000002,
-      -0.4
+      -0.8
     ],
-    "peak_distance_to_injected_position_arcsec": 1.91637678967368,
+    "peak_distance_to_injected_position_arcsec": 2.0573040611440985,
     "local_radius_arcsec": 1.058300524425836,
-    "nonlinear_residual_rms_noise": 0.9568869331177714,
-    "source_box": {
-      "macro_rays": {
-        "query_count": 68,
-        "outside_count": 0,
-        "minimum_signed_margin_arcsec": 0.11307830863535956,
-        "outside_analytic_brightness_fraction": 0.0
-      },
-      "analytic_truth_corrected_rays": {
-        "query_count": 68,
-        "outside_count": 0,
-        "minimum_signed_margin_arcsec": 0.11307830863535956,
-        "outside_analytic_brightness_fraction": 0.0
-      },
-      "fitted_corrected_rays": {
-        "query_count": 68,
-        "outside_count": 0,
-        "minimum_signed_margin_arcsec": 0.0964382047325229,
-        "outside_analytic_brightness_fraction": 0.0
-      }
-    },
-    "linear_residual_rms_noise": 0.8098757098015442,
-    "fitted_linearization_rms_noise": 0.4665060551438265,
     "affine_diagnostic_only": {
       "fitted_difference_constant_x_y": [
-        -2.4029383565885333e-16,
-        -0.0008715986698628307,
-        0.0007552077565067486
+        -1.688314149291694e-16,
+        -0.000551131217847318,
+        0.0005248082303274612
       ],
-      "potential_rmse": 0.007373678091395957,
+      "potential_rmse": 0.006207349602369811,
       "applied_to_raw_fields_or_images_or_evidence": false
-    }
+    },
+    "nonlinear_residual_rms_noise": 0.9554770909214043,
+    "source_box": {
+      "macro_rays": {
+        "query_count": 124,
+        "outside_count": 22,
+        "minimum_signed_margin_arcsec": -0.1277434657761768,
+        "outside_analytic_brightness_fraction": 4.861857613262574e-06
+      },
+      "analytic_truth_corrected_rays": {
+        "query_count": 124,
+        "outside_count": 22,
+        "minimum_signed_margin_arcsec": -0.1277434657761768,
+        "outside_analytic_brightness_fraction": 4.861857613262574e-06
+      },
+      "fitted_corrected_rays": {
+        "query_count": 124,
+        "outside_count": 24,
+        "minimum_signed_margin_arcsec": -0.1442447951244027,
+        "outside_analytic_brightness_fraction": 3.3542453544742946e-05
+      }
+    },
+    "linear_residual_rms_noise": 0.8214193916025174,
+    "fitted_linearization_rms_noise": 0.44921047482387416
   }
 }

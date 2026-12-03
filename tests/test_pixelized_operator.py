@@ -2456,7 +2456,7 @@ def test_logdet_free_matches_dense(reg_type):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
-def test_edge_weighted_constant_source_has_zero_internal_energy(reg_type):
+def test_congruence_constant_source_has_zero_internal_energy(reg_type):
     """Symmetric congruence ``R = D Q0_sym D`` maps ``s = 1 / d`` to interior zero."""
     n = 6
     builder = FiniteDifferenceRegularization(n, reg_type)
@@ -2559,9 +2559,8 @@ def test_make_reg_data_propagates_scale():
 def test_matvec_free_nonuniform_scale_matches_dense(reg_type):
     """matvec_free with non-uniform scale must match dense R(scale) @ s.
 
-    This directly validates the edge-weighting (geometric-mean) math, which
-    the uniform-scale matvec test cannot exercise: a bug in _geom_mean /
-    _geom_mean3 or in the scale_x/scale_y off-diagonal scaling would only
+    This directly validates the congruence D Q0_sym D math, which the uniform-scale
+    matvec test cannot exercise: a bug in axis congruence scaling would only
     surface with a non-constant source and non-uniform scale.
     """
     n = 7  # test different grid sizes so dx != dy

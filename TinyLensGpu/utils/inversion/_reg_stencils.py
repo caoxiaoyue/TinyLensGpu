@@ -1,100 +1,17 @@
-"""Shared finite-difference regularization stencils, factors, and edge weights.
+"""Shared symmetric-boundary finite-difference congruence stencils and factors.
 
-Single source of truth for overflow-safe log-space geometric means, adaptive
-edge-weight precomputation, 1D float64 square-root factors, 2D dense stencil
-assembly, matrix-free 1st/2nd-order regularization matvecs, and exact stencil
-diagonals shared across ``regularization.py``, ``pixelized_operator.py``,
-``gmg_preconditioner.py``, and Probing-SLQ block factorizations.
+Single source of truth for 1D float64 square-root factors, 2D dense stencil
+assembly, matrix-free 1st/2nd-order congruence matvecs (``D Q0_sym D``), and
+exact stencil diagonals shared across ``regularization.py``,
+``pixelized_operator.py``, ``gmg_preconditioner.py``, and Probing-SLQ block
+factorizations.
 """
 
 from __future__ import annotations
 
-from typing import NamedTuple
-
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-
-
-class AdaptiveEdgeWeights(NamedTuple):
-    """Precomputed adaptive edge weights for finite-difference regularization.
-
-    Fields unused by a given regularization order (or by uniform
-    ``scale_2d is None`` priors) remain ``None`` so JAX PyTrees carry no
-    redundant arrays.
-    """
-
-    w_x: Array | None = None    # zero-order: (n, n) scale_2d; first-order: (n, n - 1)
-    w_y: Array | None = None    # first-order: (n - 1, n)
-    w_x2: Array | None = None   # second-order full curvature: (n, n - 2)
-    w_y2: Array | None = None   # second-order full curvature: (n - 2, n)
-    w_x2n: Array | None = None  # second-order near-boundary: (n,)
-    w_y2n: Array | None = None  # second-order near-boundary: (n,)
-
-
-_UNIFORM_EDGE_WEIGHTS = AdaptiveEdgeWeights()
-
-
-def geom_mean2(a: Array, b: Array) -> Array:
-    """Overflow-safe geometric mean of two arrays computed in log-space.
-
-    Computing ``sqrt(a * b)`` overflows float32 whenever ``a * b > 3.4e38``
-    (e.g. ``scale > 1e19``) even though both inputs and the geometric mean are
-    finite. Log-space ``exp(0.5 * (log(a) + log(b)))`` avoids intermediate
-    overflow in both primal evaluation and reverse-mode differentiation.
-    """
-    return jnp.exp(
-        0.5 * (jnp.log(jnp.maximum(a, 1e-30)) + jnp.log(jnp.maximum(b, 1e-30)))
-    )
-
-
-def geom_mean3(a: Array, b: Array, c: Array) -> Array:
-    """Overflow-safe geometric mean of three arrays computed in log-space."""
-    return jnp.exp(
-        (
-            jnp.log(jnp.maximum(a, 1e-30))
-            + jnp.log(jnp.maximum(b, 1e-30))
-            + jnp.log(jnp.maximum(c, 1e-30))
-        )
-        / 3.0
-    )
-
-
-def compute_adaptive_edge_weights(
-    scale_2d: Array | None,
-    reg_type: str,
-) -> AdaptiveEdgeWeights:
-    """Precompute adaptive edge weights for a 2D ``(n, n)`` scale map."""
-    if reg_type not in ("zero-order", "first-order", "second-order"):
-        raise ValueError(f"Unsupported regularization type: {reg_type!r}")
-    if scale_2d is None:
-        return _UNIFORM_EDGE_WEIGHTS
-    n = scale_2d.shape[0]
-    if reg_type == "zero-order":
-        return AdaptiveEdgeWeights(w_x=scale_2d)
-    if reg_type == "first-order":
-        if n <= 1:
-            return _UNIFORM_EDGE_WEIGHTS
-        return AdaptiveEdgeWeights(
-            w_x=geom_mean2(scale_2d[:, :-1], scale_2d[:, 1:]),
-            w_y=geom_mean2(scale_2d[:-1, :], scale_2d[1:, :]),
-        )
-    # second-order
-    if n <= 1:
-        return _UNIFORM_EDGE_WEIGHTS
-    w_x2 = (
-        geom_mean3(scale_2d[:, :-2], scale_2d[:, 1:-1], scale_2d[:, 2:])
-        if n > 2
-        else None
-    )
-    w_y2 = (
-        geom_mean3(scale_2d[:-2, :], scale_2d[1:-1, :], scale_2d[2:, :])
-        if n > 2
-        else None
-    )
-    w_x2n = geom_mean2(scale_2d[:, -2], scale_2d[:, -1])
-    w_y2n = geom_mean2(scale_2d[-2, :], scale_2d[-1, :])
-    return AdaptiveEdgeWeights(w_x2=w_x2, w_y2=w_y2, w_x2n=w_x2n, w_y2n=w_y2n)
 
 
 def first_order_matvec(
@@ -366,10 +283,6 @@ def build_dense_reg_2d(
 
 
 __all__ = [
-    "AdaptiveEdgeWeights",
-    "geom_mean2",
-    "geom_mean3",
-    "compute_adaptive_edge_weights",
     "make_1d_reg_factor_f64",
     "build_dense_reg_2d",
     "first_order_matvec",

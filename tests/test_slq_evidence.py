@@ -1151,23 +1151,24 @@ def test_zero_order_gk_stops_at_the_identity_on_many_active_nodes(gk_steps):
 @pytest.mark.integration
 @pytest.mark.parametrize("sigma, ordinary_ll, unresolved_ll", [(0.001, -10.0, -65.0), (1e-6, 8.0, -9.0)])
 def test_zero_order_slq_marks_unresolved_approximation_invalid(sigma, ordinary_ll, unresolved_ll):
-    image, _, psf, dpix, mask, phys, bbox = _make_problem(n_src=8, reg_type="zero-order")
-    model = PixelizedImageProbModelOperator(
-        np.zeros_like(image, dtype=np.float32), np.full_like(image, sigma, dtype=np.float32),
-        psf.astype(np.float32), dpix, phys, mask=mask, fixed_source_bbox=bbox,
-    )
-    assert model.data_1d.size > 36
-    ordinary, ordinary_diagnostics = model.evaluate_with_diagnostics(
-        jnp.asarray([0.6, ordinary_ll], dtype=jnp.float32),
-    )
-    assert bool(ordinary.solver_info.converged)
-    assert ordinary_diagnostics.evidence_valid
-    result, diagnostics = model.evaluate_with_diagnostics(
-        jnp.asarray([0.6, unresolved_ll], dtype=jnp.float32),
-    )
-    assert bool(result.solver_info.converged)
-    assert not diagnostics.evidence_valid
-    assert float(result.log_evidence) == -1e10
+    with jax.experimental.enable_x64(False):
+        image, _, psf, dpix, mask, phys, bbox = _make_problem(n_src=8, reg_type="zero-order")
+        model = PixelizedImageProbModelOperator(
+            np.zeros_like(image, dtype=np.float32), np.full_like(image, sigma, dtype=np.float32),
+            psf.astype(np.float32), dpix, phys, mask=mask, fixed_source_bbox=bbox,
+        )
+        assert model.data_1d.size > 36
+        ordinary, ordinary_diagnostics = model.evaluate_with_diagnostics(
+            jnp.asarray([0.6, ordinary_ll], dtype=jnp.float32),
+        )
+        assert bool(ordinary.solver_info.converged)
+        assert ordinary_diagnostics.evidence_valid
+        result, diagnostics = model.evaluate_with_diagnostics(
+            jnp.asarray([0.6, unresolved_ll], dtype=jnp.float32),
+        )
+        assert bool(result.solver_info.converged)
+        assert not diagnostics.evidence_valid
+        assert float(result.log_evidence) == -1e10
 
 
 @pytest.mark.integration
@@ -3179,39 +3180,40 @@ def test_slq_recalibrated_defaults_float64_accuracy_and_gradients(
 @pytest.mark.parametrize("envelope", ["asinh", "pow1"])
 def test_slq_small_and_large_grid_rejects_overflowed_scale_with_nan_grad(reg_type, envelope):
     """Overflowed scale invalidates SLQ evidence (including small exact & large z-space grids)."""
-    for n_src in (4, 8):
-        image, noise, psf, dpix, mask, phys_base, bbox = _make_problem(
-            n_src=n_src, reg_type=reg_type, adaptive_rho=2.0,
-        )
-        src = PixelizedSourceModel(
-            n=n_src,
-            log_lambda_reg=ParamU("log_lambda_reg", -3.0),
-            regularization_type=reg_type,
-            adaptive_reg_rho=ParamU("adaptive_reg_rho", 2.0),
-            adaptive_reg_envelope=envelope,
-        )
-        src.log_lambda_reg.to_dynamic()
-        src.adaptive_reg_rho.to_dynamic()
-        phys = phys_base.__class__(lens_mass=phys_base.lens_mass, source_light=[src])
-        adapt_ref = image.astype(np.float32).copy()
-        adapt_ref[:, :adapt_ref.shape[1] // 2] = 0.0
-        model = PixelizedImageProbModelOperator(
-            image.astype(np.float32),
-            noise.astype(np.float32),
-            psf.astype(np.float32),
-            dpix,
-            phys,
-            mask=mask,
-            fixed_source_bbox=bbox,
-            adapt_image=adapt_ref,
-            evidence_logdet="slq",
-        )
-        # Ensure adaptive_reg_rho slot receives 200.0 regardless of dynamic param ordering.
-        names = [p.name for p in model.get_dynamic_params()]
-        ov_map = {"theta_E": 0.65, "log_lambda_reg": -3.0, "adaptive_reg_rho": 200.0}
-        ov = jnp.asarray([ov_map[name] for name in names], dtype=jnp.float32)
-        res, diag = model.evaluate_with_diagnostics(ov)
-        score, grad = jax.jit(jax.value_and_grad(model))(ov)
-        assert not bool(res.solver_info.converged) and not diag.valid and not diag.evidence_valid
-        assert float(score) == -1.0e10
-        assert bool(jnp.all(jnp.isnan(grad)))
+    with jax.experimental.enable_x64(False):
+        for n_src in (4, 8):
+            image, noise, psf, dpix, mask, phys_base, bbox = _make_problem(
+                n_src=n_src, reg_type=reg_type, adaptive_rho=2.0,
+            )
+            src = PixelizedSourceModel(
+                n=n_src,
+                log_lambda_reg=ParamU("log_lambda_reg", -3.0),
+                regularization_type=reg_type,
+                adaptive_reg_rho=ParamU("adaptive_reg_rho", 2.0),
+                adaptive_reg_envelope=envelope,
+            )
+            src.log_lambda_reg.to_dynamic()
+            src.adaptive_reg_rho.to_dynamic()
+            phys = phys_base.__class__(lens_mass=phys_base.lens_mass, source_light=[src])
+            adapt_ref = image.astype(np.float32).copy()
+            adapt_ref[:, :adapt_ref.shape[1] // 2] = 0.0
+            model = PixelizedImageProbModelOperator(
+                image.astype(np.float32),
+                noise.astype(np.float32),
+                psf.astype(np.float32),
+                dpix,
+                phys,
+                mask=mask,
+                fixed_source_bbox=bbox,
+                adapt_image=adapt_ref,
+                evidence_logdet="slq",
+            )
+            # Ensure adaptive_reg_rho slot receives 200.0 regardless of dynamic param ordering.
+            names = [p.name for p in model.get_dynamic_params()]
+            ov_map = {"theta_E": 0.65, "log_lambda_reg": -3.0, "adaptive_reg_rho": 200.0}
+            ov = jnp.asarray([ov_map[name] for name in names], dtype=jnp.float32)
+            res, diag = model.evaluate_with_diagnostics(ov)
+            score, grad = jax.jit(jax.value_and_grad(model))(ov)
+            assert not bool(res.solver_info.converged) and not diag.valid and not diag.evidence_valid
+            assert float(score) == -1.0e10
+            assert bool(jnp.all(jnp.isnan(grad)))

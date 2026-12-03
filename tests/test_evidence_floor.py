@@ -493,7 +493,7 @@ def test_coarse_low_skip_supports_all_operator_solvers(monkeypatch, solver_type)
 
 
 @pytest.mark.unit
-def test_operator_deduplicates_curvature_operator_and_reuses_reg_edge_weights(monkeypatch):
+def test_operator_deduplicates_curvature_operator_and_reuses_uniform_reg(monkeypatch):
     """P2.2: single build_source_curvature_operator per evaluate without calling matvec_free."""
     model = _build_second_order_operator(n=7, adaptive_rho=1.5)
     theta = jnp.asarray([-3.0], dtype=jnp.float32)
@@ -691,44 +691,45 @@ def test_forward_simulation_imports_before_observation_model_without_cycle():
 @pytest.mark.parametrize("envelope", ["asinh", "pow1"])
 def test_evidence_floor_rejects_overflowed_scale_never_pruning_to_zero_grad(envelope):
     """Overflowed adaptive scale under evidence_floor returns -1e10 penalty and NaN gradients."""
-    image, noise, reference, mask, psf = _fixture()
-    bbox = (-0.49, 0.49, -0.49, 0.49)
-    rho = ParamU("adaptive_reg_rho", 2.0)
-    rho.to_dynamic()
-    log_lam = ParamU("log_lambda_reg", -3.0)
-    log_lam.to_dynamic()
-    source = PixelizedSourceModel(
-        n=7,
-        log_lambda_reg=log_lam,
-        regularization_type="second-order",
-        adaptive_reg_rho=rho,
-        adaptive_reg_envelope=envelope,
-    )
-    phys = PhysicalModel(
-        lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
-        source_light=[source],
-    )
-    model = PixelizedImageProbModelOperator(
-        image.astype(np.float32),
-        noise.astype(np.float32),
-        psf.astype(np.float32),
-        0.2,
-        phys,
-        mask=mask,
-        fixed_source_bbox=bbox,
-        adapt_image=reference.astype(np.float32),
-        evidence_logdet="slq",
-    )
-    names = [p.name for p in model.get_dynamic_params()]
-    good_map = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 2.0}
-    good = jnp.asarray([good_map[name] for name in names], dtype=jnp.float32)
-    ref_val = float(model(good))
-    floor = ref_val - 5.0
-    ov_map = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 200.0}
-    ov = jnp.asarray([ov_map[name] for name in names], dtype=jnp.float32)
+    with jax.experimental.enable_x64(False):
+        image, noise, reference, mask, psf = _fixture()
+        bbox = (-0.49, 0.49, -0.49, 0.49)
+        rho = ParamU("adaptive_reg_rho", 2.0)
+        rho.to_dynamic()
+        log_lam = ParamU("log_lambda_reg", -3.0)
+        log_lam.to_dynamic()
+        source = PixelizedSourceModel(
+            n=7,
+            log_lambda_reg=log_lam,
+            regularization_type="second-order",
+            adaptive_reg_rho=rho,
+            adaptive_reg_envelope=envelope,
+        )
+        phys = PhysicalModel(
+            lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
+            source_light=[source],
+        )
+        model = PixelizedImageProbModelOperator(
+            image.astype(np.float32),
+            noise.astype(np.float32),
+            psf.astype(np.float32),
+            0.2,
+            phys,
+            mask=mask,
+            fixed_source_bbox=bbox,
+            adapt_image=reference.astype(np.float32),
+            evidence_logdet="slq",
+        )
+        names = [p.name for p in model.get_dynamic_params()]
+        good_map = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 2.0}
+        good = jnp.asarray([good_map[name] for name in names], dtype=jnp.float32)
+        ref_val = float(model(good))
+        floor = ref_val - 5.0
+        ov_map = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 200.0}
+        ov = jnp.asarray([ov_map[name] for name in names], dtype=jnp.float32)
 
-    res = jax.jit(lambda th: model.evaluate(th, evidence_floor=floor))(ov)
-    val, grad = jax.jit(jax.value_and_grad(lambda th: model(th, evidence_floor=floor)))(ov)
-    assert not bool(res.solver_info.converged)
-    assert float(val) == -1.0e10
-    assert bool(jnp.all(jnp.isnan(grad)))
+        res = jax.jit(lambda th: model.evaluate(th, evidence_floor=floor))(ov)
+        val, grad = jax.jit(jax.value_and_grad(lambda th: model(th, evidence_floor=floor)))(ov)
+        assert not bool(res.solver_info.converged)
+        assert float(val) == -1.0e10
+        assert bool(jnp.all(jnp.isnan(grad)))

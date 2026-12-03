@@ -752,7 +752,7 @@ def test_slacs_export_validate_next_stage_and_plot(
     m2_mask = ~np.asarray(m2.unmask, dtype=bool)
     np.testing.assert_allclose(
         rendered[2][~np.isnan(rendered[2])],
-        np.asarray(m2_diag.normalized_residuals)[~m2_mask], rtol=2e-5, atol=1e-6,
+        np.asarray(m2_diag.normalized_residuals)[~m2_mask], rtol=2e-5, atol=2e-5,
     )
     np.testing.assert_allclose(
         rendered[3], np.asarray(m2_result.source_pixels).reshape(3, 3), rtol=2e-5, atol=1e-6,

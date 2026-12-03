@@ -444,9 +444,9 @@ def test_saved_public_results_keep_pre_review_truth_domains_and_recovery(case):
     assert local_radius == pytest.approx(1.058300524425836)
     assert local_radius > 2 * result.potential_grid.spacing
     assert {name: row["count"] for name, row in summary["convergence"].items()} == {
-        "all_core": 37,
+        "all_core": 49,
         "illuminated_core": 15,
-        "local_core": 18,
+        "local_core": 20,
     }
     if case == "control":
         assert observation.subhalo_truth.b_sub == 0.0

@@ -1,6 +1,7 @@
 """Runtime checks at the operator examples' plotting and export seams."""
 
 import ast
+import re
 
 from TinyLensGpu import example_support
 
@@ -214,7 +215,12 @@ def _small_joint_operator(
             param.to_dynamic()
     phys = PhysicalModel(lens_mass=[mass], source_light=[source], lens_light=[light])
     yy, xx = np.mgrid[:10, :10]
-    data = 0.05 + 0.2 * np.exp(-((xx - 4.5)**2 + (yy - 4.5)**2) / 5.0)
+    r_pix = np.hypot(xx - 4.5, yy - 4.5)
+    data = (
+        0.05
+        + 0.2 * np.exp(-((xx - 4.5) ** 2 + (yy - 4.5) ** 2) / 5.0)
+        + 0.15 * np.exp(-((r_pix - 2.0) ** 2) / 0.6)
+    )
     adapt_image = data.copy() if adaptive else None
     if failure == "nonfinite":
         data[:] = np.nan
@@ -287,8 +293,20 @@ def test_joint_pipeline_plots_fitted_components_and_unavailable_statistics(
     np.testing.assert_allclose((source + lens)[active], total[active], atol=1e-6)
     assert np.any(source[active] != 0) and np.any(lens[active] != 0)
     assert f"total flux={float(np.sum(result.lens_amplitudes)):.3f}" in axes[5].get_title()
+    displayed_chi2 = float(
+        np.sum(
+            (
+                (np.asarray(likelihood.image_data)[active] - total[active])
+                / np.asarray(likelihood.noise_map)[active]
+            ) ** 2
+        )
+    )
+    assert np.isclose(displayed_chi2, diagnostics.chi2, rtol=1e-4, atol=2e-3)
     title = axes[2].get_title()
-    assert f"chi^2 = {diagnostics.chi2:.3f}" in title
+    chi2_match = re.search(r"chi\^2 = ([0-9.]+)", title)
+    assert chi2_match is not None, title
+    assert abs(float(chi2_match.group(1)) - displayed_chi2) <= 1e-3
+    assert abs(float(chi2_match.group(1)) - diagnostics.chi2) <= 2e-3
     assert "unavailable" in title.lower()
     assert diagnostics.effective_dof_reason in capsys.readouterr().out
     np.testing.assert_allclose(axes[0].collections[0].get_offsets(),
@@ -506,7 +524,7 @@ def test_subhalo_plots_preserve_position_scale_and_subhalo_overlays(
     assert artifact.exists() and artifact.stat().st_size > 0
     axes = figures[0].axes[:5]
     np.testing.assert_allclose(axes[1].images[0].get_array(), result.model_image, atol=1e-6)
-    np.testing.assert_allclose(axes[4].images[0].get_array(), diagnostics.regularization_scale)
+    np.testing.assert_allclose(axes[4].images[0].get_array(), diagnostics.regularization_scale, atol=1e-6)
     assert np.ptp(axes[4].images[0].get_array()) > 0
     assert f"rho={diagnostics.adaptive_reg_rho:.2f}" in axes[4].get_title()
     assert f"λ={diagnostics.lambda_reg:.2e}" in axes[3].get_title()

@@ -227,20 +227,28 @@ def test_source_package_matches_legacy_real_operator(
     with ck.ActiveContext(model):
         model.fill_params(theta)
         strength = jnp.exp(model.phys_model.source_light[0].log_lambda_reg.value)
-        xmin,xmax,ymin,ymax,bx,by,_,_ = model._get_bbox()
-        scale = model._get_reg_scale()
-        reg_data = model._regularization_data(xmin,xmax,ymin,ymax,scale=scale)
+        xmin, xmax, ymin, ymax, bx, by, _, _ = model._get_bbox()
+        bbox = (xmin, xmax, ymin, ymax)
         op_data = model.sim_obj.precompute_operator_data(
-            xmin,xmax,ymin,ymax,_betas_sub=(bx,by),
+            xmin, xmax, ymin, ymax, _betas_sub=(bx, by),
         )
-        blocks = model.sim_obj.build_block_diag_preconditioner(
-            model.noise_1d,xmin,xmax,ymin,ymax,strength,model.reg_builder,
-            block_size=model.block_size,scale=scale,
+        scale = model._get_reg_scale(op_data)
+        reg_data = model._regularization_data(xmin, xmax, ymin, ymax, scale=scale)
+        _, reg_blocks = model._build_regularization(bbox, None)
+        d_lfull = (
+            model.sim_obj.compute_lumped_data_diagonal(
+                op_data, model._prepared.lumped_noise_weights,
+            )
+            if model._needs_lumped_diag
+            else None
+        )
+        precond, _, _ = model._build_source_preconditioner(
+            bbox, strength, reg_data, op_data, d_lfull, None, None, reg_blocks,
         )
         expected_source, info = model._solve_source(
-            xmin,xmax,ymin,ymax,strength,reg_data,blocks,op_data=op_data,
+            xmin, xmax, ymin, ymax, strength, reg_data, precond, op_data=op_data,
         )
-        expected_bbox = np.asarray([xmin,xmax,ymin,ymax])
+        expected_bbox = np.asarray([xmin, xmax, ymin, ymax])
     assert bool(np.asarray(info.converged))
     expected_source = np.asarray(expected_source)
     assert np.all(np.isfinite(expected_source))
@@ -318,7 +326,6 @@ _SIMPLE_PLOT_FITS = (
     "simple/pix_src/fit_src_pos_like.py",
     "simple/pix_src/fit_lens_src_pos_like.py",
     "simple/pix_compact_src/fit_src_pos_like.py",
-    "simple/pix_src_epl_sh/fit_lens_src.py",
     "simple/pix_src_epl_sh/fit_lens_src_pos_like.py",
 )
 

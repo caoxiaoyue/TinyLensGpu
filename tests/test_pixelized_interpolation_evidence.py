@@ -79,13 +79,23 @@ def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
             for column in np.eye(n**2)
         ], axis=1)
 
-        # Forward differences include a final edge to zero on each upper bound.
+        # Symmetric-boundary first differences include edges to zero on both bounds.
         spacing = 0.25
         nodes = np.arange(n * n).reshape(n, n)
         basis = np.eye(n * n)[nodes]
-        dx = np.diff(basis, axis=1, append=np.zeros_like(basis[:, :1, :]))
-        dy = np.diff(basis, axis=0, append=np.zeros_like(basis[:1, :, :]))
-        difference = np.concatenate((dx.reshape(n * n, -1), dy.reshape(n * n, -1)))
+        dx = np.diff(
+            basis,
+            axis=1,
+            prepend=np.zeros_like(basis[:, :1, :]),
+            append=np.zeros_like(basis[:, :1, :]),
+        )
+        dy = np.diff(
+            basis,
+            axis=0,
+            prepend=np.zeros_like(basis[:1, :, :]),
+            append=np.zeros_like(basis[:1, :, :]),
+        )
+        difference = np.concatenate((dx.reshape(-1, n * n), dy.reshape(-1, n * n)))
         difference /= spacing
         regularization = difference.T @ difference
         prior = strength * regularization
