@@ -1,7 +1,7 @@
 # Congruence Luminosity-Weighted Source Regularization (`D Q_{0,sym} D` + `z = D s`)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** resolved
 
 ## Problem Statement
 
