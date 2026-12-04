@@ -1145,7 +1145,7 @@ def test_dense_infer_source_bbox_reports_fixed_or_seed_ray_grid() -> None:
         x=free.sim_obj.image_x_seed,
         y=free.sim_obj.image_y_seed,
     )
-    expected = infer_square_source_bbox(beta_x, beta_y, padding=0.05, outlier_frac=0.0)
+    expected = infer_square_source_bbox(beta_x, beta_y, padding=0.0, outlier_frac=0.0)
     np.testing.assert_allclose(
         free.infer_source_bbox(),
         [float(np.asarray(value)) for value in expected],

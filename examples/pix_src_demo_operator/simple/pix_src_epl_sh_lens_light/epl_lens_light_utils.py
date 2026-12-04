@@ -210,7 +210,7 @@ def build_joint(image_data, noise_map, psf_kernel, data_mask, seed_mask, positio
     model = PixelizedImageProbModelOperator(
         image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
         dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, source_seed_mask=seed_mask,
-        position_likelihood=pos_config, solver_type="pcg",
+        source_support_mask=seed_mask, position_likelihood=pos_config, solver_type="pcg",
     )
     return model, source, pos_config
 

@@ -142,8 +142,45 @@ class PixelizedLensSimulator:
                 "Ensure every unmasked pixel in source_seed_mask is also unmasked in mask."
             )
         self.seed_flat_indices = jnp.flatnonzero(self.seed_active_mask.ravel())
-        self.image_x_seed = jnp.asarray(sim_config.xgrid)[self.seed_active_mask]
-        self.image_y_seed = jnp.asarray(sim_config.ygrid)[self.seed_active_mask]
+        if self.nsub > 1:
+            self.seed_active_mask_sub = jnp.repeat(
+                jnp.repeat(self.seed_active_mask, self.nsub, axis=0),
+                self.nsub,
+                axis=1,
+            )
+            self.image_x_seed = jnp.asarray(sim_config.xgrid_sub)[self.seed_active_mask_sub]
+            self.image_y_seed = jnp.asarray(sim_config.ygrid_sub)[self.seed_active_mask_sub]
+        else:
+            self.seed_active_mask_sub = self.seed_active_mask
+            self.image_x_seed = jnp.asarray(sim_config.xgrid)[self.seed_active_mask]
+            self.image_y_seed = jnp.asarray(sim_config.ygrid)[self.seed_active_mask]
+
+        # Optional pre-PSF source support mask (True = explicitly zero pre-PSF mapping)
+        raw_support_mask = getattr(sim_config, "source_support_mask", None)
+        if raw_support_mask is None:
+            self.source_support_mask = None
+            self.source_support_active_mask = None
+            self._source_support_active_sub = None
+            self._render_support_sub = None
+        else:
+            self.source_support_mask = jnp.asarray(raw_support_mask, dtype=bool)
+            if self.source_support_mask.shape != self.image_shape:
+                raise ValueError(
+                    f"source_support_mask shape {self.source_support_mask.shape} "
+                    f"must match mask shape {self.image_shape}."
+                )
+            self.source_support_active_mask = ~self.source_support_mask
+            if self.nsub > 1:
+                self._source_support_active_sub = jnp.repeat(
+                    jnp.repeat(self.source_support_active_mask, self.nsub, axis=0),
+                    self.nsub,
+                    axis=1,
+                )
+            else:
+                self._source_support_active_sub = self.source_support_active_mask
+            self._render_support_sub = self._source_support_active_sub.ravel()[
+                self._psf_response.render_subpixels
+            ]
 
         if self.nsub > 1:
             self.image_shape_sub = sim_config.subgrid_shape
@@ -246,10 +283,17 @@ class PixelizedLensSimulator:
         source_x_axis, source_y_axis, _, _ = build_source_grid(
             self.source_n, xmin, xmax, ymin, ymax
         )
-        return build_lens_mapping_matrix(
+        mapping = build_lens_mapping_matrix(
             beta_x, beta_y, source_x_axis, source_y_axis,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
+        if self.source_support_active_mask is not None:
+            if use_subgrid and self.nsub > 1:
+                allowed = self._source_support_active_sub.ravel()[self.flat_indices_sub]
+            else:
+                allowed = self.source_support_active_mask.ravel()[self.flat_indices]
+            mapping = jnp.where(allowed[:, None], mapping, 0.0)
+        return mapping
 
     def build_lens_light_matrix(
         self,
@@ -310,12 +354,20 @@ class PixelizedLensSimulator:
         L = lens_1d[self.flat_indices, :]  # (Nd, Nl)
         return L
 
+    def _render_support_sub_mask(self, response):
+        if self._source_support_active_sub is None:
+            return None
+        if response is None or response is self._psf_response:
+            return self._render_support_sub
+        return self._source_support_active_sub.ravel()[response.render_subpixels]
+
     def source_stencil(self, source_bbox=None, *, _response=None) -> tuple[Array, Array, tuple]:
         """Ray-trace the render subpixels and prepare their interpolation stencil."""
-        if _response is None or _response is self._psf_response:
+        response = self._psf_response if _response is None else _response
+        if response is self._psf_response:
             x, y = self._render_coords
         else:
-            x, y = _response.ray_coordinates(self.sim_config)
+            x, y = response.ray_coordinates(self.sim_config)
         beta_x, beta_y = self.phys_model.deflection(x=x, y=y)
         if source_bbox is None:
             # Use seed mask for bounding box inference (dual-masking strategy)
@@ -340,6 +392,9 @@ class PixelizedLensSimulator:
             source_y_axis[0], source_y_axis[-1], self.source_n,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
+        render_allowed = self._render_support_sub_mask(response)
+        if render_allowed is not None:
+            weights = jnp.where(render_allowed[:, None], weights, 0.0)
 
         return weights, indices, (xmin, xmax, ymin, ymax)
 

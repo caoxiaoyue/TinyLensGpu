@@ -185,10 +185,10 @@ class TestInferSourceBbox:
 
         xmin, xmax, ymin, ymax = infer_source_bbox(beta_x, beta_y)
 
-        assert jnp.allclose(xmin, -1.0 - 0.05 * 2.0)
-        assert jnp.allclose(xmax, 1.0 + 0.05 * 2.0)
-        assert jnp.allclose(ymin, -1.0 - 0.05 * 2.0)
-        assert jnp.allclose(ymax, 1.0 + 0.05 * 2.0)
+        assert jnp.allclose(xmin, -1.0)
+        assert jnp.allclose(xmax, 1.0)
+        assert jnp.allclose(ymin, -1.0)
+        assert jnp.allclose(ymax, 1.0)
 
     def test_standalone_asymmetric_span(self):
         """Test infer_source_bbox where x and y spans differ."""

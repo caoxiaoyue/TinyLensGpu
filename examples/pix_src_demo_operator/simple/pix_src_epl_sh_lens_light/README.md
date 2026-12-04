@@ -15,9 +15,11 @@ scripts accept `--n-live` and `--n-eff`; the defaults are 200 and 800.
 The source grid defaults to 40 x 40 and bilinear interpolation; set
 `TINYLENS_SOURCE_INTERPOLATION=cubic_hermite` to use Hermite interpolation.
 
-The circular data mask includes the lens galaxy center. A separate annular
-source-seed mask controls the source-plane bounding box, not which image
-pixels participate in the joint fit.
+The circular data mask includes the lens galaxy center and defines all image
+pixels participating in the joint lens-light + source fit. A separate annular
+source-seed mask infers the dynamic source-plane bounding box (from subpixel
+rays with zero extra padding) and is also passed as `source_support_mask` to
+explicitly zero pre-PSF source mapping outside the arc annulus.
 
 The single-stage fit is an idealized control: its seed uses the noiseless
 simulated arc divided by the total noise, its position likelihood uses mock

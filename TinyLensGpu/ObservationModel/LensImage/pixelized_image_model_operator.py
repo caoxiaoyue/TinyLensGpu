@@ -276,11 +276,16 @@ class PixelizedImageProbModelOperator(ck.Module):
         dynamic rho initialized at zero.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
-        ``fixed_source_bbox`` is not supplied (default: 0.05 — 5% per side).
+        ``fixed_source_bbox`` is not supplied (default: 0.0 — no extra padding).
     source_bbox_outlier_frac : float, optional
         Fraction of ray-traced source-plane points trimmed from each tail
         during bbox inference when ``fixed_source_bbox`` is not supplied
         (default: 0.0 — use absolute min/max).
+    source_support_mask : array_like, optional
+        Boolean mask restricting which image-plane pixels may receive pre-PSF
+        pixelized source brightness. ``True`` pixels are explicitly zeroed in
+        the pre-PSF lens mapping before PSF convolution; ``None`` (default)
+        imposes no explicit image-plane support restriction.
     pnpg_max_iter : int, optional
         Fixed projected-Nesterov iteration budget.
     pnpg_rtol : float, optional
@@ -312,7 +317,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         block_size: int = 10,
         solver_type: str = "pcg",
         fixed_source_bbox: tuple[float, float, float, float] | None = None,
-        source_bbox_padding: float = 0.05,
+        source_bbox_padding: float = 0.0,
         source_bbox_outlier_frac: float = 0.0,
         pnpg_max_iter: int = 1000,
         pnpg_rtol: float = 2e-2,
@@ -322,6 +327,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         *,
         initial_source: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
+        source_support_mask: Union[np.ndarray, Array, None] = None,
         evidence_logdet: str = "slq",
         evidence_block_size: int = 10,
         preconditioner_type: str = "gmg",
@@ -388,6 +394,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             source_seed_mask=source_seed_mask,
             source_bbox_padding=source_bbox_padding,
             source_bbox_outlier_frac=source_bbox_outlier_frac,
+            source_support_mask=source_support_mask,
         )
         self.sim_obj = PixelizedLensOperator(self.phys_model, sim_config)
         self.n_lens_light = self.sim_obj.n_lens_light

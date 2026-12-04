@@ -340,10 +340,10 @@ def test_operator_infers_square_source_bbox_for_asymmetric_betas():
 
     _assert_square_bbox(source_bbox)
     xmin, xmax, ymin, ymax = source_bbox
-    assert jnp.allclose(xmin, -0.15)
-    assert jnp.allclose(xmax, 3.15)
-    assert jnp.allclose(ymin, -1.65)
-    assert jnp.allclose(ymax, 1.65)
+    assert jnp.allclose(xmin, 0.0)
+    assert jnp.allclose(xmax, 3.0)
+    assert jnp.allclose(ymin, -1.5)
+    assert jnp.allclose(ymax, 1.5)
 
 
 # ------------------------------------------------------------------

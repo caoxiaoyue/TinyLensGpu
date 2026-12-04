@@ -31,8 +31,9 @@ def imaging():
             dpix, size, psf, nsub=2, mask=mask, source_seed_mask=seed_mask,
             source_bbox_padding=0.0,
         )
-        # Fixed-bbox APIs preserve explicitly typed float64 bounds.
-        lower, upper = config.xgrid[0, jnp.array([3, 9])].astype(jnp.float64)
+        # Fixed-bbox APIs preserve explicitly typed float64 bounds matching subpixel seed extent.
+        sub_x = config.xgrid_sub[0, 3 * config.nsub : 10 * config.nsub].astype(jnp.float64)
+        lower, upper = sub_x[0], sub_x[-1]
         yield config, (lower, upper, lower, upper)
 
 

@@ -140,21 +140,20 @@ class ImageTemplateLight(ck.Module):
         # counter-clockwise about (center_x, center_y):
         #   x_tpl = cos(angle) * dx + sin(angle) * dy
         #   y_tpl = -sin(angle) * dx + cos(angle) * dy
-        # Then map arcsec coordinates to pixel-center-index coordinates.
-        # Pixel (i, j) center sits at ((j-(N-1)/2)*s, (i-(N-1)/2)*s), so:
-        #   u = (x - center_x)/s + (N-1)/2,  v = (y - center_y)/s + (N-1)/2
-        # lens_mapping_operator_bilinear_from maps the centered (pixel-unit)
-        # coordinates onto [0, N-1] internally via x_min/x_max = +/-(N-1)/2.
-        half = 0.5 * (self.n - 1)
+        # Pixel (i, j) center sits at ((j-(N-1)/2)*s, (i-(N-1)/2)*s), so the
+        # template spans [-(N-1)/2*s, +(N-1)/2*s] in arcsec along both axes.
+        # Compute half_extent in the coordinate dtype and pass template-frame
+        # arcsec coordinates directly so float32 rounding never drops edge pixels.
         x_template, y_template = xy_transform(
             x, y, center_x, center_y, angle,
         )
-        u = x_template / self.pixel_size
-        v = y_template / self.pixel_size
-
-        data_mesh = jnp.stack([jnp.ravel(u), jnp.ravel(v)], axis=1)
+        data_mesh = jnp.stack([jnp.ravel(x_template), jnp.ravel(y_template)], axis=1)
+        half_extent = (
+            jnp.asarray(0.5 * (self.n - 1), dtype=data_mesh.dtype)
+            * jnp.asarray(self.pixel_size, dtype=data_mesh.dtype)
+        )
         weights, indices, valid = lens_mapping_operator_bilinear_from(
-            data_mesh, -half, half, -half, half, self.n,
+            data_mesh, -half_extent, half_extent, -half_extent, half_extent, self.n,
         )
         img_flat = jnp.ravel(self.image)
         brightness = jnp.sum(weights * img_flat[indices], axis=1)

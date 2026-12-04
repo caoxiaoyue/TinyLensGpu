@@ -111,6 +111,8 @@ def test_stage_b_transfers_sersic_and_mass_but_not_linear_amplitudes(modules, st
     assert "Ie" not in specs
     assert float(model.phys_model.lens_light[0].Ie.value) == 1.0
     assert position_like["positions"] == positions
+    assert model.sim_obj.sim_config.source_bbox_padding == 0.0
+    np.testing.assert_array_equal(np.asarray(model.sim_obj.source_support_mask), mask)
 
 
 def test_two_stage_seed_uses_only_fitted_lens_light_residual(modules, stage_a, data, tmp_path, monkeypatch):

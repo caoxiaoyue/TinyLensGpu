@@ -100,11 +100,16 @@ class PixelizedImageProbModel(ck.Module):
         dynamic rho initialized at zero.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
-        ``fixed_source_bbox`` is not supplied (default: 0.05 — 5% per side).
+        ``fixed_source_bbox`` is not supplied (default: 0.0 — no extra padding).
     source_bbox_outlier_frac : float, optional
         Fraction of ray-traced source-plane points trimmed from each tail
         during bbox inference when ``fixed_source_bbox`` is not supplied
         (default: 0.0 — use absolute min/max).
+    source_support_mask : array_like, optional
+        Boolean mask restricting which image-plane pixels may receive pre-PSF
+        pixelized source brightness. ``True`` pixels are explicitly zeroed in
+        the pre-PSF lens mapping before PSF convolution; ``None`` (default)
+        imposes no explicit image-plane support restriction.
     """
 
     def __init__(
@@ -121,10 +126,11 @@ class PixelizedImageProbModel(ck.Module):
         solver_type: str = "cholesky",
         lens_light_regularization: float = EPSILON_REG,
         fixed_source_bbox: tuple[float, float, float, float] | None = None,
-        source_bbox_padding: float = 0.05,
+        source_bbox_padding: float = 0.0,
         source_bbox_outlier_frac: float = 0.0,
         *,
         adapt_image: Union[np.ndarray, Array, None] = None,
+        source_support_mask: Union[np.ndarray, Array, None] = None,
     ) -> None:
         super().__init__("pixelized_image_prob_model")
         if solver_type not in ("nnls", "cholesky"):
@@ -149,6 +155,7 @@ class PixelizedImageProbModel(ck.Module):
             source_seed_mask=source_seed_mask,
             source_bbox_padding=source_bbox_padding,
             source_bbox_outlier_frac=source_bbox_outlier_frac,
+            source_support_mask=source_support_mask,
         )
         self.sim_obj = PixelizedLensSimulator(self.phys_model, sim_config)
         self.unmask = ~jnp.asarray(sim_config.mask, dtype=bool)

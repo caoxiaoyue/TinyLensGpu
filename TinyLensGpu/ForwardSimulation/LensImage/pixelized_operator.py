@@ -404,8 +404,48 @@ class PixelizedLensOperator:
                 "source_seed_mask active region must be a subset of mask active region."
             )
         self.seed_flat_indices = jnp.flatnonzero(self.seed_active_mask.ravel())
-        self.image_x_seed = jnp.asarray(sim_config.xgrid)[self.seed_active_mask]
-        self.image_y_seed = jnp.asarray(sim_config.ygrid)[self.seed_active_mask]
+        if self.nsub > 1:
+            self.seed_active_mask_sub = jnp.repeat(
+                jnp.repeat(self.seed_active_mask, self.nsub, axis=0),
+                self.nsub,
+                axis=1,
+            )
+            self.image_x_seed = jnp.asarray(sim_config.xgrid_sub)[self.seed_active_mask_sub]
+            self.image_y_seed = jnp.asarray(sim_config.ygrid_sub)[self.seed_active_mask_sub]
+        else:
+            self.seed_active_mask_sub = self.seed_active_mask
+            self.image_x_seed = jnp.asarray(sim_config.xgrid)[self.seed_active_mask]
+            self.image_y_seed = jnp.asarray(sim_config.ygrid)[self.seed_active_mask]
+
+        # Optional pre-PSF source support mask (True = explicitly zero pre-PSF mapping)
+        raw_support_mask = getattr(sim_config, "source_support_mask", None)
+        if raw_support_mask is None:
+            self.source_support_mask = None
+            self.source_support_active_mask = None
+            self._render_support_sub = None
+            self._render_support_native = None
+        else:
+            self.source_support_mask = jnp.asarray(raw_support_mask, dtype=bool)
+            if self.source_support_mask.shape != self.image_shape:
+                raise ValueError(
+                    f"source_support_mask shape {self.source_support_mask.shape} "
+                    f"must match mask shape {self.image_shape}."
+                )
+            self.source_support_active_mask = ~self.source_support_mask
+            if self.nsub > 1:
+                support_active_sub = jnp.repeat(
+                    jnp.repeat(self.source_support_active_mask, self.nsub, axis=0),
+                    self.nsub,
+                    axis=1,
+                )
+            else:
+                support_active_sub = self.source_support_active_mask
+            self._render_support_sub = support_active_sub.ravel()[
+                self._psf_response.render_subpixels
+            ]
+            self._render_support_native = self.source_support_active_mask.ravel()[
+                self._psf_response.render_indices
+            ]
 
         self.image_shape_sub = sim_config.subgrid_shape
         self.flat_indices_sub = sim_config.flat_indices
@@ -499,6 +539,9 @@ class PixelizedLensOperator:
             self.source_n,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
+        if self._render_support_sub is not None:
+            support = support & self._render_support_sub
+            weights = jnp.where(self._render_support_sub[:, None], weights, 0.0)
         w_perm, i_perm = prepare_permuted_stencil(
             weights,
             indices,
@@ -943,6 +986,9 @@ class PixelizedLensOperator:
             self.source_n,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
+        if self._render_support_native is not None:
+            support = support & self._render_support_native
+            weights = jnp.where(self._render_support_native[:, None], weights, 0.0)
 
         bs = int(block_size)
         if bs < 1:

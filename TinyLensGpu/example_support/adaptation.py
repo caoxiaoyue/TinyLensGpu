@@ -52,6 +52,11 @@ def pixelized_observation_provenance(likelihood):
         "psf_response": PIXELIZED_PSF_CONVENTION,
         "mask": array_fingerprint(config.mask),
         "source_seed_mask": array_fingerprint(config.source_seed_mask),
+        "source_support_mask": (
+            None
+            if getattr(config, "source_support_mask", None) is None
+            else array_fingerprint(config.source_support_mask)
+        ),
         "image_shape": list(likelihood.image_data.shape),
         "dpix": float(config.dpix),
         "nsub": int(config.nsub),
@@ -145,6 +150,11 @@ def _source_reconstruction_record(likelihood, package, theta, param_names, sourc
         "observation": pixelized_observation_provenance(likelihood),
         "grid": _grid_provenance(package),
         "parent_point": _parent_point(likelihood, theta, param_names),
+        "producer_source_seed_sampling": (
+            None
+            if likelihood._fixed_source_bbox is not None
+            else ("subpixel" if int(likelihood.sim_obj.sim_config.nsub) > 1 else "native")
+        ),
         "producer_evidence_logdet": evidence,
         "producer_evidence_block_size": getattr(likelihood, "evidence_block_size", None),
         "producer_evidence_slq": slq_settings,
@@ -276,6 +286,7 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         grid.update(
             source_bbox_padding=config.source_bbox_padding,
             source_bbox_outlier_frac=config.source_bbox_outlier_frac,
+            source_seed_sampling="subpixel" if int(config.nsub) > 1 else "native",
         )
 
     adaptation = None
@@ -396,9 +407,23 @@ def recover_source_reference(likelihood, package, medians, param_names, *, histo
     theta = jnp.asarray([medians[name] for name in param_names])
     if record["parent_point"] != _parent_point(likelihood, theta, param_names):
         raise ValueError("Source reference does not match the fitted producer point.")
+    if likelihood._fixed_source_bbox is None:
+        expected_seed_sampling = (
+            "subpixel" if int(likelihood.sim_obj.sim_config.nsub) > 1 else "native"
+        )
+        if record.get("producer_source_seed_sampling", "native") != expected_seed_sampling:
+            raise ValueError(
+                "Source reference uses a different seed sampling rule. Refit the producer stage."
+            )
 
     if package.get("adapt_image") is not None:
         adapt_image_kwargs(package, expected_n=n, source_interpolation=interpolation)
+        with ck.ActiveContext(likelihood):
+            if len(param_names):
+                likelihood.fill_params(theta)
+            bbox = likelihood.infer_source_bbox()
+        if not source_bboxes_match(bbox, package["source_bbox"]):
+            raise ValueError("Source grid does not match the historical source package.")
         return package
 
     pixels = jnp.asarray(package["source_pixels"], dtype=np.dtype(record["source_dtype"]))

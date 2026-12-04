@@ -283,7 +283,11 @@ def test_dense_reconstruction_matches_masked_subpixel_brightness(interpolation):
     psf = np.array([[0, 0.04, 0], [0.09, 0.65, 0.12], [0.06, 0.04, 0]])
 
     with jax.experimental.enable_x64():
-        bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-dpix, dpix, -dpix, dpix))
+        half_extent = dpix * (1.0 + (nsub - 1) / (2.0 * nsub))
+        bbox = tuple(
+            jnp.asarray(v, dtype=jnp.float64)
+            for v in (-half_extent, half_extent, -half_extent, half_extent)
+        )
         mode = {} if interpolation is None else {"interpolation": interpolation}
         source = PixelizedSourceModel(
             n, log_lambda_reg=np.log(strength), regularization_type="zero-order",

@@ -75,7 +75,9 @@ def _bilinear_cells(data_mesh_beta, x_min, x_max, y_min, y_max, n):
     fx = ux - ix0
     fy = uy - iy0
 
-    valid = (ux >= 0) & (ux <= n - 1) & (uy >= 0) & (uy <= n - 1)
+    valid_x = ((beta[:, 0] >= x_min) & (beta[:, 0] <= x_max)) | ((ux >= 0) & (ux <= n - 1))
+    valid_y = ((beta[:, 1] >= y_min) & (beta[:, 1] <= y_max)) | ((uy >= 0) & (uy <= n - 1))
+    valid = valid_x & valid_y
 
     ix0_c = jnp.clip(ix0, 0, n - 1)
     iy0_c = jnp.clip(iy0, 0, n - 1)
@@ -271,11 +273,20 @@ def make_square_bbox(xmin, xmax, ymin, ymax):
     xmax = jnp.asarray(xmax)
     ymin = jnp.asarray(ymin)
     ymax = jnp.asarray(ymax)
+    span_x = xmax - xmin
+    span_y = ymax - ymin
     xmid = 0.5 * (xmin + xmax)
     ymid = 0.5 * (ymin + ymax)
-    side = jnp.maximum(xmax - xmin, ymax - ymin)
+    side = jnp.maximum(span_x, span_y)
     half = 0.5 * side
-    return xmid - half, xmid + half, ymid - half, ymid + half
+    x_keep = span_x >= span_y
+    y_keep = span_y >= span_x
+    return (
+        jnp.where(x_keep, xmin, jnp.minimum(xmid - half, xmin)),
+        jnp.where(x_keep, xmax, jnp.maximum(xmid + half, xmax)),
+        jnp.where(y_keep, ymin, jnp.minimum(ymid - half, ymin)),
+        jnp.where(y_keep, ymax, jnp.maximum(ymid + half, ymax)),
+    )
 
 
 def source_bbox_from_center_reff(
@@ -305,11 +316,11 @@ def source_bbox_from_center_reff(
     )
 
 
-def infer_source_bbox(beta_x, beta_y, padding=0.05, outlier_frac=0.0):
+def infer_source_bbox(beta_x, beta_y, padding=0.0, outlier_frac=0.0):
     """Infer a square source-plane bounding box from ray-traced beta points.
 
     Computes robust quantile bounds of beta coordinates and adds a
-    fractional padding margin on each side (default 0.05 — 5% per side).
+    fractional padding margin on each side (default 0.0 — no extra padding).
     ``outlier_frac`` is trimmed from each tail.  The default of 0 uses the
     absolute min/max; set a positive fraction to enable robust quantile
     trimming.  Ensures a minimum span of 1e-6 in each direction so that

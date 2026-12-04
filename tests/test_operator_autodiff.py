@@ -44,7 +44,9 @@ def _build_model(solver, joint=False, adaptive=False, interpolation="bilinear"):
         lens_light = [lens]
     phys = PhysicalModel(lens_mass=[sie], source_light=[source], lens_light=lens_light)
     psf = jnp.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]])
-    config = SimulatorConfig(dpix=0.08, npix=10, nsub=1, psf_kernel=psf)
+    config = SimulatorConfig(
+        dpix=0.08, npix=10, nsub=1, psf_kernel=psf, source_bbox_padding=0.05,
+    )
     simulator = PixelizedLensSimulator(phys, config)
     source_pixels = jnp.abs(jnp.linspace(-1.0, 1.0, 25))
     mock = simulator.simulate(

@@ -136,8 +136,9 @@ class SimulatorConfig:
         nsub: int = 1,
         mask: Optional[Array] = None,
         source_seed_mask: Optional[Array] = None,
-        source_bbox_padding: float = 0.05,
+        source_bbox_padding: float = 0.0,
         source_bbox_outlier_frac: float = 0.0,
+        source_support_mask: Optional[Array] = None,
     ) -> None:
         """
         Initialize a `SimulatorConfig` instance with validated configuration.
@@ -161,11 +162,16 @@ class SimulatorConfig:
             fewer unmasked pixels) and only cover the lensed arc region.
         source_bbox_padding : float, optional
             Fractional padding added to each side of the inferred source-plane
-            bounding box (default: 0.05 — 5% per side).
+            bounding box (default: 0.0 — no extra padding).
         source_bbox_outlier_frac : float, optional
             Fraction of extreme points trimmed from each tail when inferring
             the source-plane bounding box (default: 0.0 — use absolute
             min/max).
+        source_support_mask : array_like, optional
+            Boolean mask restricting which image-plane pixels may receive
+            pre-PSF pixelized source brightness. ``True`` pixels are explicitly
+            zeroed in the pre-PSF lens mapping before PSF convolution; ``None``
+            (default) imposes no explicit image-plane support restriction.
         """
         self.dpix = dpix
         self.npix = npix
@@ -185,6 +191,17 @@ class SimulatorConfig:
         if source_seed_mask is None:
             source_seed_mask = self.mask
         self.source_seed_mask = jnp.array(source_seed_mask, dtype=bool)
+
+        if source_support_mask is None:
+            self.source_support_mask = None
+        else:
+            support_mask = jnp.array(source_support_mask, dtype=bool)
+            if support_mask.shape != self.mask.shape:
+                raise ValueError(
+                    f"source_support_mask shape {support_mask.shape} must match "
+                    f"mask shape {self.mask.shape}."
+                )
+            self.source_support_mask = support_mask
 
         self.source_bbox_padding = float(source_bbox_padding)
         self.source_bbox_outlier_frac = float(source_bbox_outlier_frac)
