@@ -188,6 +188,9 @@ class PixelizedImageProbModelOperator(ck.Module):
 
     With ``fixed_source_bbox``, PCG and PNPG support first-order reverse-mode
     derivatives of reconstructions and evidence via implicit differentiation.
+    With an inferred bbox, ``differentiate_source_bbox=True`` supports
+    first-order reverse-mode evidence gradients for PCG with SLQ and uniform
+    first-order source regularization.
     PNPG requires a locally stable active set. Failed solves or invalid
     active sets yield NaN gradients. A failed primary solve returns zero
     reconstruction arrays, and an evidence failure retains any valid primary
@@ -281,6 +284,9 @@ class PixelizedImageProbModelOperator(ck.Module):
         Fraction of ray-traced source-plane points trimmed from each tail
         during bbox inference when ``fixed_source_bbox`` is not supplied
         (default: 0.0 — use absolute min/max).
+    differentiate_source_bbox : bool, optional
+        Include derivatives through the inferred source bbox (default: False).
+        Applies when ``fixed_source_bbox`` is omitted.
     source_support_mask : array_like, optional
         Boolean mask restricting which image-plane pixels may receive pre-PSF
         pixelized source brightness. ``True`` pixels are explicitly zeroed in
@@ -328,6 +334,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         initial_source: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
+        differentiate_source_bbox: bool = False,
         evidence_logdet: str = "slq",
         evidence_block_size: int = 10,
         preconditioner_type: str = "gmg",
@@ -396,7 +403,9 @@ class PixelizedImageProbModelOperator(ck.Module):
             source_bbox_outlier_frac=source_bbox_outlier_frac,
             source_support_mask=source_support_mask,
         )
-        self.sim_obj = PixelizedLensOperator(self.phys_model, sim_config)
+        self.sim_obj = PixelizedLensOperator(
+            self.phys_model, sim_config, detach_bbox=not differentiate_source_bbox,
+        )
         self.n_lens_light = self.sim_obj.n_lens_light
         self.has_lens_light = self.sim_obj.has_lens_light
         self.unmask = ~jnp.asarray(sim_config.mask, dtype=bool)

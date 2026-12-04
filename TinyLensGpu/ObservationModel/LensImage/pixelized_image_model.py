@@ -105,6 +105,11 @@ class PixelizedImageProbModel(ck.Module):
         Fraction of ray-traced source-plane points trimmed from each tail
         during bbox inference when ``fixed_source_bbox`` is not supplied
         (default: 0.0 — use absolute min/max).
+    differentiate_source_bbox : bool, optional
+        Include derivatives through the inferred source bbox (default: False).
+        Applies to an inferred bbox. First-order reverse-mode evidence
+        gradients are supported for Cholesky with uniform first-order
+        source regularization.
     source_support_mask : array_like, optional
         Boolean mask restricting which image-plane pixels may receive pre-PSF
         pixelized source brightness. ``True`` pixels are explicitly zeroed in
@@ -131,6 +136,7 @@ class PixelizedImageProbModel(ck.Module):
         *,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
+        differentiate_source_bbox: bool = False,
     ) -> None:
         super().__init__("pixelized_image_prob_model")
         if solver_type not in ("nnls", "cholesky"):
@@ -157,7 +163,9 @@ class PixelizedImageProbModel(ck.Module):
             source_bbox_outlier_frac=source_bbox_outlier_frac,
             source_support_mask=source_support_mask,
         )
-        self.sim_obj = PixelizedLensSimulator(self.phys_model, sim_config)
+        self.sim_obj = PixelizedLensSimulator(
+            self.phys_model, sim_config, detach_bbox=not differentiate_source_bbox,
+        )
         self.unmask = ~jnp.asarray(sim_config.mask, dtype=bool)
         self.data_1d = self.image_data[self.unmask]
         self.noise_1d = self.noise_map[self.unmask]

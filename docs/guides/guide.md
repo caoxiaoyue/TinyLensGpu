@@ -357,6 +357,10 @@ Run the complete example from its own directory so its relative data paths resol
   - Both backends support `source_bbox_padding` and
     `source_bbox_outlier_frac` for inferred source-plane bboxes; the settings
     are ignored when `fixed_source_bbox` is supplied.
+    `differentiate_source_bbox=True` includes the inferred bounds and grid
+    spacing in the gradient. The default treats the inferred bounds as
+    constants during autodiff while recomputing them for each forward
+    evaluation. Set the option when constructing the model, before JIT.
   - Use `result = prob_model.evaluate(theta)` on either backend to obtain
     `log_evidence`, `model_image`, `source_pixels`, `lens_amplitudes`,
     `source_bbox` and `solver_info` from one inversion (`InversionResult`).
@@ -438,11 +442,19 @@ Run the complete example from its own directory so its relative data paths resol
   - With a **fixed source bbox**, the operator backend's `pcg` and `pnpg`
     solvers also support first-order
     reverse-mode gradients of source/lens-light reconstructions and evidence.
+    With an **inferred source bbox**, set `differentiate_source_bbox=True` for
+    first-order reverse-mode gradients of evidence. This path is verified for
+    dense Cholesky and operator PCG with SLQ, using uniform first-order source
+    regularization. Bounds defined by extrema and bilinear grid interpolation
+    give piecewise derivatives. Check ray coverage over the intended mass
+    range and use finite differences within a smooth region to verify the
+    gradient on a new model.
     Pass the parameter vector through the model's public interface:
 
     ```python
     theta = prob_model.get_values()  # order: prob_model.get_dynamic_params()
     value, gradient = jax.jit(jax.value_and_grad(prob_model))(theta)
+    # Source reconstruction Jacobian on a fixed grid.
     source_jacobian = jax.jit(jax.jacrev(
         lambda p: prob_model.forward_model(p, return_source=True)[1]
     ))(theta)
@@ -469,9 +481,8 @@ Run the complete example from its own directory so its relative data paths resol
     KKT residuals and strict complementarity, and may need a tighter tolerance
     and larger iteration budget for gradients than for forward-only sampling.
     The derivative does not pass through PNPG backtracking, the PCG warm start,
-    or the numerical preconditioner. Only first-order reverse-mode derivatives
-    with a fixed source bbox are supported; higher-order derivatives remain
-    outside this gradient interface.
+    or the numerical preconditioner. The gradient interface provides
+    first-order reverse-mode derivatives.
     `pnpg_comp_rel_tol` controls the relative strict-complementarity margin
     (default `1e-4`) independently of forward convergence. Bright redundant
     MGE bases can require a smaller margin after converging in float64; retain
@@ -484,6 +495,28 @@ Run the complete example from its own directory so its relative data paths resol
     established for the large example.
     The complete Hermite Overlap score converged from three bounded L-BFGS-B
     starts in the qualified Float64 Euclid mock. [Optimizer qualification](../validation/adaptive-image-overlap-m3-optimizer.md)
+  - For a local, single-start fit, pass the model directly to `LBFGSBOptimizer`.
+    With an inferred source bbox, construct the model with
+    `differentiate_source_bbox=True` before starting the fit.
+    The optimizer maximizes the model's score in physical parameter space
+    within `ParamU.limits` and any tighter `bounds` supplied to `run`.
+
+    ```python
+    from TinyLensGpu.Inference.Optimizer import LBFGSBOptimizer
+
+    theta0 = prob_model.get_values()
+    optimizer = LBFGSBOptimizer(prob_model)
+    fit = optimizer.run(theta0, options={"maxiter": 100})
+    theta_best = fit["x"]
+    log_evidence_best = -fit["fun"]
+    ```
+
+    Use the order from `prob_model.get_dynamic_params()` for the initial
+    vector, explicit bounds and optional positive `parameter_scale`. `x` and
+    `jac` use physical coordinates. `fun` and `jac` refer to the minimized
+    negative score. The raw SciPy `result` uses the search coordinates. The initial
+    score and gradient must be finite. A failed search returns the best valid
+    point evaluated, with `success=False` and the termination message.
 
 ---
 
