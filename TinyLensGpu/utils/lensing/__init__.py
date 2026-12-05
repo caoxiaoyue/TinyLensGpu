@@ -27,6 +27,7 @@ from .critical_line import (
     find_caustics,
     compute_critical_and_caustics,
 )
+from .arc_mask import build_lensed_arc_mask
 
 __all__ = [
     'dense_mapping_from_weights_indices',
@@ -50,4 +51,5 @@ __all__ = [
     'find_critical_lines',
     'find_caustics',
     'compute_critical_and_caustics',
+    'build_lensed_arc_mask',
 ]

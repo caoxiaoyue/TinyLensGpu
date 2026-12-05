@@ -13,7 +13,7 @@ import pytest
 from astropy.io import fits
 from matplotlib.backend_bases import KeyEvent, MouseButton, MouseEvent
 
-TOOL_DIR = Path(__file__).resolve().parents[1] / "mask_tool"
+TOOL_DIR = Path(__file__).resolve().parents[1] / "mask_tool" / "manual"
 # The notebook reloads the top-level module by this name.
 with pytest.MonkeyPatch.context() as import_path:
     import_path.syspath_prepend(str(TOOL_DIR))
@@ -343,3 +343,16 @@ def test_notebook_replaces_cached_editor(editor, monkeypatch, rerun_import_cell)
         if "editor" in namespace:
             namespace["editor"].disconnect()
             plt.close(namespace["editor"].fig)
+
+
+def test_notebook_resolves_manual_dir_from_repo_root(examples_dir, monkeypatch):
+    """Cell 2 must resolve examples/mask_tool/manual when launched from the repo root."""
+    manual_dir = examples_dir / "mask_tool" / "manual"
+    notebook = json.loads((manual_dir / "mask_tool_demo.ipynb").read_text())
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.chdir(examples_dir.parent)
+    namespace = {}
+    exec("".join(notebook["cells"][2]["source"]), namespace)
+    assert namespace["TOOL_DIR"] == manual_dir
+    assert Path(namespace["mask_tool"].__file__).resolve() == (manual_dir / "mask_tool.py").resolve()
+    assert namespace["FitsMaskEditor"].__name__ == "FitsMaskEditor"

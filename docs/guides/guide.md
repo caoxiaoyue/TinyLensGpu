@@ -361,6 +361,15 @@ Run the complete example from its own directory so its relative data paths resol
     spacing in the gradient. The default treats the inferred bounds as
     constants during autodiff while recomputing them for each forward
     evaluation. Set the option when constructing the model, before JIT.
+  - Use `TinyLensGpu.utils.build_lensed_arc_mask` to generate a safeguarded,
+    physics-guided boolean lensed-arc mask (`True` = excluded, `False` = kept,
+    satisfying `(~mask) <= (~fit_mask)`) for `source_seed_mask` and
+    `source_support_mask`. It combines variance-weighted dual-scale PSF matched
+    filtering with Stage-A posterior-ensemble source-plane pre-imaging
+    (`SIE + Shear`, optional `LOS SIS`), and falls back to an off-center
+    elliptical annulus when `mass_params=None` or physics self-consistency
+    checks fail; see `examples/mask_tool/auto/` (and `examples/mask_tool/manual/`
+    for interactive FITS mask editing).
   - Use `result = prob_model.evaluate(theta)` on either backend to obtain
     `log_evidence`, `model_image`, `source_pixels`, `lens_amplitudes`,
     `source_bbox` and `solver_info` from one inversion (`InversionResult`).

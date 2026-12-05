@@ -21,7 +21,8 @@ Change `IMAGE_PATH` to use another FITS image.
 source ~/anaconda3/bin/activate
 conda activate tinylens_gpu
 python -m pip install ipympl
-cd /home/xycao/workspace/tinylens_dev/TinyLensGpu/examples/mask_tool
+# From the repository root
+cd examples/mask_tool/manual
 jupyter lab mask_tool_demo.ipynb
 ```
 
@@ -55,7 +56,7 @@ display(editor.fig.canvas)
 ```
 
 When running from the repository root, use
-`from examples.mask_tool.mask_tool import FitsMaskEditor` instead.
+`from examples.mask_tool.manual.mask_tool import FitsMaskEditor` instead.
 Keep the `editor` variable to access the mask or save it from Python.
 
 ## Controls

@@ -19,6 +19,7 @@ TinyLensGpu supports a range of modeling approaches, from classical parametric f
 | **Pixelated source modeling** | `PixelizedSourceModel`, `PixelizedImageProbModel` | `pix_src/` | Grid-based source reconstruction (e.g. 40×40) with Bayesian evidence and finite-difference regularization (zero-, first-, second-order) via dense or matrix-free operator backends |
 | **Source–potential reconstruction** | `PotentialCorrectionRenderer`, `SingleStepPotentialCorrection`, `IterativePotentialCorrection` | `potential_correction/` | Fixed-macro, signed pixelized source/potential fits with dense or coupled operator backends, explicit priors, evidence-method labels and bounded strength selection; [usage and limits](docs/guides/potential-correction.md) |
 | **Shapelet source modeling** | `ShapeletBasisFunction`, `build_shapelet_set()` | `shapelet_src/` | Refregier (2003) shapelet basis reconstruction with analytically solved linear amplitudes; supports source-only or joint with lens light |
+| **Lensed-arc masking tools** | `build_lensed_arc_mask` | `mask_tool/auto/`, `mask_tool/manual/` | Safeguarded physics-guided automated lensed-arc mask generation for pixelized source reconstruction, plus the example interactive FITS mask editor (`FitsMaskEditor`) |
 
 ## Programmatic API
 
@@ -221,6 +222,17 @@ scientific configuration; the named small float32 profile has separate
 validated controls. Scientific recovery, approximation and measured GPU
 resource limits are explicit, without detection-significance or mass-interval
 claims.
+
+### Lensed-arc masking tools
+
+From the repository root, generate an automated physics-guided lensed-arc mask demo and synthetic stress-test gallery:
+
+```bash
+XLA_PYTHON_CLIENT_PREALLOCATE=false python examples/mask_tool/auto/demo_basic.py
+XLA_PYTHON_CLIENT_PREALLOCATE=false python examples/mask_tool/auto/run_stress_gallery.py
+```
+
+For interactive manual FITS masking, see `examples/mask_tool/manual/README.md` (`mask_tool_demo.ipynb` and `mask_tool.py`).
 
 ## Testing
 
