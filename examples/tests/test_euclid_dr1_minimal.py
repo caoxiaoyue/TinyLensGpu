@@ -121,9 +121,37 @@ medians_a = {
     "center_y_src": -0.06,
 }
 out_dir.mkdir(parents=True, exist_ok=True)
-meta1 = pipe.run_stage_b(synth_img, noise_map, lens_light_est, medians_a, external_mask, out_dir, cfg, skip_done=False)
-meta2 = pipe.run_stage_b(synth_img, noise_map, lens_light_est, medians_a, external_mask, out_dir, cfg, skip_done=True)
+meta1 = pipe.run_stage_b(
+    synth_img, noise_map, lens_light_est, medians_a, external_mask, out_dir, cfg,
+    psf_kernel=psf_kernel, source_light_model=ring_signal, skip_done=False,
+)
+meta2 = pipe.run_stage_b(
+    synth_img, noise_map, lens_light_est, medians_a, external_mask, out_dir, cfg,
+    psf_kernel=psf_kernel, source_light_model=ring_signal, skip_done=True,
+)
 assert meta1 == meta2
+assert meta1["arc_mask_method"] == "auto"
+assert isinstance(meta1["arc_mask_info"], dict)
+
+manual_dir = out_dir / "manual_seed"
+manual_dir.mkdir(parents=True, exist_ok=True)
+cfg_manual = pipe.PipeConfig(
+    dpix=0.12, nsub=1, nsub_pix=1, nsrc=20, n_gaussians_lens=4, n_gaussians_src=4,
+    seed_radii=(0.7, 1.4), source_interpolation=args.source_interpolation,
+)
+meta_manual = pipe.run_stage_b(
+    synth_img, noise_map, lens_light_est, medians_a, external_mask, manual_dir, cfg_manual,
+    psf_kernel=psf_kernel, skip_done=False,
+)
+assert meta_manual["arc_mask_method"] == "manual_annulus"
+assert meta_manual["arc_mask_info"] is None
+
+# Verify PixelizedImageProbModelOperator receives both source_seed_mask and source_support_mask
+import inspect
+for fn in (pipe.run_stage_c, pipe.run_stage_d, pipe.run_stage_f):
+    src_txt = inspect.getsource(fn)
+    assert "source_seed_mask=source_seed_mask" in src_txt
+    assert "source_support_mask=source_seed_mask" in src_txt
 
 # 4. Checkpoint interpolation provenance & conflict check
 storage = pipe._storage(out_dir, "cubic_hermite")

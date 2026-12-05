@@ -39,22 +39,28 @@ arguments. These two options cannot be used together. Stage A position
 constraints are not used by default for simulated data.
 
 The workflow runs A → B → C → D → F. The outer fit radius defaults to
-2.0 arcsec and can be changed with `--r-out`. Stage B identifies the seed
-annulus from connected positive residuals after Stage A light subtraction.
-The seed pixels must lie inside the Stage C fit annulus. The cyan outline in
-`stage_b_check.png` and `stage_b_source_seed_mask.fits` show the seed region.
-The FITS mask uses 1 for excluded pixels.
-Use `--seed-r-in` and `--seed-r-out` together to override its radial bounds.
+2.0 arcsec and can be changed with `--r-out`. Stage B builds a safeguarded
+automated lensed-arc mask (`TinyLensGpu.utils.build_lensed_arc_mask`) from
+the Stage A light-subtracted residual, PSF, and Stage A posterior/source
+predictions inside the Stage C fit annulus. The cyan outline in
+`stage_b_check.png` and `stage_b_source_seed_mask.fits` show the kept arc mask
+region. The FITS mask uses 1 for excluded pixels.
+Use `--seed-r-in` and `--seed-r-out` together to override it with a manual radial
+annulus.
 
 Stage C fits the lens-subtracted annulus, sampling SIE, shear, and
-`log_lambda_reg` with a log-uniform prior on λ from 10⁻³ to 10³. The
-back-projected seed pixels define the source box for each mass proposal.
+`log_lambda_reg` with a log-uniform prior on λ from 10⁻³ to 10³. The Stage B
+arc mask is passed as both `source_seed_mask` and `source_support_mask`, so
+it defines the dynamic source box for each mass proposal and zeroes pre-PSF
+pixelized source brightness outside the arc mask.
 Stage D fits the double Sérsic light on the original full circle with the
-Stage C median mass and regularization strength and their corresponding box.
+Stage C median mass and regularization strength, their corresponding box, and
+the same `source_seed_mask` / `source_support_mask`.
 Stage F rescales the core noise from the Stage D residuals and updates the
 image-position constraint using Stage C. It then samples EPL, shear, and
 `log_lambda_reg` jointly over the full circle, with a log-uniform prior on λ
-from 10⁻⁵ to 10². The same seed pixels define a new box at each mass proposal.
+from 10⁻⁵ to 10² and the Stage B arc mask as `source_seed_mask` /
+`source_support_mask`.
 All pixelized stages use spatially uniform first-order regularization in
 angular units.
 
