@@ -15,3 +15,5 @@ tmp/
 **/output*/
 **/data/
 **/data_before_recenter/
+# Ignore directories containing "dataset", regardless of case.
+*[dD][aA][tT][aA][sS][eE][tT]*/

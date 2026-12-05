@@ -194,6 +194,12 @@ cd TinyLensGpu/examples/pix_src
 python sim_data.py && python fit_lens_src.py
 ```
 
+For the staged Euclid VIS operator workflow (`euclid_dr1_minimal`, stages A → B → C → D → F), see `examples/pix_src_demo_operator/pipe/euclid_dr1_minimal/README.md`:
+
+```bash
+XLA_PYTHON_CLIENT_PREALLOCATE=false python examples/pix_src_demo_operator/pipe/euclid_dr1_minimal/euclid_dr1_pipe.py --mock --fast --stop-after b
+```
+
 ### Shapelet source modeling
 
 ```bash
