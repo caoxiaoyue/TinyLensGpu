@@ -188,7 +188,19 @@ def _mass_from_truth(truth):
     )
 
 
-def build_joint(image_data, noise_map, psf_kernel, data_mask, seed_mask, positions, *, stage=None, truth=None):
+def build_joint(
+    image_data,
+    noise_map,
+    psf_kernel,
+    data_mask,
+    seed_mask,
+    positions,
+    *,
+    stage=None,
+    truth=None,
+    adaptive_reg_rho=0.0,
+    adapt_image=None,
+):
     """Build a PCG joint inversion, using either Stage A or mock truth priors."""
     if (stage is None) == (truth is None):
         raise ValueError("Provide exactly one of stage or truth")
@@ -198,6 +210,7 @@ def build_joint(image_data, noise_map, psf_kernel, data_mask, seed_mask, positio
         interpolation=os.environ.get("TINYLENS_SOURCE_INTERPOLATION", "bilinear"),
         regularization_type="first-order",
         log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e3))),
+        adaptive_reg_rho=adaptive_reg_rho,
     )
     phys = PhysicalModel(
         lens_mass=[epl, shear], source_light=[source], lens_light=[sersic_lens(stage)],
@@ -210,7 +223,8 @@ def build_joint(image_data, noise_map, psf_kernel, data_mask, seed_mask, positio
     model = PixelizedImageProbModelOperator(
         image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
         dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, source_seed_mask=seed_mask,
-        source_support_mask=seed_mask, position_likelihood=pos_config, solver_type="pcg",
+        source_support_mask=seed_mask, adapt_image=adapt_image,
+        position_likelihood=pos_config, solver_type="pcg",
     )
     return model, source, pos_config
 
@@ -311,6 +325,11 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
     source_extent = [float(x) for x in result.source_bbox]
     vmax = np.nanpercentile(image_data[~mask], 99.5)
     fig, axes = plt.subplots(2, 3, figsize=(15, 9))
+    source_title = (
+        f"Source (lambda={diag.lambda_reg:.2e}, rho={diag.adaptive_reg_rho:.2f})"
+        if diag.adaptive_reg_rho > 0.0
+        else f"Source (lambda={diag.lambda_reg:.2e})"
+    )
     panels = (
         (image_data, "Data", image_extent, "viridis", 0, vmax),
         (np.asarray(result.model_image), "Joint model", image_extent, "viridis", 0, vmax),
@@ -319,7 +338,7 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
         (np.asarray(diag.lens_light_image), "Lens light", image_extent, "viridis", 0, vmax),
         (np.asarray(diag.source_image), "Lensed source", image_extent, "viridis", 0, vmax),
         (np.asarray(result.source_pixels).reshape(source.n, source.n),
-         f"Source (lambda={diag.lambda_reg:.2e})", source_extent, "viridis", None, None),
+         source_title, source_extent, "viridis", None, None),
     )
     for ax, (image, title, extent, cmap, vmin, vmax_panel) in zip(axes.flat, panels):
         draw_image_panel(ax, image, title=title, xlabel="arcsec", extent=extent,
@@ -341,6 +360,7 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
         "n_data": n_data,
         "chi2_per_data": chi2_per_data,
         "lens_light_intensity": np.asarray(result.lens_amplitudes).tolist(),
+        "adaptive_reg_rho": float(diag.adaptive_reg_rho),
         "solver_converged": bool(result.solver_info.converged),
         "solver_iterations": int(result.solver_info.n_iter),
         "source_interpolation": source_interpolation_metadata(source.interpolation),
