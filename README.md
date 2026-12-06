@@ -12,12 +12,11 @@ TinyLensGpu supports a range of modeling approaches, from classical parametric f
 
 | Category | Public API | Demos | Description |
 |---|---|---|---|
-| **Parametric image modeling** | `ImageProbModel`, `PhysicalModel`, `SIE`, `Shear`, `SersicEllipse`, `GaussianEllipse` | `lens_only/`, `lens_src/`, `lens_only_plus_sky/`, `src_only/` | Standard lens/source image fitting with Sérsic, Gaussian, and MGE-style components, linear intensity solving, and vectorized likelihoods |
+| **Parametric image modeling** | `ImageProbModel`, `PhysicalModel`, `SIE`, `Shear`, `SersicEllipse`, `GaussianEllipse` | [`lens_light_only/`](examples/lens_light_only/), [`lens_src_param_light/`](examples/lens_src_param_light/), [`src_only_param_light/`](examples/src_only_param_light/) | Standard lens/source image fitting with Sérsic, Gaussian, and MGE-style components, linear intensity solving, and vectorized likelihoods |
 | **Point source position modeling** | `PointSourceProbModel` | `point_source/` | Fits lensed image positions by solving the lens equation and matching predicted/observed image positions with permutation invariance |
-| **Multi-band fitting** | `MultiBandImageProbModel`, `BandImageData` | `lens_src_multiband/` | Simultaneous `g/r/i` image fitting with shared physical parameters and band-specific data/PSFs/alignment |
-| **GALFITM-style wavelength evolution** | `MultiBandImageProbModel`, Chebyshev utilities | `lens_src_multiband/` | Multi-band fitting where Sérsic radius and index evolve with wavelength via Chebyshev polynomials |
+| **Multi-band fitting** | `MultiBandImageProbModel`, `BandImageData` | [`lens_src_param_light/multiband/`](examples/lens_src_param_light/multiband/) | Simultaneous `g/r/i` image fitting with shared physical parameters and band-specific data/PSFs/alignment |
+| **GALFITM-style wavelength evolution** | `MultiBandImageProbModel`, Chebyshev utilities | [`lens_src_param_light/multiband/`](examples/lens_src_param_light/multiband/) | Multi-band fitting where Sérsic radius and index evolve with wavelength via Chebyshev polynomials |
 | **Pixelated source modeling** | `PixelizedSourceModel`, `PixelizedImageProbModel` | `pix_src/` | Grid-based source reconstruction (e.g. 40×40) with Bayesian evidence and finite-difference regularization (zero-, first-, second-order) via dense or matrix-free operator backends |
-| **Source–potential reconstruction** | `PotentialCorrectionRenderer`, `SingleStepPotentialCorrection`, `IterativePotentialCorrection` | `potential_correction/` | Fixed-macro, signed pixelized source/potential fits with dense or coupled operator backends, explicit priors, evidence-method labels and bounded strength selection; [usage and limits](docs/guides/potential-correction.md) |
 | **Shapelet source modeling** | `ShapeletBasisFunction`, `build_shapelet_set()` | `shapelet_src/` | Refregier (2003) shapelet basis reconstruction with analytically solved linear amplitudes; supports source-only or joint with lens light |
 | **Lensed-arc masking tools** | `build_lensed_arc_mask` | `mask_tool/auto/`, `mask_tool/manual/` | Safeguarded physics-guided automated lensed-arc mask generation for pixelized source reconstruction, plus the example interactive FITS mask editor (`FitsMaskEditor`) |
 
@@ -64,9 +63,8 @@ pip install -e ".[dev]"
 
 ## Quickstart
 
-Parametric demos under `examples/*` follow this recipe. Pixelized inversions and
-[source–potential reconstruction](docs/guides/potential-correction.md) provide
-their own direct fitting entry points.
+Parametric demos under `examples/*` follow this recipe. Pixelized inversions
+provide their own direct fitting entry points.
 
 1. **Load data** – `load_lens_data` wraps FITS image/noise/PSF loading and basic masking.
 2. **Define components** – Instantiate `ParamU` parameters inside mass/light models (e.g., `SIE`, `Shear`, `SersicEllipse`, `GaussianEllipse`).
@@ -132,39 +130,47 @@ sampler.run(verbose=True, n_eff=800)
 
 All demos live under `examples/`. Sampling-based demos write results to `output/` (`result_samples.csv`, `result_summary.csv`, `results.pkl.gz`). Inversion-based demos (pixelated/shapelet) write figures and JSON files.
 
-### Parametric lens light
+### Lens-light-only fitting
+
+Start with a single Sérsic profile. From the repository root, on a fresh checkout:
 
 ```bash
-cd TinyLensGpu/examples/lens_only
-python run_model.py           # lens-only Sérsic fitting
-
-cd ../lens_only_mge
-python run_model.py           # lens-only MGE fitting
-
-cd ../lens_only_plus_sky
-python run_model.py           # lens light plus sky background
-
-cd ../lens_only_no_batch
-python run_model.py           # non-vectorized baseline
+cd examples/lens_light_only/sersic
+python sim_data.py
+python run_model.py
 ```
 
-### Parametric lens + source
+See the [lens-light-only example index](examples/lens_light_only/) for constrained
+Sérsic, Sérsic plus sky, MGE, and B-spline fits.
+
+### Lens + source with parametric light
+
+From the repository root, on a fresh checkout:
 
 ```bash
-cd TinyLensGpu/examples/lens_src
-python run_model.py           # SIE + Sérsic source
+cd examples/lens_src_param_light/sersic
+python sim_data.py
+python run_model.py           # SIE + shear, with Sérsic lens and source light
 
-cd ../lens_src_mge
+cd ../mge
+python sim_data.py
 python run_model_cpu.py       # lens/source MGE fitting on CPU
-python run_model_gpu.py       # lens/source MGE fitting on GPU
+# python run_model_gpu.py     # alternatively, fit on GPU
 ```
 
-### Source-only
+See the [lens + source example index](examples/lens_src_param_light/) for the
+Sérsic magnitude, B-spline, and multi-band variants.
+
+### Source-only with parametric light
+
+Both modes fit lens mass and Sérsic source light without a lens-light component.
+From the repository root, on a fresh checkout:
 
 ```bash
-cd TinyLensGpu/examples/src_only
-python run_model.py           # source-only image likelihood
-python run_model_poslike.py   # source-only with position likelihood constraint
+cd examples/src_only_param_light
+python sim_data.py
+python run_model.py           # image likelihood only
+python run_model_poslike.py   # image likelihood with a position constraint
 ```
 
 ### Point source position modeling
@@ -176,8 +182,10 @@ python sim_data.py && python run_model.py
 
 ### Multi-band fitting
 
+From the repository root:
+
 ```bash
-cd TinyLensGpu/examples/lens_src_multiband
+cd examples/lens_src_param_light/multiband
 python sim_data.py && python run_model.py   # joint g/r/i fitting
 
 python sim_data_galfitm.py && python run_model_galfitm.py  # Chebyshev wavelength evolution
@@ -211,23 +219,6 @@ python sim_data.py && python single_step_inversion.py          # joint MGE + sha
 python sim_data.py && python single_step_inversion_sersic_shapelet.py
 python sim_data.py && python single_step_inversion_mge_shapelet.py
 ```
-
-### Source–potential reconstruction
-
-From the repository root, run the small nonlinear and nested examples:
-
-```bash
-XLA_PYTHON_CLIENT_PREALLOCATE=false python examples/potential_correction/mock/iterative/demos/fixed_strength.py --backend operator
-XLA_PYTHON_CLIENT_PREALLOCATE=false python examples/potential_correction/mock/iterative/tune.py --backend operator --output examples/potential_correction/mock/iterative/output/pc_nested
-```
-
-The [potential-correction guide](docs/guides/potential-correction.md) explains
-both algorithms, backend/evidence choices, scientific reproduction, saved
-results and precision limits. Float64 is recommended for the delivered stiff
-scientific configuration; the named small float32 profile has separate
-validated controls. Scientific recovery, approximation and measured GPU
-resource limits are explicit, without detection-significance or mass-interval
-claims.
 
 ### Lensed-arc masking tools
 
@@ -267,8 +258,7 @@ placement, fixtures, and example path conventions.
 
 - **[User guide](docs/guides/guide.md)** – Installation, quickstart, tests, and troubleshooting.
 - **[Point-source modeling guide](docs/guides/point-source-model.md)** – Position-only likelihood setup and solver configuration.
-- **[Potential-correction guide](docs/guides/potential-correction.md)** – Single-step/iterative source–potential fits, tuning, results, scientific and precision limits.
-- **examples/** – Runnable modeling, inversion and potential-correction scripts; consult each workflow's entry points.
+- **examples/** – Runnable modeling and inversion scripts; consult each workflow's entry points.
 
 ## Citation
 

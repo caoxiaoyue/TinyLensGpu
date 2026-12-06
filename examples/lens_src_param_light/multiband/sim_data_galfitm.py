@@ -204,7 +204,9 @@ def main() -> None:
                 npix=npix, dpix=dpix, nsub=nsub,
                 shift_x=shift_x, shift_y=shift_y, rotation=rotation
             )
-            ideal_image = np.asarray(simulator.simulate(xgrid_sub=xgrid_sub, ygrid_sub=ygrid_sub))
+            ideal_image = np.asarray(
+                simulator.simulate(xgrid_sub=xgrid_sub.ravel(), ygrid_sub=ygrid_sub.ravel())
+            )
         else:
             ideal_image = np.asarray(simulator.simulate())
 

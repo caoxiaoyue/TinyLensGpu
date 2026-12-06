@@ -119,7 +119,8 @@ sampler = Sampler(prior, loglike, n_dim=len(prior_specs), n_live=200, vectorized
 sampler.run(verbose=True, n_eff=800)
 ```
 
-Run the complete example from its own directory so its relative data paths resolve correctly; see `examples/lens_src/run_model.py`.
+Run the [complete Sérsic example](../../examples/lens_src_param_light/sersic/run_model.py)
+from its own directory so its relative data paths resolve correctly.
 
 ---
 
@@ -628,12 +629,6 @@ Recalibrate M2 and refit M3 when migrating old fixed-template adaptive
 posteriors. For controlled Block comparisons, use the same observation,
 reference, grid, prior and solver settings with explicit Block evidence.
 
-J0946 paired M4 and M5 scores require matching adaptation and evidence
-provenance. A new macro handoff includes the actual scale and evidence
-method at the selected M3 draw. Fixed-scale source–potential reconstruction
-consumes the saved scale through its `source_scale` input. Archived handoffs
-continue to use the scale and objective recorded with their original fit.
-
 Formal source export and diagnostic plotting stop with
 `InvalidReconstructionError` on explicit operator non-convergence or nonfinite
 reconstruction values; saved stage posteriors remain available. Unsupported
@@ -642,19 +637,6 @@ valid component images and raw chi-square remain usable. Shared image panels
 retain the case's masking, crop, color, labels and overlays.
 
 ---
-
-### Source–potential reconstruction
-
-Use `PotentialCorrectionRenderer` with the separate
-`SingleStepPotentialCorrection` or `IterativePotentialCorrection` entry point
-for one lens-light-subtracted band with a fixed macro and source geometry.
-These signed coupled fits select `backend="dense"` or `"operator"` and use
-direct positive source/D4 strengths. Their public result distinguishes
-conditional, local-Gauss–Newton and principal-block evidence, and reports
-numerical/nonlinear failures explicitly. The dedicated
-[potential-correction guide](potential-correction.md) covers imports, complete
-small use, truth-derived initialization, support/priors, natural-log DIRECT
-searches, scientific exports/reload and measured precision/resource limits.
 
 ## 5. Testing & Quality
 
@@ -741,12 +723,14 @@ truthiness. There is no switch that reinstalls the patch.
 ## 7. Resources
 
 - **README**: Project overview and citation instructions.
-- **examples/**: End-to-end runnable examples (`lens_only`, `lens_src`, `lens_src_mge`, etc.).
+- **examples/**: End-to-end runnable examples, including
+  [lens-light-only fitting](../../examples/lens_light_only/),
+  [lens + source fitting with parametric light](../../examples/lens_src_param_light/),
+  and [source-only fitting with parametric light](../../examples/src_only_param_light/).
 - **tests/**: Core library behavior and regression tests.
 - **examples/tests/**: Automated example and pipeline regressions.
 - **benchmarks/**: Explicit timing and scaling benchmarks.
 - **Point-source guide**: `docs/guides/point-source-model.md`
-- **Potential-correction guide**: `docs/guides/potential-correction.md`
 
 Contributions should update the relevant guide when behavior or workflows change.
 

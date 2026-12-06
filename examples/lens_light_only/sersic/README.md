@@ -4,7 +4,10 @@ This demo shows how to build and run gravitational lens models using the program
 
 ## Quick Start
 
+From this example directory, on a fresh checkout:
+
 ```bash
+python sim_data.py
 python run_model.py
 ```
 

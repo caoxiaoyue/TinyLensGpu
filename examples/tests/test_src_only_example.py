@@ -11,7 +11,7 @@ import numpy as np
 
 
 def test_position_mode_preserves_prior_and_adds_position_penalty():
-    from examples.src_only.run_model import build_problem
+    from examples.src_only_param_light.run_model import build_problem
     from TinyLensGpu.Inference.build_likelihood import make_likelihood
     from TinyLensGpu.Inference.build_prior import make_prior_transformation
 
@@ -37,7 +37,7 @@ def test_position_mode_preserves_prior_and_adds_position_penalty():
 
 
 def test_both_modes_share_input_and_keep_outputs_separate(tmp_path, monkeypatch):
-    from examples.src_only import run_model
+    from examples.src_only_param_light import run_model
 
     calls = []
     monkeypatch.setattr(run_model, "SCRIPT_DIR", tmp_path)
@@ -102,7 +102,7 @@ def test_both_modes_share_input_and_keep_outputs_separate(tmp_path, monkeypatch)
 
 
 def test_position_entrypoints_dispatch_to_shared_implementations(monkeypatch):
-    from examples.src_only import run_model
+    from examples.src_only_param_light import run_model
 
     calls = []
     monkeypatch.setitem(
@@ -123,7 +123,7 @@ def test_position_entrypoints_dispatch_to_shared_implementations(monkeypatch):
 
 def test_mock_generation_can_show_positions_without_changing_data(tmp_path, monkeypatch):
     from astropy.io import fits
-    from examples.src_only import run_model, sim_data
+    from examples.src_only_param_light import run_model, sim_data
 
     class FakeSimulator:
         def __init__(self, _model, _config):

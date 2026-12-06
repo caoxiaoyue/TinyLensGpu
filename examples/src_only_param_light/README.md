@@ -1,10 +1,13 @@
-# Source-Only Image Fitting
+# Source-Only Image Fitting with Parametric Light
 
 Both examples fit the same SIE plus shear lens mass and Sersic source light,
 without lens light. They use the same data, priors, sampler, and model
 construction. The second adds a position-likelihood constraint.
 
+From this directory:
+
 ```bash
+python sim_data.py             # Skip if you already have the FITS inputs
 python run_model.py
 python run_model_poslike.py
 ```

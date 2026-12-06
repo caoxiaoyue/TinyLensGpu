@@ -4,11 +4,15 @@ This demo shows how to simulate and fit a parametric lens-light image that inclu
 
 ## Quick Start
 
+From this example directory, generate the mock inputs and choose one fit:
+
 ```bash
 python sim_data.py
-python run_model.py
-python run_model_nonlinear.py
+python run_model.py             # Solve amplitudes with NNLS
+# python run_model_nonlinear.py  # Or sample amplitudes directly
 ```
+
+Both fits write to the same `output/` directory.
 
 ## What This Demo Does
 
