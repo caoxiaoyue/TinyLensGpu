@@ -155,6 +155,7 @@ def _source_reconstruction_record(likelihood, package, theta, param_names, sourc
             if getattr(likelihood, "_fixed_source_bbox", None) is not None
             else ("subpixel" if int(likelihood.sim_obj.sim_config.nsub) > 1 else "native")
         ),
+        "producer_regularization_units": "pixel",
         "producer_evidence_logdet": evidence,
         "producer_evidence_block_size": getattr(likelihood, "evidence_block_size", None),
         "producer_evidence_slq": slq_settings,
@@ -413,6 +414,10 @@ def recover_source_reference(likelihood, package, medians, param_names, *, histo
             raise ValueError(
                 "Source reference uses a different seed sampling rule. Refit the producer stage."
             )
+    if record.get("producer_regularization_units") != "pixel":
+        raise ValueError(
+            "Source reference uses non-pixel regularization units. Refit the producer stage."
+        )
 
     if package.get("adapt_image") is not None:
         adapt_image_kwargs(package, expected_n=n, source_interpolation=interpolation)

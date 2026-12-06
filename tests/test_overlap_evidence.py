@@ -1485,4 +1485,21 @@ def test_overlap_invalid_scale_returns_nan_without_compaction_overflow(monkeypat
         assert bool(jnp.all(jnp.isnan(grad_iso)))
 
 
+@pytest.mark.unit
+def test_overlap_preserves_explicit_float32_under_x64_enabled():
+    """Explicit float32 inputs must stay float32 in overlap logdet even when x64 is enabled."""
+    with jax.experimental.enable_x64():
+        model = _build_chromatic_problem(
+            source_n=12, tile=3, size=15, mask_radius=0.35, nsub=1,
+            reg_type="first-order", interpolation="bilinear",
+            dynamic_mass=True, dynamic_lambda=True,
+            fixed_bbox=None, dtype=np.float32,
+        )
+        theta = jnp.asarray([0.02, 2.0], dtype=jnp.float32)
+        res = model.evaluate(theta)
+        assert bool(res.solver_info.converged)
+        assert res.log_evidence.dtype == jnp.float32
+        assert res.source_pixels.dtype == jnp.float32
+        assert np.isfinite(float(res.log_evidence))
+
 

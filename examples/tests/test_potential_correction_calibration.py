@@ -335,7 +335,9 @@ def test_small_calibration_exports_raw_fields_domains_and_candidate_status(
         "boundary_rtol": 0.1,
     }
     if mode is not None:
-        configuration.update(source_interpolation=mode, lambda_amplitudes=[1000.0])
+        configuration.update(
+            source_interpolation=mode, lambda_amplitudes=[1000.0], pcg_rtol=1e-12
+        )
     expected_mode = mode or "bilinear"
     baseline = json.loads((CONSUMER_FIXTURE / "baseline.json").read_text())
     observations = generate_mock_pair(MockConfig.from_dict(configuration["mock"]))

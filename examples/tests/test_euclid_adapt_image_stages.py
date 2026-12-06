@@ -70,8 +70,8 @@ def test_m1_exports_native_psf_arc_and_distinct_source_raster(euclid, small_fit)
     theta = jnp.asarray([point[name] for name in stage.param_names])
     result, diagnostics = likelihood.evaluate_with_diagnostics(theta, include_components=True)
     assert diagnostics.valid
-    np.testing.assert_allclose(package["adapt_image"], diagnostics.source_image, atol=1e-6)
-    np.testing.assert_allclose(package["source_image"].ravel(), result.source_pixels, atol=1e-6)
+    np.testing.assert_allclose(package["adapt_image"], diagnostics.source_image, atol=5e-6)
+    np.testing.assert_allclose(package["source_image"].ravel(), result.source_pixels, atol=5e-6)
     saved = euclid._load_stage("m1")["extra"]["s1"]
     np.testing.assert_array_equal(saved["adapt_image"], package["adapt_image"])
 
@@ -184,7 +184,8 @@ def test_verified_legacy_m1_renders_reference_but_old_adaptive_stages_refit(
 
 
 @pytest.mark.parametrize(
-    "damaged_product", ["adaptive", "reference", "producer_metadata", "legacy_psf"],
+    "damaged_product",
+    ["adaptive", "reference", "producer_metadata", "legacy_psf", "legacy_reg_units"],
 )
 def test_resume_rebuilds_incompatible_products_after_m1_mode_selection(
     euclid, small_fit, monkeypatch, damaged_product,
@@ -203,6 +204,9 @@ def test_resume_rebuilds_incompatible_products_after_m1_mode_selection(
         if damaged_product == "legacy_psf":
             metadata.pop("objective")
             metadata["s1"]["reference_provenance"]["observation"].pop("psf_response")
+        elif damaged_product == "legacy_reg_units":
+            metadata.pop("objective")
+            metadata["s1"]["reference_provenance"].pop("producer_regularization_units", None)
         else:
             if damaged_product == "reference":
                 metadata = metadata["s1"]

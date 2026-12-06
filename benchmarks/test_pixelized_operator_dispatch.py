@@ -59,7 +59,7 @@ def test_direct_curvature_dispatch_stays_close_to_outer_jit(joint, record_proper
         bbox = tuple(np.float64(value) for value in (-1.2, 1.2, -1.2, 1.2))
         noise = jnp.full(simulator.n_active, 0.08, dtype=jnp.float64)
         regularizer = FiniteDifferenceRegularization(n, "first-order")
-        reg_data = regularizer.make_reg_data(*bbox)
+        reg_data = regularizer.make_reg_data()
         mapping = simulator.precompute_operator_data(*bbox)
         if joint:
             operator, _, _ = simulator.build_joint_system(

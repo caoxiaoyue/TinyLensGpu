@@ -10,8 +10,8 @@
   "potential_spacing": 0.075,
   "log_bounds": [
     [
-      -11.512925464970229,
-      -4.605170185988091
+      4.864452997483307,
+      11.772208276465445
     ],
     [
       11.512925464970229,
@@ -37,11 +37,11 @@
   "affine_diagnostics": true,
   "fixed_strengths": {
     "subhalo": {
-      "lambda_source": 0.0006,
+      "lambda_source": 7776.0,
       "lambda_potential": 16000000.0
     },
     "control": {
-      "lambda_source": 0.0006,
+      "lambda_source": 7776.0,
       "lambda_potential": 100000000000.0
     }
   },

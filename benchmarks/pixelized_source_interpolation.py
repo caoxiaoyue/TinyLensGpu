@@ -54,7 +54,7 @@ def run(interpolation, repeats):
     device = jax.devices("cuda")[0]
     npix, n, nsub, dpix = 100, 100, 4, 0.05
     bbox = (-1.2, 1.2, -1.2, 1.2)
-    block_size, strength, rtol, max_iter = 10, 0.08, 1e-5, 400
+    block_size, strength, rtol, max_iter = 10, 136.125, 1e-5, 400
     axis = (np.arange(npix) - (npix - 1) / 2) * dpix
     x, y = np.meshgrid(axis, axis)
     radius = np.hypot(x, y)
@@ -110,7 +110,7 @@ def run(interpolation, repeats):
     factors, precondition_time = _measure(
         precondition, (noise, bounds, lambda_reg), repeats, device
     )
-    reg_data = regularizer.make_reg_data(*bounds)
+    reg_data = regularizer.make_reg_data()
     curvature = simulator.build_source_curvature_operator(
         noise, *bounds, lambda_reg, reg_data, op_data=mapping
     )

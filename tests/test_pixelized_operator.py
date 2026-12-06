@@ -3522,5 +3522,72 @@ def test_operator_float64_congruence_parity_with_dense_and_block_evidence(
             )
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("fixed_bbox", [(-0.3, 0.3, -0.3, 0.3), None], ids=["fixed", "dynamic"])
+def test_integer_uint16_noise_map_uses_floating_regularization_blocks(fixed_bbox):
+    """Integer/unsigned noise maps must not cast negative FD stencils to uint16."""
+    mock, _, phys, config = _make_test_data(psf=_delta_psf())
+    noise_u16 = jnp.ones((10, 10), dtype=jnp.uint16)
+    noise_f32 = jnp.ones((10, 10), dtype=jnp.float32)
+
+    kwargs = dict(
+        psf_kernel=_delta_psf(),
+        dpix=0.08,
+        phys_model=phys,
+        mask=config.mask,
+        fixed_source_bbox=fixed_bbox,
+        preconditioner_type="block",
+        evidence_logdet="block",
+    )
+    m_u16 = PixelizedImageProbModelOperator(mock, noise_u16, **kwargs)
+    m_f32 = PixelizedImageProbModelOperator(mock, noise_f32, **kwargs)
+
+    res_u16, diag_u16 = m_u16.evaluate_with_diagnostics(include_effective_dof=True)
+    res_f32, diag_f32 = m_f32.evaluate_with_diagnostics(include_effective_dof=True)
+    assert bool(res_u16.solver_info.converged) and diag_u16.valid and diag_u16.evidence_valid
+    assert float(res_u16.log_evidence) > -1e9
+    np.testing.assert_allclose(float(res_u16.log_evidence), float(res_f32.log_evidence), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(res_u16.source_pixels), np.asarray(res_f32.source_pixels), rtol=1e-5, atol=1e-5)
+
+    # Direct preconditioner build with uint16 noise_1d must also keep floating blocks.
+    chols, _ = m_u16.sim_obj.build_block_diag_preconditioner(
+        m_u16.noise_1d, *res_u16.source_bbox, jnp.asarray(1.0), m_u16.reg_builder, block_size=m_u16.block_size,
+    )
+    sample_chol = chols[0] if isinstance(chols, (list, tuple)) else chols
+    assert jnp.issubdtype(sample_chol.dtype, jnp.floating)
+    assert bool(jnp.all(jnp.isfinite(sample_chol)))
+
+
+@pytest.mark.unit
+def test_float32_observations_with_float64_bbox_keep_float64_prior_blocks():
+    """Explicit float64 source_bbox must promote cached and dynamic prior blocks to float64."""
+    with jax.experimental.enable_x64():
+        mock, noise, phys, config = _make_test_data(psf=_delta_psf())
+        image_f32 = jnp.asarray(mock, dtype=jnp.float32)
+        noise_f32 = jnp.asarray(noise, dtype=jnp.float32)
+        psf_f32 = jnp.asarray(_delta_psf(), dtype=jnp.float32)
+        bbox_f64 = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.3, 0.3, -0.3, 0.3))
+
+        model = PixelizedImageProbModelOperator(
+            image_f32,
+            noise_f32,
+            psf_f32,
+            0.08,
+            phys,
+            mask=config.mask,
+            fixed_source_bbox=bbox_f64,
+            preconditioner_type="block",
+            evidence_logdet="block",
+            block_size=5,
+        )
+        _, blocks, cached_logdet_h = model._prepared.regularization
+        sample_block = blocks[0] if isinstance(blocks, (list, tuple)) else blocks
+        assert sample_block.dtype == jnp.float64
+        assert cached_logdet_h.dtype == jnp.float64
+
+        expected_logdet = model.reg_builder.logdet_free(block_size=5, dtype=jnp.float64)
+        np.testing.assert_allclose(float(cached_logdet_h), float(expected_logdet), rtol=1e-13, atol=1e-13)
+
+
 if __name__ == "__main__":
     pytest.main()

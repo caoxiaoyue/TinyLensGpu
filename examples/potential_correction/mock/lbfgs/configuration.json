@@ -5,7 +5,7 @@
   "potential_spacing": 0.15,
   "source_regularization": "first-order",
   "strengths": {
-    "lambda_source": 0.001,
+    "lambda_source": 0.4,
     "lambda_potential": 10000.0,
     "lambda_amplitude": 10000.0
   },

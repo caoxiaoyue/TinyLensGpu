@@ -52,7 +52,7 @@ from examples.potential_correction.j0946._handoff import load_handoff
 
 HERE = Path(__file__).resolve().parent
 NAMES = ["lambda_s", "lambda4", "lambda0"]
-NUMERICAL_POLICY = "float32_data_with_prior_whitened_joint_QR_v2"
+NUMERICAL_POLICY = "float32_data_with_prior_whitened_joint_QR_pixel_reg_v3"
 
 
 def potential_factor(roughness, difference, l4, l0):
@@ -992,9 +992,15 @@ def main(argv=None):
         expected_source_interpolation=args.source_interpolation,
     )
     manifest_path = args.output / "manifest.json"
+    checkpoint = args.output / "checkpoint.h5"
     saved_manifest = (
         json.loads(manifest_path.read_text()) if manifest_path.exists() else None
     )
+    if checkpoint.exists() and saved_manifest is None:
+        raise RuntimeError(
+            "Existing checkpoint.h5 is missing manifest.json and cannot be verified; "
+            "use a new output directory."
+        )
     # The NPZ checksum does not cover JSON settings such as the mass model
     # and source regularization. Check the complete handoff before any solve.
     if saved_manifest is not None and saved_manifest.get("fixed_macro") != json_safe(
@@ -1051,6 +1057,7 @@ def main(argv=None):
         f_live=0.01,
         discard_exploration=True,
         numerical_policy=NUMERICAL_POLICY,
+        source_regularization_units="pixel",
         parameter_order=NAMES,
     )
     if saved_manifest is not None:

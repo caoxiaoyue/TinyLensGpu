@@ -75,11 +75,14 @@ def restore_adaptive_stage(output_dir, tag, cached, objective):
 
 
 def require_current_handoff_schema(output_dir):
-    """Keep completed historical exports available to fixed-scale consumers."""
+    """Reject archived or pre-pixel-unit M3 handoffs before continuing a macro run."""
     path = output_dir / "m3_handoff.json"
     if path.exists():
         record = json.loads(path.read_text())
-        if record.get("complete") and "objective" not in record:
+        units = record.get("source_regularization_units") or (
+            record.get("objective") or {}
+        ).get("regularization_units")
+        if record.get("complete") and ("objective" not in record or units != "pixel"):
             raise RuntimeError("This is an archived M3 handoff. Start a fresh run in a new output directory.")
 
 
@@ -180,6 +183,7 @@ def write_macro_handoff(
         dpix=objective["observation"]["dpix"],
         nsub=objective["observation"]["nsub"],
         source_regularization=source.regularization_type,
+        source_regularization_units="pixel",
         adaptive_reg_rho=diagnostics.adaptive_reg_rho,
         log_lambda_source=objective["fixed_strengths"]["log_lambda_reg"],
         lambda_source=diagnostics.lambda_reg,

@@ -468,6 +468,18 @@ def test_handoff_accepts_str_and_path_and_rejects_bad_archives(tmp_path):
     with pytest.raises(RuntimeError, match="Incomplete or changed"):
         load_handoff(changed)
 
+    for label, units in (("missing_units", None), ("angular_units", "angular")):
+        legacy = tmp_path / label
+        _handoff(legacy)
+        record = json.loads((legacy / "m3_handoff.json").read_text())
+        if units is None:
+            record.pop("source_regularization_units", None)
+        else:
+            record["source_regularization_units"] = units
+        (legacy / "m3_handoff.json").write_text(json.dumps(record))
+        with pytest.raises(RuntimeError, match="non-pixel source regularization units"):
+            load_handoff(legacy)
+
 
 def test_importing_lbfgs_does_not_import_pt():
     code = (

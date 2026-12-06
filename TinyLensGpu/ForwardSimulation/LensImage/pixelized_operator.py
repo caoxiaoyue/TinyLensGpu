@@ -1058,13 +1058,20 @@ class PixelizedLensOperator:
                 block_size,
                 noise_weights,
             )
+        matrices, masks = data_blocks
         if reg_blocks is None:
+            sample_data = matrices[0] if isinstance(matrices, (list, tuple)) else matrices
+            block_dtype = jnp.result_type(
+                jnp.float32,
+                noise_1d,
+                sample_data,
+                *((scale,) if scale is not None else ()),
+            )
             reg_blocks = reg_builder.block_matrices(
                 scale=scale,
                 block_size=block_size,
-                dtype=noise_1d.dtype,
+                dtype=block_dtype,
             )
-        matrices, masks = data_blocks
 
         def factor(data, regularization, mask):
             if inv_node_scale is not None:

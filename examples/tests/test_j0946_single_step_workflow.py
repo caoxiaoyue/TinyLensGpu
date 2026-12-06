@@ -63,6 +63,7 @@ def _handoff(path):
         nsub=1,
         source_n=2,
         source_regularization="first-order",
+        source_regularization_units="pixel",
         lambda_source=0.1,
         selected_sample_index=0,
     )
@@ -657,8 +658,15 @@ def test_plot_only_validates_handoff_before_overwriting_figures(
         } == before
 
 
+@pytest.mark.parametrize(
+    "legacy_policy",
+    [
+        "float32_data_with_float32_joint_fallback_and_prior_QR",
+        "float32_data_with_prior_whitened_joint_QR_v2",
+    ],
+)
 def test_resume_rejects_pre_qr_scores_before_dense_preparation(
-    driver, tmp_path, monkeypatch
+    driver, tmp_path, monkeypatch, legacy_policy
 ):
     path, output = tmp_path / "macro", tmp_path / "potential"
     _handoff(path)
@@ -667,9 +675,7 @@ def test_resume_rejects_pre_qr_scores_before_dense_preparation(
         json.dumps(
             dict(
                 fixed_macro=json.loads((path / "m3_handoff.json").read_text()),
-                settings=dict(
-                    numerical_policy="float32_data_with_float32_joint_fallback_and_prior_QR"
-                ),
+                settings=dict(numerical_policy=legacy_policy),
             )
         )
     )
@@ -686,6 +692,27 @@ def test_resume_rejects_pre_qr_scores_before_dense_preparation(
         ["pt.py", "--macro-dir", str(path), "--output", str(output), "--resume"],
     )
     with pytest.raises(RuntimeError, match="numerical policy differs"):
+        driver.main()
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == before
+
+
+def test_resume_rejects_orphan_checkpoint_without_manifest(driver, tmp_path, monkeypatch):
+    path, output = tmp_path / "macro", tmp_path / "potential"
+    _handoff(path)
+    output.mkdir()
+    (output / "checkpoint.h5").write_bytes(b"orphan-sampler-state")
+    before = {p.name: p.read_bytes() for p in output.iterdir()}
+
+    def unexpected_preparation(*args, **kwargs):
+        pytest.fail("Orphan checkpoint must be rejected before dense preparation")
+
+    monkeypatch.setattr(driver, "DenseEvidence", unexpected_preparation)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pt.py", "--macro-dir", str(path), "--output", str(output), "--resume"],
+    )
+    with pytest.raises(RuntimeError, match="missing manifest.json"):
         driver.main()
     assert {p.name: p.read_bytes() for p in output.iterdir()} == before
 

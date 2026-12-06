@@ -558,17 +558,17 @@ class OverlapLogdet:
         return_status: bool = False,
     ):
         inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
-        diag_r = self._builder.diag_R(scale=None)
         dtype = jnp.result_type(
+            jnp.float32,
             strength,
-            diag_r,
             mapping.weights,
             self._noise,
             self._simulator.psf_kernel,
             *((inv_scale,) if inv_scale is not None else ()),
         )
+        diag_r = self._builder.diag_R(scale=None, dtype=dtype)
         strength_d = jnp.asarray(strength, dtype=dtype)
-        diagonal = strength_d * diag_r.astype(dtype)
+        diagonal = strength_d * diag_r
         uniform_reg = RegData()
         raw_bands = self._builder.scaled_off_diagonal_bands(uniform_reg, strength_d)
         bands = tuple((offset, band.astype(dtype)) for offset, band in raw_bands)

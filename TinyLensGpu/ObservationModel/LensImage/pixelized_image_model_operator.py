@@ -558,13 +558,13 @@ class PixelizedImageProbModelOperator(ck.Module):
                 base_reg_data = self._regularization_data(scale=None)
                 blocks = (
                     self.reg_builder.block_matrices(
-                        scale=None, block_size=self.block_size, dtype=self.noise_1d.dtype,
+                        scale=None, block_size=self.block_size, dtype=self._reg_dtype(bbox=bbox),
                     )
                     if self._needs_blocks
                     else None
                 )
                 if evidence_logdet == "block":
-                    cached_logdet_h = self._regularization_logdet(None, blocks)
+                    cached_logdet_h = self._regularization_logdet(None, blocks, bbox=bbox)
                 else:
                     cached_logdet_h = None
                 regularization = (base_reg_data, blocks, cached_logdet_h)
@@ -1149,21 +1149,32 @@ class PixelizedImageProbModelOperator(ck.Module):
     # Log evidence
     # ------------------------------------------------------------------
 
-    def _build_regularization(self, scale):
+    def _reg_dtype(self, scale=None, bbox=None):
+        """Floating dtype for regularization blocks matching solver inputs."""
+        return jnp.result_type(
+            jnp.float32,
+            self.image_data,
+            self.noise_1d,
+            self.sim_obj.psf_kernel,
+            *((scale,) if scale is not None else ()),
+            *(bbox if bbox is not None else ()),
+        )
+
+    def _build_regularization(self, scale, bbox=None):
         reg_data = self._regularization_data(scale=scale)
         reg_blocks = (
             self.reg_builder.block_matrices(
-                scale=scale, block_size=self.block_size, dtype=self.noise_1d.dtype,
+                scale=scale, block_size=self.block_size, dtype=self._reg_dtype(scale, bbox=bbox),
             )
             if self._needs_blocks
             else None
         )
         return reg_data, reg_blocks
 
-    def _regularization_logdet(self, scale, blocks):
+    def _regularization_logdet(self, scale, blocks, bbox=None):
         if self.reg_type == "zero-order":
             return self.reg_builder.logdet_free(
-                scale=scale, block_size=self.block_size, dtype=self.noise_1d.dtype,
+                scale=scale, block_size=self.block_size, dtype=self._reg_dtype(scale, bbox=bbox),
             )
         return self.reg_builder.logdet_blocks(blocks)
 
@@ -1262,7 +1273,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             _, reg_blocks, logdet_h = self._prepared.regularization
             reg_data = RegData(scale, inv_scale)
         else:
-            _, reg_blocks = self._build_regularization(None)
+            _, reg_blocks = self._build_regularization(None, bbox=bbox)
             reg_data = RegData(scale, inv_scale)
 
         if self._needs_lumped_diag and d_lfull is None:
@@ -1453,7 +1464,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     else:
                         logdet_p = self.sim_obj.logdet_block_diag(block_chols)
                     if logdet_h is None:
-                        logdet_h = self._regularization_logdet(None, reg_blocks)
+                        logdet_h = self._regularization_logdet(None, reg_blocks, bbox=bbox)
                     log_evidence = (
                         log_evidence - 0.5 * logdet_p
                         + 0.5 * n_source * log_lambda + 0.5 * logdet_h
@@ -1603,7 +1614,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 reg_blocks = details.reg_blocks
                 if block_chols is None or reg_blocks is None:
                     reg_blocks = self.reg_builder.block_matrices(
-                        scale=None, block_size=self.block_size, dtype=self.noise_1d.dtype,
+                        scale=None, block_size=self.block_size, dtype=self._reg_dtype(bbox=details.bbox),
                     )
                     inv_scale, _ = safe_inv_scale(details.scale)
                     block_chols, _ = self.sim_obj.build_block_diag_preconditioner(
