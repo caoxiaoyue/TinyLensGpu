@@ -166,7 +166,7 @@ class _DenseLBFGSBackend:
         def source_prior():
             return _dense_response_columns(
                 lambda source: problem.source_regularizer.matvec_free(
-                    source, *problem.renderer.source_bbox, scale=problem.source_scale
+                    source, scale=problem.source_scale
                 ),
                 problem.n_source,
                 problem.dtype,
@@ -387,7 +387,7 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
         source_penalty = strengths[0] * jnp.vdot(
             source,
             self.source_regularizer.matvec_free(
-                source, *self.renderer.source_bbox, scale=self.source_scale
+                source, scale=self.source_scale
             ),
         )
         fourth = self.potential_regularizer.forward(potential)

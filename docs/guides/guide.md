@@ -337,12 +337,12 @@ Run the complete example from its own directory so its relative data paths resol
     migrate an adaptive fit.
 
   - Both the dense and operator backends support the three finite-difference
-    regularization types (`"zero-order"`, `"first-order"`, `"second-order"`).
-    `PixelizedSourceModel(regularization_units="angular")` uses the physical
-    node spacing by default. Choose `regularization_units="pixel"` to use
-    unit node spacing in the precision and evidence, including on an inferred
-    grid. The imaging operator uses the physical box for interpolation.
-    Calibrate `log_lambda_reg` in the selected units.
+    regularization types (`"zero-order"`, `"first-order"`, `"second-order"`)
+    using unit pixel spacing on the source grid, independent of the source-box
+    angular width. The imaging operator still uses the physical source box for
+    ray interpolation. When `log_lambda_reg` is supplied as a scalar,
+    `PixelizedSourceModel` wraps it with a default uniform prior over
+    `[log(1e-3), log(1e4)]` in pixel units.
     A standalone Gaussian-process regularization utility remains available for
     direct use outside the pixelized-source model backends:
 
@@ -357,10 +357,8 @@ Run the complete example from its own directory so its relative data paths resol
   - Both backends support `source_bbox_padding` and
     `source_bbox_outlier_frac` for inferred source-plane bboxes; the settings
     are ignored when `fixed_source_bbox` is supplied.
-    `differentiate_source_bbox=True` includes the inferred bounds and grid
-    spacing in the gradient. The default treats the inferred bounds as
-    constants during autodiff while recomputing them for each forward
-    evaluation. Set the option when constructing the model, before JIT.
+    Inferred source-plane bounds remain differentiable with respect to the
+    lens-mass parameters during reverse-mode autodiff.
   - Use `TinyLensGpu.utils.build_lensed_arc_mask` to generate a safeguarded,
     physics-guided boolean lensed-arc mask (`True` = excluded, `False` = kept,
     satisfying `(~mask) <= (~fit_mask)`) for `source_seed_mask` and
@@ -451,13 +449,14 @@ Run the complete example from its own directory so its relative data paths resol
   - With a **fixed source bbox**, the operator backend's `pcg` and `pnpg`
     solvers also support first-order
     reverse-mode gradients of source/lens-light reconstructions and evidence.
-    With an **inferred source bbox**, set `differentiate_source_bbox=True` for
-    first-order reverse-mode gradients of evidence. This path is verified for
-    dense Cholesky and operator PCG with SLQ, using uniform first-order source
-    regularization. Bounds defined by extrema and bilinear grid interpolation
-    give piecewise derivatives. Check ray coverage over the intended mass
-    range and use finite differences within a smooth region to verify the
-    gradient on a new model.
+    With an **inferred source bbox**, first-order reverse-mode evidence
+    gradients flow through the inferred bounds automatically for dense
+    Cholesky and operator PCG (`slq`, `overlap`, `block`) across all
+    finite-difference orders, uniform or adaptive regularization, and
+    `bilinear` or `cubic_hermite` interpolation. Bounds defined by extrema and
+    bilinear grid interpolation give piecewise derivatives. Check ray coverage
+    over the intended mass range and use finite differences within a smooth
+    region to verify the gradient on a new model.
     Pass the parameter vector through the model's public interface:
 
     ```python
@@ -504,9 +503,8 @@ Run the complete example from its own directory so its relative data paths resol
     established for the large example.
     The complete Hermite Overlap score converged from three bounded L-BFGS-B
     starts in the qualified Float64 Euclid mock. [Optimizer qualification](../validation/adaptive-image-overlap-m3-optimizer.md)
-  - For a local, single-start fit, pass the model directly to `LBFGSBOptimizer`.
-    With an inferred source bbox, construct the model with
-    `differentiate_source_bbox=True` before starting the fit.
+  - For a local, single-start fit, pass the model directly to `LBFGSBOptimizer`
+    (works with both fixed and inferred dynamic source bboxes).
     The optimizer maximizes the model's score in physical parameter space
     within `ParamU.limits` and any tighter `bounds` supplied to `run`.
 

@@ -163,8 +163,8 @@ import caskade as ck
 
 
 STAGE_ORDER = ("a", "b", "c", "d", "f")
-C_LOG_LAMBDA_BOUNDS = (float(np.log(1e-3)), float(np.log(1e3)))
-F_LOG_LAMBDA_BOUNDS = (float(np.log(1e-5)), float(np.log(1e2)))
+C_LOG_LAMBDA_BOUNDS = (float(np.log(1e-3)), float(np.log(1e4)))
+F_LOG_LAMBDA_BOUNDS = (float(np.log(1e-3)), float(np.log(1e4)))
 
 
 @dataclass(frozen=True)
@@ -1820,7 +1820,7 @@ def run_stage_f(
         )) if cfg.co_center else None,
         position_likelihood=pos_like_f,
         source_grid_mode="dynamic",
-        regularization_units=pix_src.regularization_units,
+        regularization_units="pixel",
         source_bbox=[float(bound) for bound in result_f.source_bbox],
         lens_amplitudes=np.asarray(result_f.lens_amplitudes, dtype=np.float64).tolist(),
         position_penalty=pos_penalty,

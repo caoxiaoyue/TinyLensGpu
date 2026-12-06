@@ -546,20 +546,19 @@ def test_reg_matvec_matches_matvec_free_across_orders_and_adaptation(reg_type, a
             fixed_source_bbox=bbox,
             **adapt_kw,
         )
-        base_reg = model._prepared.regularization[0]
         scale = model._get_reg_scale()
         from TinyLensGpu.utils.inversion.regularization import RegData
 
-        reg_data = RegData(scale, base_reg.scale_factor, None if scale is None else 1.0 / scale)
+        reg_data = RegData(scale, None if scale is None else 1.0 / scale)
         rng = np.random.default_rng(17)
         s = jnp.asarray(rng.standard_normal(49), dtype=jnp.float64)
         actual = model._reg_matvec(s, reg_data)
-        expected = model.reg_builder.matvec_free(s, *bbox, scale=scale)
+        expected = model.reg_builder.matvec_free(s, scale=scale)
         np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-12, atol=1e-12)
         if scale is not None:
             z = scale * s
             actual_u = model._uniform_reg_matvec(z, reg_data)
-            expected_u = model.reg_builder.matvec_free(z, *bbox, scale=None)
+            expected_u = model.reg_builder.matvec_free(z, scale=None)
             np.testing.assert_allclose(np.asarray(actual_u), np.asarray(expected_u), rtol=1e-12, atol=1e-12)
 
 

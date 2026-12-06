@@ -31,8 +31,11 @@ def test_construction_wraps_log_lambda_reg_as_paramu():
     assert model.n == 40
     assert isinstance(model.log_lambda_reg, ParamU)
     assert model.log_lambda_reg.prior_type == "uniform"
-    assert list(model.log_lambda_reg.prior_settings) == [jnp.log(1e-4), jnp.log(1e4)]
+    assert list(model.log_lambda_reg.prior_settings) == [jnp.log(1e-3), jnp.log(1e4)]
     assert model.adaptive_reg_rho == 0.0
+    assert not hasattr(model, "regularization_units")
+    with pytest.raises(TypeError):
+        PixelizedSourceModel(n=40, regularization_units="angular")
 
 
 @pytest.mark.unit

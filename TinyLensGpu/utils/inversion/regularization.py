@@ -1,6 +1,6 @@
 r"""Regularization builders and helpers for pixelized source inversion.
 
-Provides the symmetric-boundary finite-difference base precision
+Provides the unit-spacing symmetric-boundary finite-difference base precision
 :math:`Q_{0,\mathrm{sym}}` and diagonal amplitude-factor congruence
 :math:`R = D\, Q_{0,\mathrm{sym}}\, D` across dense, matrix-free, block, band,
 and square-root factor APIs, plus normalized source-template envelope maps
@@ -27,8 +27,6 @@ VALID_REGULARIZATION_TYPES: frozenset[str] = frozenset({
     "zero-order", "first-order", "second-order",
 })
 """All supported regularization type names."""
-
-VALID_REGULARIZATION_UNITS: frozenset[str] = frozenset({"angular", "pixel"})
 
 VALID_ADAPTIVE_REG_ENVELOPES: frozenset[str] = frozenset({"asinh", "pow1"})
 """Supported adaptive regularization envelope names."""
@@ -178,17 +176,25 @@ class RegData(NamedTuple):
     """Compact finite-difference regularisation data for matrix-free matvec / logdet.
 
     Stores the per-pixel amplitude factor ``scale = d_i`` (``None`` for
-    uniform priors), scalar spacing factor ``scale_factor``, and optional
-    precomputed inverse amplitude factor ``inv_scale = w_i = 1 / d_i``.
+    uniform priors) and optional precomputed inverse amplitude factor
+    ``inv_scale = w_i = 1 / d_i``.
     """
 
-    scale: "jax.Array | None"
-    scale_factor: "jax.Array"
+    scale: "jax.Array | None" = None
     inv_scale: "jax.Array | None" = None
 
 
+def _resolve_dtype(scale: "jax.Array | None", dtype) -> jnp.dtype:
+    """Resolve output dtype, respecting x64 when both ``scale`` and ``dtype`` are omitted."""
+    if dtype is not None:
+        return jnp.dtype(dtype)
+    if scale is not None:
+        return jnp.result_type(jnp.float32, scale)
+    return jnp.asarray(0.0).dtype
+
+
 class FiniteDifferenceRegularization:
-    """Build symmetric-boundary finite-difference congruence regularizers.
+    """Build unit-spacing symmetric-boundary finite-difference congruence regularizers.
 
     Parameters
     ----------
@@ -197,9 +203,6 @@ class FiniteDifferenceRegularization:
     regularization_type : str
         Regularization family: ``"zero-order"``, ``"first-order"``, or
         ``"second-order"``.
-    regularization_units : str, optional
-        ``"angular"`` (default) uses source-plane spacing for finite
-        differences. ``"pixel"`` uses unit spacing on the node grid.
     """
 
     _VALID_TYPES = VALID_REGULARIZATION_TYPES
@@ -208,8 +211,6 @@ class FiniteDifferenceRegularization:
         self,
         n: int,
         regularization_type: str,
-        *,
-        regularization_units: str = "angular",
     ) -> None:
         self.n = int(n)
         if self.n < 2:
@@ -220,9 +221,6 @@ class FiniteDifferenceRegularization:
 
         if self.regularization_type not in self._VALID_TYPES:
             raise ValueError(f"Unsupported regularization_type: {regularization_type!r}.")
-        if regularization_units not in VALID_REGULARIZATION_UNITS:
-            raise ValueError(f"Unsupported regularization_units: {regularization_units!r}.")
-        self.regularization_units = regularization_units
 
         self._l1d_f64 = make_1d_reg_factor_f64(self.n, self.regularization_type)
         self._t1d_f64 = self._l1d_f64.T @ self._l1d_f64
@@ -293,55 +291,45 @@ class FiniteDifferenceRegularization:
         return scale.reshape(self.n, self.n)
 
     def matrix(
-        self, xmin, xmax, ymin, ymax, *, scale: "jax.Array | None" = None, dtype=None,
+        self, *, scale: "jax.Array | None" = None, dtype=None,
     ) -> "jax.Array":
-        """Return the precision matrix ``scale_factor * D * Q0_sym * D``."""
+        """Return the unit-spacing precision matrix ``D * Q0_sym * D``."""
         scale = self._check_scale(scale)
-        if dtype is None:
-            dtype = jnp.result_type(
-                xmin, xmax, ymin, ymax, jnp.float32,
-                *((scale,) if scale is not None else ()),
-            )
-        else:
-            dtype = jnp.dtype(dtype)
+        dtype = _resolve_dtype(scale, dtype)
         if self.regularization_type == "zero-order":
             if scale is None:
                 return jnp.eye(self.n_pixels, dtype=dtype)
             d = scale.astype(dtype)
             return jnp.diag(d * d)
 
-        scale_factor = jnp.asarray(self._spacing_factor(xmin, xmax), dtype=dtype)
         q0 = jnp.asarray(self._unit_q0_np(), dtype=dtype)
         if scale is not None:
             d = scale.astype(dtype)
             q0 = d[:, None] * q0 * d[None, :]
-        R = scale_factor * q0
-        return 0.5 * (R + R.T)
+        return 0.5 * (q0 + q0.T)
 
     # ------------------------------------------------------------------
     # Matrix-free path  (used by operator / PCG backend)
     # ------------------------------------------------------------------
 
     def matvec_free(
-        self, s: "jax.Array", xmin: float, xmax: float, ymin: float, ymax: float,
+        self, s: "jax.Array",
         *, scale: "jax.Array | None" = None,
     ) -> "jax.Array":
-        """Matrix-free ``R @ s`` with ``R = scale_factor * D * Q0_sym * D``."""
+        """Matrix-free ``R @ s`` with ``R = D * Q0_sym * D``."""
         scale = self._check_scale(scale)
-        scale_factor = self._get_scale(xmin, xmax, ymin, ymax)
         scale_2d = self._scale_to_2d(scale)
         return reg_matvec_2d(
             s.reshape(self.n, self.n),
             self.regularization_type,
             scale_2d,
-            scale_factor,
         ).ravel()
 
     def apply_factor_free(self, columns: "jax.Array", reg_data: RegData) -> "jax.Array":
-        """Apply a rectangular square root ``F`` satisfying ``F^T F == sf * R``."""
+        """Apply a rectangular square root ``F`` satisfying ``F^T F == R``."""
         scale = reg_data.scale
         dtype = jnp.result_type(
-            columns, reg_data.scale_factor,
+            columns,
             *((scale,) if scale is not None else ()),
         )
         cols = columns.astype(dtype)
@@ -377,20 +365,19 @@ class FiniteDifferenceRegularization:
             row_list.extend((dy_bot, values[-1:, :, :]))
             rows = tuple(row_list)
 
-        factors = jnp.concatenate([row.reshape(-1, k) for row in rows], axis=0)
-        return jnp.sqrt(reg_data.scale_factor.astype(dtype)) * factors
+        return jnp.concatenate([row.reshape(-1, k) for row in rows], axis=0)
 
-    def block_matrices(self, xmin, xmax, ymin, ymax, *, scale=None, block_size=10):
+    def block_matrices(self, *, scale=None, block_size=10, dtype=None):
         """Return regularization principal blocks without forming the full R."""
         scale = self._check_scale(scale)
 
         def build(x, xe, y, ye, _):
             if self.n % block_size == 0:
                 return self.block_diag_R_vec(
-                    x, xe, y, ye, xmin, xmax, ymin, ymax,
-                    scale=scale, block_size=block_size,
+                    x, xe, y, ye,
+                    scale=scale, block_size=block_size, dtype=dtype,
                 )
-            return self.block_diag_R(x, xe, y, ye, xmin, xmax, ymin, ymax, scale=scale)
+            return self.block_diag_R(x, xe, y, ye, scale=scale, dtype=dtype)
 
         return map_source_blocks(self.n, block_size, build)[0]
 
@@ -419,135 +406,113 @@ class FiniteDifferenceRegularization:
 
         return jax.lax.scan(body, jnp.zeros((), dtype=blocks.dtype), blocks)[0]
 
-    def _logdet_block_diag(self, xmin, xmax, ymin, ymax, scale, block_size):
+    def _logdet_block_diag(self, scale, block_size, dtype=None):
         return self.logdet_blocks(self.block_matrices(
-            xmin, xmax, ymin, ymax, scale=scale, block_size=block_size,
+            scale=scale, block_size=block_size, dtype=dtype,
         ))
 
     def logdet_free(
-        self, xmin: float, xmax: float, ymin: float, ymax: float,
+        self,
         *, scale: "jax.Array | None" = None, block_size: int = 10,
-        exact: bool = False,
+        exact: bool = False, dtype=None,
     ) -> "jax.Array":
-        """Log-determinant of ``scale_factor * R`` (exact or block-diagonal)."""
+        """Log-determinant of ``R`` (exact or block-diagonal)."""
         scale = self._check_scale(scale)
-        sf = self._get_scale(xmin, xmax, ymin, ymax)
-        dtype = jnp.result_type(sf, *((scale,) if scale is not None else ()))
+        resolved_dtype = _resolve_dtype(scale, dtype)
         if self.regularization_type == "zero-order":
-            logdet_r = jnp.zeros((), dtype=dtype)
+            logdet_r = jnp.zeros((), dtype=resolved_dtype)
             if scale is not None:
-                logdet_r = logdet_r + 2.0 * jnp.sum(jnp.log(scale.astype(dtype)))
+                logdet_r = logdet_r + 2.0 * jnp.sum(jnp.log(scale.astype(resolved_dtype)))
             return logdet_r
         if exact:
-            logdet_r = (
-                jnp.asarray(self._unit_logdet(), dtype=dtype)
-                + self.n_pixels * jnp.log(sf.astype(dtype))
-            )
+            logdet_r = jnp.asarray(self._unit_logdet(), dtype=resolved_dtype)
             if scale is not None:
-                logdet_r = logdet_r + 2.0 * jnp.sum(jnp.log(scale.astype(dtype)))
+                logdet_r = logdet_r + 2.0 * jnp.sum(jnp.log(scale.astype(resolved_dtype)))
             return logdet_r
-        return self._logdet_block_diag(xmin, xmax, ymin, ymax, scale, block_size)
+        return self._logdet_block_diag(scale, block_size, dtype=resolved_dtype)
 
     def to_dense_free(
-        self, xmin: float, xmax: float, ymin: float, ymax: float,
-        *, scale: "jax.Array | None" = None,
+        self,
+        *, scale: "jax.Array | None" = None, dtype=None,
     ) -> "jax.Array":
         """Materialise the dense ``(N_s, N_s)`` congruence regularisation matrix."""
-        return self.matrix(xmin, xmax, ymin, ymax, scale=scale)
+        return self.matrix(scale=scale, dtype=dtype)
 
     # ------------------------------------------------------------------
     # Block-diagonal R  (Kronecker-sliced from 1D T = L^T L)
     # ------------------------------------------------------------------
 
-    def _spacing_factor(self, xmin, xmax):
-        """Use the same spacing convention in dense and compact precision."""
-        reg_type = self.regularization_type
-        if getattr(self, "regularization_units", "angular") == "pixel" or reg_type == "zero-order":
-            return 1.0
-        exponent = 2 if reg_type == "first-order" else 4
-        return ((self.n - 1) / (xmax - xmin)) ** exponent
-
-    def _get_scale(self, xmin: float, xmax: float, ymin: float, ymax: float) -> "jax.Array":
-        """Return the spacing factor as a typed scalar for the operator paths."""
-        dtype = jnp.result_type(xmin, xmax, ymin, ymax, jnp.float32)
-        return jnp.asarray(self._spacing_factor(xmin, xmax), dtype=dtype)
-
     def block_diag_R(
         self,
         x_start: int, x_end: int,
         y_start: int, y_end: int,
-        xmin: float, xmax: float, ymin: float, ymax: float,
         *, scale: "jax.Array | None" = None,
+        dtype=None,
     ) -> "jax.Array":
         """Exact principal submatrix ``R[bf, bf]`` for one grid block."""
         scale = self._check_scale(scale)
-        scale_factor = self._get_scale(xmin, xmax, ymin, ymax)
-        dtype = jnp.result_type(scale_factor, *((scale,) if scale is not None else ()))
+        resolved_dtype = _resolve_dtype(scale, dtype)
         scale_2d = self._scale_to_2d(scale)
         nx = x_end - x_start
         ny = y_end - y_start
 
         if self.regularization_type == "zero-order":
             if scale_2d is None:
-                return jnp.eye(nx * ny, dtype=dtype)
-            d_blk = scale_2d[y_start:y_end, x_start:x_end].ravel().astype(dtype)
+                return jnp.eye(nx * ny, dtype=resolved_dtype)
+            d_blk = scale_2d[y_start:y_end, x_start:x_end].ravel().astype(resolved_dtype)
             return jnp.diag(d_blk * d_blk)
 
-        tx = jnp.asarray(self._t1d_f64[x_start:x_end, x_start:x_end], dtype=dtype)
-        ty = jnp.asarray(self._t1d_f64[y_start:y_end, y_start:y_end], dtype=dtype)
-        Q0_blk = jnp.kron(jnp.eye(ny, dtype=dtype), tx) + jnp.kron(ty, jnp.eye(nx, dtype=dtype))
+        tx = jnp.asarray(self._t1d_f64[x_start:x_end, x_start:x_end], dtype=resolved_dtype)
+        ty = jnp.asarray(self._t1d_f64[y_start:y_end, y_start:y_end], dtype=resolved_dtype)
+        Q0_blk = jnp.kron(jnp.eye(ny, dtype=resolved_dtype), tx) + jnp.kron(ty, jnp.eye(nx, dtype=resolved_dtype))
         if scale_2d is not None:
-            d_blk = scale_2d[y_start:y_end, x_start:x_end].ravel().astype(dtype)
+            d_blk = scale_2d[y_start:y_end, x_start:x_end].ravel().astype(resolved_dtype)
             Q0_blk = d_blk[:, None] * Q0_blk * d_blk[None, :]
-        R = scale_factor.astype(dtype) * Q0_blk
-        return 0.5 * (R + R.T)
+        return 0.5 * (Q0_blk + Q0_blk.T)
 
     def block_diag_R_vec(
         self,
         x_start: "jax.Array", x_end: "jax.Array",
         y_start: "jax.Array", y_end: "jax.Array",
-        xmin: float, xmax: float, ymin: float, ymax: float,
         *, scale: "jax.Array | None" = None, block_size: int = 10,
+        dtype=None,
     ) -> "jax.Array":
         """Vectorized :meth:`block_diag_R` for ``lax.scan`` bodies."""
+        del x_end, y_end
         scale = self._check_scale(scale)
-        scale_factor = self._get_scale(xmin, xmax, ymin, ymax)
-        dtype = jnp.result_type(scale_factor, *((scale,) if scale is not None else ()))
+        resolved_dtype = _resolve_dtype(scale, dtype)
         scale_2d = self._scale_to_2d(scale)
 
         if self.regularization_type == "zero-order":
             if scale_2d is None:
-                return jnp.eye(block_size * block_size, dtype=dtype)
+                return jnp.eye(block_size * block_size, dtype=resolved_dtype)
             d_blk = jax.lax.dynamic_slice(
                 scale_2d, (y_start, x_start), (block_size, block_size),
-            ).ravel().astype(dtype)
+            ).ravel().astype(resolved_dtype)
             return jnp.diag(d_blk * d_blk)
 
-        t_jax = jnp.asarray(self._t1d_f64, dtype=dtype)
+        t_jax = jnp.asarray(self._t1d_f64, dtype=resolved_dtype)
         tx = jax.lax.dynamic_slice(t_jax, (x_start, x_start), (block_size, block_size))
         ty = jax.lax.dynamic_slice(t_jax, (y_start, y_start), (block_size, block_size))
-        eye_bs = jnp.eye(block_size, dtype=dtype)
+        eye_bs = jnp.eye(block_size, dtype=resolved_dtype)
         Q0_blk = jnp.kron(eye_bs, tx) + jnp.kron(ty, eye_bs)
         if scale_2d is not None:
             d_blk = jax.lax.dynamic_slice(
                 scale_2d, (y_start, x_start), (block_size, block_size),
-            ).ravel().astype(dtype)
+            ).ravel().astype(resolved_dtype)
             Q0_blk = d_blk[:, None] * Q0_blk * d_blk[None, :]
-        R = scale_factor.astype(dtype) * Q0_blk
-        return 0.5 * (R + R.T)
+        return 0.5 * (Q0_blk + Q0_blk.T)
 
     def diag_R(
         self,
-        xmin: float, xmax: float, ymin: float, ymax: float,
-        *, scale: "jax.Array | None" = None,
+        *, scale: "jax.Array | None" = None, dtype=None,
     ) -> "jax.Array":
-        """Return the exact diagonal of ``scale_factor * R`` in ``O(Ns)``."""
+        """Return the exact diagonal of ``R`` in ``O(Ns)``."""
         scale = self._check_scale(scale)
-        sf = self._get_scale(xmin, xmax, ymin, ymax)
-        dtype = jnp.result_type(sf, *((scale,) if scale is not None else ()))
+        resolved_dtype = _resolve_dtype(scale, dtype)
         scale_2d = self._scale_to_2d(scale)
         return reg_diag_2d(
-            self.n, self.regularization_type, scale_2d, sf.astype(dtype), dtype=dtype,
+            self.n, self.regularization_type, scale_2d, dtype=resolved_dtype,
         ).ravel()
 
     def scaled_off_diagonal_bands(
@@ -560,7 +525,7 @@ class FiniteDifferenceRegularization:
 
         n = self.n
         scale_2d = self._scale_to_2d(reg_data.scale)
-        factor = strength * reg_data.scale_factor
+        factor = jnp.asarray(strength)
         dtype = factor.dtype
         t1 = jnp.asarray(np.diag(self._t1d_f64, k=1), dtype=dtype)
         x1_mat = jnp.broadcast_to(t1[None, :], (n, n - 1))
@@ -594,21 +559,18 @@ class FiniteDifferenceRegularization:
 
     def make_reg_data(
         self,
-        xmin: float, xmax: float, ymin: float, ymax: float,
         *, scale: "jax.Array | None" = None,
     ) -> RegData:
         """Return a compact :class:`RegData` tuple for the operator backend."""
         scale = self._check_scale(scale)
-        scl = self._get_scale(xmin, xmax, ymin, ymax)
         inv_scale = None if scale is None else (1.0 / scale)
-        return RegData(scale=scale, scale_factor=scl, inv_scale=inv_scale)
+        return RegData(scale=scale, inv_scale=inv_scale)
 
 
 __all__ = [
     "FiniteDifferenceRegularization",
     "RegData",
     "VALID_REGULARIZATION_TYPES",
-    "VALID_REGULARIZATION_UNITS",
     "VALID_ADAPTIVE_REG_ENVELOPES",
     "validate_adaptive_reg_envelope",
 ]

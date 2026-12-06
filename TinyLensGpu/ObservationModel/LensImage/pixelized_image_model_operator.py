@@ -186,11 +186,9 @@ class PixelizedImageProbModelOperator(ck.Module):
     Dynamic parameter values and solver controls are not cached. ``evaluate``
     returns evidence and reconstruction from the same solve.
 
-    With ``fixed_source_bbox``, PCG and PNPG support first-order reverse-mode
-    derivatives of reconstructions and evidence via implicit differentiation.
-    With an inferred bbox, ``differentiate_source_bbox=True`` supports
-    first-order reverse-mode evidence gradients for PCG with SLQ and uniform
-    first-order source regularization.
+    PCG and PNPG support first-order reverse-mode derivatives of
+    reconstructions and evidence via implicit differentiation for both
+    ``fixed_source_bbox`` and inferred dynamic source bboxes.
     PNPG requires a locally stable active set. Failed solves or invalid
     active sets yield NaN gradients. A failed primary solve returns zero
     reconstruction arrays, and an evidence failure retains any valid primary
@@ -284,9 +282,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         Fraction of ray-traced source-plane points trimmed from each tail
         during bbox inference when ``fixed_source_bbox`` is not supplied
         (default: 0.0 — use absolute min/max).
-    differentiate_source_bbox : bool, optional
-        Include derivatives through the inferred source bbox (default: False).
-        Applies when ``fixed_source_bbox`` is omitted.
     source_support_mask : array_like, optional
         Boolean mask restricting which image-plane pixels may receive pre-PSF
         pixelized source brightness. ``True`` pixels are explicitly zeroed in
@@ -334,7 +329,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         initial_source: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
-        differentiate_source_bbox: bool = False,
         evidence_logdet: str = "slq",
         evidence_block_size: int = 10,
         preconditioner_type: str = "gmg",
@@ -404,7 +398,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             source_support_mask=source_support_mask,
         )
         self.sim_obj = PixelizedLensOperator(
-            self.phys_model, sim_config, detach_bbox=not differentiate_source_bbox,
+            self.phys_model, sim_config,
         )
         self.n_lens_light = self.sim_obj.n_lens_light
         self.has_lens_light = self.sim_obj.has_lens_light
@@ -425,7 +419,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.reg_builder = FiniteDifferenceRegularization(
             source_n,
             self.reg_type,
-            regularization_units=getattr(self.source_model, "regularization_units", "angular"),
         )
         self._fixed_source_bbox = self._validate_fixed_source_bbox(fixed_source_bbox)
         self._initial_linear = None
@@ -562,16 +555,16 @@ class PixelizedImageProbModelOperator(ck.Module):
                 )
             rho = self.source_model.adaptive_reg_rho
             if bbox is not None:
-                base_reg_data = self._regularization_data(*bbox, scale=None)
+                base_reg_data = self._regularization_data(scale=None)
                 blocks = (
                     self.reg_builder.block_matrices(
-                        *bbox, scale=None, block_size=self.block_size
+                        scale=None, block_size=self.block_size, dtype=self.noise_1d.dtype,
                     )
                     if self._needs_blocks
                     else None
                 )
                 if evidence_logdet == "block":
-                    cached_logdet_h = self._regularization_logdet(bbox, None, blocks)
+                    cached_logdet_h = self._regularization_logdet(None, blocks)
                 else:
                     cached_logdet_h = None
                 regularization = (base_reg_data, blocks, cached_logdet_h)
@@ -752,8 +745,8 @@ class PixelizedImageProbModelOperator(ck.Module):
     # ------------------------------------------------------------------
 
     def _regularization_data(
-        self, xmin, xmax, ymin, ymax, scale: Array | None = None,
-    ) -> tuple:
+        self, scale: Array | None = None,
+    ) -> RegData:
         """Return the compact :class:`RegData` tuple for the matrix-free PCG path.
 
         Only finite-difference regularization types are supported by the
@@ -767,12 +760,11 @@ class PixelizedImageProbModelOperator(ck.Module):
         Returns
         -------
         RegData
-        Per-pixel adaptive ``scale`` array and spacing factor for
-            the edge-weighted regularisation term.
+            Per-pixel adaptive ``scale`` array and optional ``inv_scale``.
         """
         # Pass None through — all operator/matvec paths now handle scale=None
         # with uniform-weight fast-paths, avoiding O(Ns) wasted work.
-        return self.reg_builder.make_reg_data(xmin, xmax, ymin, ymax, scale=scale)
+        return self.reg_builder.make_reg_data(scale=scale)
 
     # ------------------------------------------------------------------
     # Adaptive regularization scale map
@@ -967,7 +959,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             in_axes=1, out_axes=1,
         )(response_phys)
         residual = (lens_matrix - source_image) / self.noise_1d[:, None]
-        uniform_reg = RegData(None, data.regularization.scale_factor, None)
+        uniform_reg = RegData()
         source_factor = jnp.sqrt(data.lambda_reg) * self.reg_builder.apply_factor_free(
             response, uniform_reg,
         )
@@ -1019,7 +1011,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         inv_scale = reg_data.inv_scale
         if inv_scale is None and reg_data.scale is not None:
             inv_scale, _ = safe_inv_scale(reg_data.scale)
-            reg_data = RegData(reg_data.scale, reg_data.scale_factor, inv_scale)
+            reg_data = RegData(reg_data.scale, inv_scale)
 
         if self.has_lens_light:
             operator, b, _ = self.sim_obj.build_joint_system(
@@ -1157,31 +1149,32 @@ class PixelizedImageProbModelOperator(ck.Module):
     # Log evidence
     # ------------------------------------------------------------------
 
-    def _build_regularization(self, bbox, scale):
-        reg_data = self._regularization_data(*bbox, scale=scale)
+    def _build_regularization(self, scale):
+        reg_data = self._regularization_data(scale=scale)
         reg_blocks = (
             self.reg_builder.block_matrices(
-                *bbox, scale=scale, block_size=self.block_size
+                scale=scale, block_size=self.block_size, dtype=self.noise_1d.dtype,
             )
             if self._needs_blocks
             else None
         )
         return reg_data, reg_blocks
 
-    def _regularization_logdet(self, bbox, scale, blocks):
+    def _regularization_logdet(self, scale, blocks):
         if self.reg_type == "zero-order":
             return self.reg_builder.logdet_free(
-                *bbox, scale=scale, block_size=self.block_size
+                scale=scale, block_size=self.block_size, dtype=self.noise_1d.dtype,
             )
         return self.reg_builder.logdet_blocks(blocks)
 
     def _uniform_reg_matvec(self, z: Array, reg_data: RegData) -> Array:
         """Apply uniform symmetric ``Q0_sym @ z``."""
+        del reg_data
         if self.reg_type == "zero-order":
             return z
         n = self.sim_obj.source_n
         return reg_matvec_2d(
-            z.reshape(n, n), self.reg_type, None, reg_data.scale_factor,
+            z.reshape(n, n), self.reg_type, None,
         ).ravel()
 
     def _reg_matvec(self, source: Array, reg_data: RegData) -> Array:
@@ -1195,7 +1188,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         n = self.sim_obj.source_n
         scale_2d = None if scale is None else scale.reshape(n, n)
         return reg_matvec_2d(
-            source.reshape(n, n), self.reg_type, scale_2d, reg_data.scale_factor,
+            source.reshape(n, n), self.reg_type, scale_2d,
         ).ravel()
 
     def _build_source_preconditioner(
@@ -1244,10 +1237,8 @@ class PixelizedImageProbModelOperator(ck.Module):
                 self._gmg_hierarchy,
                 d_lfull_z.reshape(n_grid, n_grid),
                 lambda_reg,
-                bbox[1] - bbox[0],
                 None,
                 diag_data_2d=d_diag_z.reshape(n_grid, n_grid),
-                scale_factor=reg_data.scale_factor,
             )
         else:
             source_preconditioner = self._wrap_block_preconditioner(
@@ -1268,11 +1259,11 @@ class PixelizedImageProbModelOperator(ck.Module):
         scale = self._get_reg_scale(op_data)
         inv_scale, scale_valid = safe_inv_scale(scale)
         if self._prepared.regularization is not None:
-            base_reg, reg_blocks, logdet_h = self._prepared.regularization
-            reg_data = RegData(scale, base_reg.scale_factor, inv_scale)
+            _, reg_blocks, logdet_h = self._prepared.regularization
+            reg_data = RegData(scale, inv_scale)
         else:
-            base_reg, reg_blocks = self._build_regularization(bbox, None)
-            reg_data = RegData(scale, base_reg.scale_factor, inv_scale)
+            _, reg_blocks = self._build_regularization(None)
+            reg_data = RegData(scale, inv_scale)
 
         if self._needs_lumped_diag and d_lfull is None:
             d_lfull = self.sim_obj.compute_lumped_data_diagonal(
@@ -1462,7 +1453,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     else:
                         logdet_p = self.sim_obj.logdet_block_diag(block_chols)
                     if logdet_h is None:
-                        logdet_h = self._regularization_logdet(bbox, None, reg_blocks)
+                        logdet_h = self._regularization_logdet(None, reg_blocks)
                     log_evidence = (
                         log_evidence - 0.5 * logdet_p
                         + 0.5 * n_source * log_lambda + 0.5 * logdet_h
@@ -1612,7 +1603,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 reg_blocks = details.reg_blocks
                 if block_chols is None or reg_blocks is None:
                     reg_blocks = self.reg_builder.block_matrices(
-                        *details.bbox, scale=None, block_size=self.block_size,
+                        scale=None, block_size=self.block_size, dtype=self.noise_1d.dtype,
                     )
                     inv_scale, _ = safe_inv_scale(details.scale)
                     block_chols, _ = self.sim_obj.build_block_diag_preconditioner(

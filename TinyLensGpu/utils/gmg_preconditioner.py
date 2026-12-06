@@ -236,26 +236,23 @@ def build_gmg_preconditioner(
     hierarchy: StaticGMGHierarchy,
     d_lfull_2d: Array,
     lambda_reg: Array,
-    span: Array,
     scale_2d: Array | None = None,
     *,
     nu: int | None = None,
     diag_data_2d: Array | None = None,
-    scale_factor: Array | None = None,
 ) -> GMGPreconditioner:
     """Build a uniform symmetric Galerkin :class:`GMGPreconditioner`.
 
     When ``scale_2d`` is omitted, builds directly in ``z = D s`` coordinates
-    against uniform ``Q0_sym``. When standalone physical ``scale_2d`` (``d_i``)
-    is passed, runs the same uniform V-cycle on ``d_lfull * w^2`` wrapped
-    symmetrically by ``inv_node_scale = w = 1 / d`` and reports physical
-    ``diag_flat = eq_data + d^2 * r_diag_0``.
+    against unit-spacing ``Q0_sym``. When standalone physical ``scale_2d``
+    (``d_i``) is passed, runs the same uniform V-cycle on ``d_lfull * w^2``
+    wrapped symmetrically by ``inv_node_scale = w = 1 / d`` and reports
+    physical ``diag_flat = eq_data + d^2 * r_diag_0``.
     """
     dtype = d_lfull_2d.dtype
     n = hierarchy.n
     reg_type = hierarchy.reg_type
     lam = jnp.asarray(lambda_reg, dtype=dtype)
-    span = jnp.asarray(span, dtype=dtype)
     eq_data_2d = d_lfull_2d if diag_data_2d is None else diag_data_2d.astype(dtype)
 
     if reg_type == "zero-order":
@@ -285,14 +282,7 @@ def build_gmg_preconditioner(
     r_diags_unit = mats["r_diags_unit"]
     eye_c = mats["eye_c"]
     eps_floor = jnp.asarray(1e-30, dtype=dtype)
-
-    if scale_factor is not None:
-        sf0 = jnp.asarray(scale_factor, dtype=dtype)
-    elif n > 1:
-        sf0 = ((n - 1) / span) ** (2 if reg_type == "first-order" else 4)
-    else:
-        sf0 = jnp.asarray(1.0, dtype=dtype)
-    lam_sf = lam * sf0
+    lam_sf = lam
 
     d_arr = None
     if scale_2d is not None:
@@ -374,7 +364,7 @@ def apply_gmg(gmg: GMGPreconditioner, r_flat: Array) -> Array:
 
         def mv(u: Array) -> Array:
             if idx == 0:
-                return D * u + _reg_matvec_2d(u, reg_type, None, lam_sf)
+                return D * u + lam_sf * _reg_matvec_2d(u, reg_type, None)
             T, M = Ts[idx], Ms[idx]
             return D * u + lam_sf * (M @ u @ T + T @ u @ M)
 

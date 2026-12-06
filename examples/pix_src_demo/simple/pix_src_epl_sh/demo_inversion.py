@@ -35,7 +35,7 @@ from TinyLensGpu.visualizer import overlay_critical_and_caustics
 # Configuration
 # ------------------------------------------------------------------ #
 DPIX     = 0.05   # arcsec / pixel
-LAMBDA_LIST = [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1, 10, 100, 1000]
+LAMBDA_LIST = [1e-3, 1e-2, 1e-1, 1, 10, 100, 1000, 1e4]
 
 # ------------------------------------------------------------------ #
 # Data

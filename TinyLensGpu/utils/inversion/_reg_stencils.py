@@ -4,7 +4,7 @@ Single source of truth for 1D float64 square-root factors, 2D dense stencil
 assembly, matrix-free 1st/2nd-order congruence matvecs (``D Q0_sym D``), and
 exact stencil diagonals shared across ``regularization.py``,
 ``pixelized_operator.py``, ``gmg_preconditioner.py``, and Probing-SLQ block
-factorizations.
+factorizations. All stencils use unit pixel spacing on the ``(n, n)`` grid.
 """
 
 from __future__ import annotations
@@ -16,14 +16,13 @@ from jax import Array
 
 def first_order_matvec(
     s_2d: Array,
-    scale_factor: Array,
     scale_2d: Array | None = None,
 ) -> Array:
-    """Apply ``scale_factor * D * Q0_1st_sym * D`` to a 2D ``(n, n)`` source array."""
+    """Apply ``D * Q0_1st_sym * D`` to a 2D ``(n, n)`` source array."""
     n = s_2d.shape[0]
     out_dtype = jnp.result_type(s_2d, scale_2d) if scale_2d is not None else s_2d.dtype
     if n <= 1:
-        return jnp.zeros(s_2d.shape, dtype=out_dtype) * scale_factor
+        return jnp.zeros(s_2d.shape, dtype=out_dtype)
 
     d = None if scale_2d is None else scale_2d.astype(out_dtype)
     u = s_2d.astype(out_dtype) if d is None else d * s_2d.astype(out_dtype)
@@ -49,19 +48,18 @@ def first_order_matvec(
     out = out_x + out_y
     if d is not None:
         out = d * out
-    return scale_factor * out
+    return out
 
 
 def second_order_matvec(
     s_2d: Array,
-    scale_factor: Array,
     scale_2d: Array | None = None,
 ) -> Array:
-    """Apply ``scale_factor * D * Q0_2nd_sym * D`` to a 2D ``(n, n)`` source array."""
+    """Apply ``D * Q0_2nd_sym * D`` to a 2D ``(n, n)`` source array."""
     n = s_2d.shape[0]
     out_dtype = jnp.result_type(s_2d, scale_2d) if scale_2d is not None else s_2d.dtype
     if n <= 1:
-        return jnp.zeros(s_2d.shape, dtype=out_dtype) * scale_factor
+        return jnp.zeros(s_2d.shape, dtype=out_dtype)
 
     d = None if scale_2d is None else scale_2d.astype(out_dtype)
     u = s_2d.astype(out_dtype) if d is None else d * s_2d.astype(out_dtype)
@@ -103,97 +101,93 @@ def second_order_matvec(
     out = out_x + out_y
     if d is not None:
         out = d * out
-    return scale_factor * out
+    return out
 
 
 def first_order_diag(
     n: int,
-    scale_factor: Array,
     scale_2d: Array | None = None,
     *,
     dtype=None,
 ) -> Array:
-    """Return the 2D ``(n, n)`` diagonal of ``scale_factor * D * Q0_1st_sym * D``."""
+    """Return the 2D ``(n, n)`` diagonal of ``D * Q0_1st_sym * D``."""
     if dtype is None:
-        work_dtype = scale_2d.dtype if scale_2d is not None else jnp.asarray(scale_factor).dtype
+        work_dtype = scale_2d.dtype if scale_2d is not None else jnp.float32
     else:
-        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else dtype
+        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else jnp.dtype(dtype)
     if n <= 1:
-        return jnp.zeros((n, n), dtype=work_dtype) * scale_factor
+        return jnp.zeros((n, n), dtype=work_dtype)
 
     diag_0 = jnp.full((n, n), 4.0, dtype=work_dtype)
     if scale_2d is not None:
         d = scale_2d.astype(work_dtype)
         diag_0 = d * (diag_0 * d)
-    return scale_factor * diag_0
+    return diag_0
 
 
 def second_order_diag(
     n: int,
-    scale_factor: Array,
     scale_2d: Array | None = None,
     *,
     dtype=None,
 ) -> Array:
-    """Return the 2D ``(n, n)`` diagonal of ``scale_factor * D * Q0_2nd_sym * D``."""
+    """Return the 2D ``(n, n)`` diagonal of ``D * Q0_2nd_sym * D``."""
     if dtype is None:
-        work_dtype = scale_2d.dtype if scale_2d is not None else jnp.asarray(scale_factor).dtype
+        work_dtype = scale_2d.dtype if scale_2d is not None else jnp.float32
     else:
-        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else dtype
+        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else jnp.dtype(dtype)
     if n <= 1:
-        return jnp.zeros((n, n), dtype=work_dtype) * scale_factor
+        return jnp.zeros((n, n), dtype=work_dtype)
 
     diag_1d = jnp.full((n,), 6.0, dtype=work_dtype).at[0].set(3.0).at[-1].set(3.0)
     diag_0 = diag_1d[None, :] + diag_1d[:, None]
     if scale_2d is not None:
         d = scale_2d.astype(work_dtype)
         diag_0 = d * (diag_0 * d)
-    return scale_factor * diag_0
+    return diag_0
 
 
 def reg_matvec_2d(
     s_2d: Array,
     reg_type: str,
-    scale_2d: Array | None,
-    scale_factor: Array,
+    scale_2d: Array | None = None,
 ) -> Array:
-    """Apply ``scale_factor * R`` to a 2D ``(n, n)`` array for any FD order."""
+    """Apply ``R = D * Q0_sym * D`` to a 2D ``(n, n)`` array for any FD order."""
     if reg_type == "zero-order":
         if scale_2d is None:
-            return scale_factor * s_2d
+            return s_2d
         d = scale_2d.astype(jnp.result_type(s_2d, scale_2d))
-        return scale_factor * (d * (d * s_2d.astype(d.dtype)))
+        return d * (d * s_2d.astype(d.dtype))
     if reg_type == "first-order":
-        return first_order_matvec(s_2d, scale_factor, scale_2d)
+        return first_order_matvec(s_2d, scale_2d)
     if reg_type == "second-order":
-        return second_order_matvec(s_2d, scale_factor, scale_2d)
+        return second_order_matvec(s_2d, scale_2d)
     raise ValueError(f"Unsupported regularization type: {reg_type!r}")
 
 
 def reg_diag_2d(
     n: int,
     reg_type: str,
-    scale_2d: Array | None,
-    scale_factor: Array,
+    scale_2d: Array | None = None,
     *,
     dtype=None,
 ) -> Array:
-    """Return the exact 2D ``(n, n)`` diagonal of ``scale_factor * R``."""
+    """Return the exact 2D ``(n, n)`` diagonal of ``R = D * Q0_sym * D``."""
     if reg_type == "zero-order":
         if dtype is None:
-            work_dtype = (
-                scale_2d.dtype if scale_2d is not None else jnp.asarray(scale_factor).dtype
-            )
+            work_dtype = scale_2d.dtype if scale_2d is not None else jnp.float32
         else:
-            work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else dtype
+            work_dtype = (
+                jnp.result_type(dtype, scale_2d) if scale_2d is not None else jnp.dtype(dtype)
+            )
         if scale_2d is None:
-            return scale_factor * jnp.ones((n, n), dtype=work_dtype)
+            return jnp.ones((n, n), dtype=work_dtype)
         d = scale_2d.astype(work_dtype)
-        return scale_factor * (d * d)
+        return d * d
     if reg_type == "first-order":
-        return first_order_diag(n, scale_factor, scale_2d, dtype=dtype)
+        return first_order_diag(n, scale_2d, dtype=dtype)
     if reg_type == "second-order":
-        return second_order_diag(n, scale_factor, scale_2d, dtype=dtype)
+        return second_order_diag(n, scale_2d, dtype=dtype)
     raise ValueError(f"Unsupported regularization type: {reg_type!r}")
 
 
@@ -244,31 +238,28 @@ def make_1d_reg_factor_f64(n: int, reg_type: str) -> np.ndarray:
 def build_dense_reg_2d(
     n: int,
     reg_type: str,
-    scale_2d: Array | None,
-    scale_factor: Array,
+    scale_2d: Array | None = None,
     *,
     dtype=None,
 ) -> Array:
-    """Directly assemble symmetric PSD ``scale_factor * R`` of shape ``(n^2, n^2)``."""
+    """Directly assemble symmetric PSD ``R = D * Q0_sym * D`` of shape ``(n^2, n^2)``."""
     if reg_type not in ("zero-order", "first-order", "second-order"):
         raise ValueError(f"Unsupported regularization type: {reg_type!r}")
     if dtype is None:
-        work_dtype = (
-            scale_2d.dtype if scale_2d is not None else jnp.asarray(scale_factor).dtype
-        )
+        work_dtype = scale_2d.dtype if scale_2d is not None else jnp.float32
     else:
-        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else dtype
+        work_dtype = jnp.result_type(dtype, scale_2d) if scale_2d is not None else jnp.dtype(dtype)
 
     n2 = n * n
     if n == 0:
-        return jnp.zeros((0, 0), dtype=work_dtype) * scale_factor
+        return jnp.zeros((0, 0), dtype=work_dtype)
     if reg_type == "zero-order":
         if scale_2d is None:
-            return scale_factor * jnp.eye(n2, dtype=work_dtype)
+            return jnp.eye(n2, dtype=work_dtype)
         d = scale_2d.reshape(n2).astype(work_dtype)
-        return scale_factor * jnp.diag(d * d)
+        return jnp.diag(d * d)
     if n <= 1:
-        return jnp.zeros((n2, n2), dtype=work_dtype) * scale_factor
+        return jnp.zeros((n2, n2), dtype=work_dtype)
 
     L = make_1d_reg_factor_f64(n, reg_type)
     T = L.T @ L
@@ -278,8 +269,7 @@ def build_dense_reg_2d(
     if scale_2d is not None:
         d = scale_2d.reshape(n2).astype(work_dtype)
         Q0 = d[:, None] * Q0 * d[None, :]
-    R = scale_factor * Q0
-    return 0.5 * (R + R.T)
+    return 0.5 * (Q0 + Q0.T)
 
 
 __all__ = [

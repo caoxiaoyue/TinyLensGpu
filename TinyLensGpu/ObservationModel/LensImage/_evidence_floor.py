@@ -119,7 +119,7 @@ def compute_coarse_evidence_bound(
     Does not require building a preconditioner or solving the linear system.
     """
     _, unit_min_eig = unit_uniform_prior_stats(int(source_n), "second-order")
-    prior = lambda_reg * reg_data.scale_factor * unit_min_eig
+    prior = lambda_reg * unit_min_eig
     inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
     d_lfull_z = (
         d_lfull

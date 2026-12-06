@@ -259,9 +259,8 @@ def _make_gmg_block_schur_system(n_grid: int = 6, n_lens: int = 4, dtype=jnp.flo
     ns = n_grid * n_grid
     d_2d = jnp.asarray(rng.uniform(1.0, 10.0, size=(n_grid, n_grid)), dtype=dtype)
     lam = jnp.asarray(0.2, dtype=dtype)
-    span = jnp.asarray(1.2, dtype=dtype)
     hier = StaticGMGHierarchy(n_grid, "first-order")
-    gmg = build_gmg_preconditioner(hier, d_2d, lam, span)
+    gmg = build_gmg_preconditioner(hier, d_2d, lam)
 
     # Assemble exact SPD source matrix B_gmg^{-1} and slightly perturbed operator A_ss
     eye_s = jnp.eye(ns, dtype=dtype)
@@ -982,7 +981,7 @@ def _build_joint_operator_fixture(
 ):
     sie = SIE(theta_E=0.12, e1=0.1, e2=0.0, center_x=0.0, center_y=0.0)
     sie.theta_E.to_dynamic()
-    lam = ParamU("log_lambda_reg", 0.0)
+    lam = ParamU("log_lambda_reg", 3.8)
     lam.to_dynamic()
     source = PixelizedSourceModel(
         n=5,
@@ -1196,12 +1195,10 @@ def _make_second_order_gmg_system(
     d_2d_np = 1.0 + 18.0 * np.exp(-0.5 * ((rr - 0.25) / 0.14) ** 2)
     d_2d = jnp.asarray(d_2d_np, dtype=dtype)
     lam = jnp.asarray(lam_val, dtype=dtype)
-    span = jnp.asarray(span_val, dtype=dtype)
 
     reg = FiniteDifferenceRegularization(n_grid, "second-order")
-    half = 0.5 * span_val
     R_dense = jax.vmap(
-        lambda e: reg.matvec_free(e, -half, half, -half, half)
+        lambda e: reg.matvec_free(e)
     )(jnp.eye(ns, dtype=dtype))
     R_dense = 0.5 * (R_dense + R_dense.T)
     # Add small local off-diagonal data coupling (mimicking PSF) bounded by d_2d
@@ -1217,7 +1214,7 @@ def _make_second_order_gmg_system(
     d_lump_2d = jnp.asarray(d_lump_np.reshape(n_grid, n_grid), dtype=dtype)
 
     hier = StaticGMGHierarchy(n_grid, "second-order")
-    gmg = build_gmg_preconditioner(hier, d_lump_2d, lam, span, diag_data_2d=d_2d)
+    gmg = build_gmg_preconditioner(hier, d_lump_2d, lam, diag_data_2d=d_2d)
 
     if lens_mode == "none":
         return A_ss, gmg, ns, 0
@@ -1781,7 +1778,6 @@ def test_dirichlet_masked_gmg_cached_cross_and_kkt_cancellation_guard(monkeypatc
         precond.source_chols.hierarchy,
         precond.source_chols.Ds[0],
         jnp.asarray(2e-3, dtype=jnp.float32),
-        jnp.asarray(1.2, dtype=jnp.float32),
         scale_2d,
     )
     gmg_adapt_pen = build_dirichlet_masked_gmg(gmg_adapt, free_s, penalty_mult=2.0)

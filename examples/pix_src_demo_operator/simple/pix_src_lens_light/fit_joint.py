@@ -152,8 +152,8 @@ pix_src = PixelizedSourceModel(
         "log_lambda_reg",
         0.0,
         prior_type="uniform",
-        prior_settings=[jnp.log(1e-6), jnp.log(1e3)],
-        limits=[-13.815510557964274, 13.815510557964274],
+        prior_settings=[jnp.log(1e-3), jnp.log(1e4)],
+        limits=[float(jnp.log(1e-3)), float(jnp.log(1e4))],
     ),
 )
 

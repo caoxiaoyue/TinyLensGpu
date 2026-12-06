@@ -209,7 +209,7 @@ def build_joint(
         n=SOURCE_N,
         interpolation=os.environ.get("TINYLENS_SOURCE_INTERPOLATION", "bilinear"),
         regularization_type="first-order",
-        log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e3))),
+        log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e4))),
         adaptive_reg_rho=adaptive_reg_rho,
     )
     phys = PhysicalModel(

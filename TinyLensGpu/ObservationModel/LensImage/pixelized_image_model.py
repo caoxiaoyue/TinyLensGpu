@@ -105,11 +105,6 @@ class PixelizedImageProbModel(ck.Module):
         Fraction of ray-traced source-plane points trimmed from each tail
         during bbox inference when ``fixed_source_bbox`` is not supplied
         (default: 0.0 — use absolute min/max).
-    differentiate_source_bbox : bool, optional
-        Include derivatives through the inferred source bbox (default: False).
-        Applies to an inferred bbox. First-order reverse-mode evidence
-        gradients are supported for Cholesky with uniform first-order
-        source regularization.
     source_support_mask : array_like, optional
         Boolean mask restricting which image-plane pixels may receive pre-PSF
         pixelized source brightness. ``True`` pixels are explicitly zeroed in
@@ -136,7 +131,6 @@ class PixelizedImageProbModel(ck.Module):
         *,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
-        differentiate_source_bbox: bool = False,
     ) -> None:
         super().__init__("pixelized_image_prob_model")
         if solver_type not in ("nnls", "cholesky"):
@@ -164,7 +158,7 @@ class PixelizedImageProbModel(ck.Module):
             source_support_mask=source_support_mask,
         )
         self.sim_obj = PixelizedLensSimulator(
-            self.phys_model, sim_config, detach_bbox=not differentiate_source_bbox,
+            self.phys_model, sim_config,
         )
         self.unmask = ~jnp.asarray(sim_config.mask, dtype=bool)
         self.data_1d = self.image_data[self.unmask]
@@ -180,7 +174,6 @@ class PixelizedImageProbModel(ck.Module):
         self.reg_builder = FiniteDifferenceRegularization(
             source_n,
             self.reg_type,
-            regularization_units=getattr(self.source_model, "regularization_units", "angular"),
         )
 
         # Keep dense index-space preparation outside proposal tracing.
@@ -263,16 +256,13 @@ class PixelizedImageProbModel(ck.Module):
     def _inversion_source_bbox(self) -> tuple:
         """Return the source bbox for this evaluation.
 
-        A fixed bbox is used as stored. An inferred bbox is detached when the
-        simulator is configured to keep seed-ray bounds out of the gradient.
+        A fixed bbox is used as stored. An inferred bbox remains differentiable
+        with respect to the lens-mass parameters.
         """
         if self._fixed_source_bbox is not None:
             return self._fixed_source_bbox
         beta_x_seed, beta_y_seed = self.sim_obj.ray_trace_seed()
-        source_bbox = self.sim_obj.infer_source_bbox(beta_x_seed, beta_y_seed)
-        if self.sim_obj.detach_bbox:
-            source_bbox = tuple(jax.lax.stop_gradient(b) for b in source_bbox)
-        return source_bbox
+        return self.sim_obj.infer_source_bbox(beta_x_seed, beta_y_seed)
 
     def _store_fixed_grid_cache(self) -> None:
         """Prepare terms whose geometry, bases and strength dependencies are fixed."""
@@ -526,7 +516,7 @@ class PixelizedImageProbModel(ck.Module):
         dtype = jnp.result_type(
             self.image_data, *source_bbox, *((scale,) if scale is not None else ()),
         )
-        return self.reg_builder.matrix(*source_bbox, scale=scale, dtype=dtype)
+        return self.reg_builder.matrix(scale=scale, dtype=dtype)
 
     def _evidence_logdet(self, source_bbox, reg_matrix: Array) -> Array:
         """Return the regularization log determinant added to the evidence.

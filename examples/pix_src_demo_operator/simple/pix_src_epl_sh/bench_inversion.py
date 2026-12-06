@@ -92,7 +92,7 @@ shear = Shear(
 pix_src = PixelizedSourceModel(n=40,
     regularization_type="first-order",
     log_lambda_reg=ParamU("log_lambda_reg", 0.0,
-                      prior_type="uniform", prior_settings=[jnp.log(1e-3), jnp.log(1e3)],
+                      prior_type="uniform", prior_settings=[jnp.log(1e-3), jnp.log(1e4)],
                       limits=[-13.815510557964274, 13.815510557964274]),
 )
 

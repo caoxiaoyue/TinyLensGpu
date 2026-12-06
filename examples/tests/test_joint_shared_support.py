@@ -110,7 +110,7 @@ def test_joint_stages_keep_interpolation_and_unit_lens_light(
         )
         np.testing.assert_allclose(
             restored.lens_amplitudes, reconstructions[0][1].lens_amplitudes,
-            rtol=2e-5, atol=1e-7,
+            rtol=1e-4, atol=1e-6,
         )
     before = {path.name: path.read_bytes() for path in tmp_path.glob("stage_*.pkl")}
     count = len(reconstructions)

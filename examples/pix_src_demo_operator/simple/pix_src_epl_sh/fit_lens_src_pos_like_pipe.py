@@ -145,7 +145,7 @@ def build_stage_b(stage_a, image_data, noise_map, psf_kernel, mask, positions):
     pix_src = PixelizedSourceModel(
         n=40, interpolation=os.environ.get("TINYLENS_SOURCE_INTERPOLATION", "bilinear"),
         regularization_type="first-order",
-        log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e3))),
+        log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e4))),
     )
     phys_model = PhysicalModel(lens_mass=[epl, shear], source_light=[pix_src], lens_light=[])
     position_likelihood = {

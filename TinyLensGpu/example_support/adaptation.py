@@ -152,7 +152,7 @@ def _source_reconstruction_record(likelihood, package, theta, param_names, sourc
         "parent_point": _parent_point(likelihood, theta, param_names),
         "producer_source_seed_sampling": (
             None
-            if likelihood._fixed_source_bbox is not None
+            if getattr(likelihood, "_fixed_source_bbox", None) is not None
             else ("subpixel" if int(likelihood.sim_obj.sim_config.nsub) > 1 else "native")
         ),
         "producer_evidence_logdet": evidence,
@@ -376,10 +376,8 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         "fixed_strengths": fixed_strengths,
         "sampling": sampling,
         "upstream": dict(upstream or {}),
+        "regularization_units": "pixel",
     }
-    units = getattr(source, "regularization_units", "angular")
-    if units != "angular":
-        record["regularization_units"] = units
     if evidence == "slq" and source.regularization_type == "second-order" and source.n > 6:
         record["evidence_slq"]["factorization"] = "cyclic_reduction_qr_fallback"
     record = _json_value(record)

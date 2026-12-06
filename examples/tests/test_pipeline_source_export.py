@@ -233,8 +233,8 @@ def test_source_package_matches_legacy_real_operator(
             xmin, xmax, ymin, ymax, _betas_sub=(bx, by),
         )
         scale = model._get_reg_scale(op_data)
-        reg_data = model._regularization_data(xmin, xmax, ymin, ymax, scale=scale)
-        _, reg_blocks = model._build_regularization(bbox, None)
+        reg_data = model._regularization_data(scale=scale)
+        _, reg_blocks = model._build_regularization(None)
         d_lfull = (
             model.sim_obj.compute_lumped_data_diagonal(
                 op_data, model._prepared.lumped_noise_weights,

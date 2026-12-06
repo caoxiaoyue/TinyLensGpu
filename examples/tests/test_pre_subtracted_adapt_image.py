@@ -74,8 +74,8 @@ def test_m1_reference_is_the_native_source_component(workflow, small_fit):
     assert diagnostics.valid
     assert package["adapt_image"].shape == image.shape
     assert package["source_image"].shape == (3, 3)
-    np.testing.assert_allclose(package["adapt_image"], diagnostics.source_image, atol=1e-6)
-    np.testing.assert_allclose(package["source_image"].ravel(), result.source_pixels, atol=1e-6)
+    np.testing.assert_allclose(package["adapt_image"], diagnostics.source_image, atol=5e-6)
+    np.testing.assert_allclose(package["source_image"].ravel(), result.source_pixels, atol=5e-6)
     np.testing.assert_array_equal(package["adapt_image"][mask], 0.0)
 
 

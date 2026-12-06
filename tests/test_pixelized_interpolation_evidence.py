@@ -79,8 +79,7 @@ def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
             for column in np.eye(n**2)
         ], axis=1)
 
-        # Symmetric-boundary first differences include edges to zero on both bounds.
-        spacing = 0.25
+        # Symmetric-boundary first differences in unit pixel spacing include edges to zero on both bounds.
         nodes = np.arange(n * n).reshape(n, n)
         basis = np.eye(n * n)[nodes]
         dx = np.diff(
@@ -96,7 +95,6 @@ def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
             append=np.zeros_like(basis[:1, :, :]),
         )
         difference = np.concatenate((dx.reshape(-1, n * n), dy.reshape(-1, n * n)))
-        difference /= spacing
         regularization = difference.T @ difference
         prior = strength * regularization
         data, sigma = image[~mask], noise[~mask]
@@ -143,7 +141,7 @@ def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
                 sigma, *bbox, strength, regularizer, block_size=width
             )
             prior_det = n**2 * np.log(strength) + float(
-                regularizer.logdet_free(*bbox, block_size=width)
+                regularizer.logdet_free(block_size=width)
             )
             posterior_det = float(model.sim_obj.logdet_block_diag(chols))
             np.testing.assert_allclose(prior_det, reference_prior, atol=1e-10, rtol=0)

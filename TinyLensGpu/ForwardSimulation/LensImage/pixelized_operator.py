@@ -210,29 +210,26 @@ def _source_data_adjoint(
 def _weighted_first_order_matvec_jit(
     s: Array,
     scale: Array | None,
-    scale_factor: Array,
     n: int,
 ) -> Array:
     """Congruence symmetric first-order ``D * Q0_1st_sym * D @ s``."""
     scale_2d = None if scale is None else scale.reshape(n, n)
-    return first_order_matvec(s.reshape(n, n), scale_factor, scale_2d).ravel()
+    return first_order_matvec(s.reshape(n, n), scale_2d).ravel()
 
 
 def _weighted_second_order_matvec_jit(
     s: Array,
     scale: Array | None,
-    scale_factor: Array,
     n: int,
 ) -> Array:
     """Congruence symmetric second-order ``D * Q0_2nd_sym * D @ s``."""
     scale_2d = None if scale is None else scale.reshape(n, n)
-    return second_order_matvec(s.reshape(n, n), scale_factor, scale_2d).ravel()
+    return second_order_matvec(s.reshape(n, n), scale_2d).ravel()
 
 
 def _source_prior_matvec(s: Array, data: SourceCurvatureData, spec: SourceCurvatureSpec) -> Array:
     """Apply the source prior in the same coordinate space as ``spec.z_space``."""
     reg = data.regularization
-    scale_factor = reg.scale_factor
     scale = None if spec.z_space else reg.scale
     n, reg_type = spec.grid_size, spec.regularization_type
     if reg_type == "zero-order":
@@ -242,9 +239,9 @@ def _source_prior_matvec(s: Array, data: SourceCurvatureData, spec: SourceCurvat
         else:
             reg_term = s
     elif reg_type == "first-order":
-        reg_term = _weighted_first_order_matvec_jit(s, scale, scale_factor, n)
+        reg_term = _weighted_first_order_matvec_jit(s, scale, n)
     elif reg_type == "second-order":
-        reg_term = _weighted_second_order_matvec_jit(s, scale, scale_factor, n)
+        reg_term = _weighted_second_order_matvec_jit(s, scale, n)
     else:
         raise ValueError(f"Unsupported reg_type for operator backend: {reg_type!r}")
     return data.lambda_reg * reg_term
@@ -337,20 +334,16 @@ class PixelizedLensOperator:
         Model with lens mass and exactly one pixelized source.
     sim_config : SimulatorConfig
         Image grid, PSF, mask, and subsampling configuration.
-    detach_bbox : bool, optional
-        When True (default), stop_gradient is applied to square bbox bounds.
     """
 
     def __init__(
         self,
         phys_model: PhysicalModel,
         sim_config: SimulatorConfig,
-        detach_bbox: bool = True,
     ) -> None:
         self.phys_model = phys_model
         self.sim_config = sim_config
         self.nsub = int(sim_config.nsub)
-        self.detach_bbox = detach_bbox
 
         n_pixelized = sum(
             is_pixelized_source_model(s) for s in phys_model.source_light
@@ -484,11 +477,6 @@ class PixelizedLensOperator:
             padding=self.sim_config.source_bbox_padding,
             outlier_frac=self.sim_config.source_bbox_outlier_frac,
         )
-        if self.detach_bbox:
-            xmin = jax.lax.stop_gradient(xmin)
-            xmax = jax.lax.stop_gradient(xmax)
-            ymin = jax.lax.stop_gradient(ymin)
-            ymax = jax.lax.stop_gradient(ymax)
         return xmin, xmax, ymin, ymax
 
     def ray_trace_seed(self) -> tuple[Array, Array]:
@@ -1072,12 +1060,9 @@ class PixelizedLensOperator:
             )
         if reg_blocks is None:
             reg_blocks = reg_builder.block_matrices(
-                xmin,
-                xmax,
-                ymin,
-                ymax,
                 scale=scale,
                 block_size=block_size,
+                dtype=noise_1d.dtype,
             )
         matrices, masks = data_blocks
 

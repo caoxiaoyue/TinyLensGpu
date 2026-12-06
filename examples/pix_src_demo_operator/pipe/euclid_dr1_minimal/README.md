@@ -49,7 +49,7 @@ Use `--seed-r-in` and `--seed-r-out` together to override it with a manual radia
 annulus.
 
 Stage C fits the lens-subtracted annulus, sampling SIE, shear, and
-`log_lambda_reg` with a log-uniform prior on λ from 10⁻³ to 10³. The Stage B
+`log_lambda_reg` with a log-uniform prior on λ from 10⁻³ to 10⁴. The Stage B
 arc mask is passed as both `source_seed_mask` and `source_support_mask`, so
 it defines the dynamic source box for each mass proposal and zeroes pre-PSF
 pixelized source brightness outside the arc mask.
@@ -59,10 +59,10 @@ the same `source_seed_mask` / `source_support_mask`.
 Stage F rescales the core noise from the Stage D residuals and updates the
 image-position constraint using Stage C. It then samples EPL, shear, and
 `log_lambda_reg` jointly over the full circle, with a log-uniform prior on λ
-from 10⁻⁵ to 10² and the Stage B arc mask as `source_seed_mask` /
+from 10⁻³ to 10⁴ and the Stage B arc mask as `source_seed_mask` /
 `source_support_mask`.
 All pixelized stages use spatially uniform first-order regularization in
-angular units.
+pixel units.
 
 With `--co-center`, the mass and light centers are shared in Stage A.
 Stage C fixes its mass center to that shared median. Stage D fits the light

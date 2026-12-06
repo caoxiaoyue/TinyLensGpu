@@ -209,7 +209,7 @@ class _PotentialCorrectionObservation:
                 (
                     jnp.asarray(lambda_source, dtype=self.dtype)
                     * self.source_regularizer.matvec_free(
-                        source, *self.renderer.source_bbox, scale=self.source_scale
+                        source, scale=self.source_scale
                     ),
                     self.potential_regularizer.matvec(
                         potential,
@@ -353,9 +353,9 @@ class _PotentialCorrectionProblem(_PotentialCorrectionObservation):
         with jax.experimental.enable_x64(self.dtype == jnp.float64):
             if self._dense_source_prior is None:
                 self._dense_source_prior = self.source_regularizer.matrix(
-                    *self.renderer.source_bbox,
                     scale=self.source_scale,
-                ).astype(self.dtype)
+                    dtype=self.dtype,
+                )
                 self._dense_potential_roughness = self.potential_regularizer.to_dense(
                     1, 0
                 )

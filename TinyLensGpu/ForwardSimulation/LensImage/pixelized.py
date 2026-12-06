@@ -82,11 +82,6 @@ class PixelizedLensSimulator:
         May optionally include lens light components.
     sim_config : SimulatorConfig
         Image grid, PSF, mask, and subsampling (``nsub``) configuration.
-    detach_bbox : bool, optional
-        When ``True`` (default), ``stop_gradient`` is applied to the
-        source-plane bounding-box bounds so that min/max operations do
-        not produce unstable gradients.  Beta ray-tracing and source
-        interpolation weights remain differentiable.
 
     Raises
     ------
@@ -99,12 +94,10 @@ class PixelizedLensSimulator:
         self,
         phys_model: PhysicalModel,
         sim_config: SimulatorConfig,
-        detach_bbox: bool = True,
     ) -> None:
         self.phys_model = phys_model
         self.sim_config = sim_config
         self.nsub = int(sim_config.nsub)
-        self.detach_bbox = detach_bbox
 
         n_pixelized = sum(is_pixelized_source_model(s) for s in phys_model.source_light)
         if n_pixelized != len(phys_model.source_light):
@@ -274,11 +267,6 @@ class PixelizedLensSimulator:
             source_bbox = self.infer_source_bbox(beta_x, beta_y)
 
         xmin, xmax, ymin, ymax = source_bbox
-        if self.detach_bbox:
-            xmin = jax.lax.stop_gradient(xmin)
-            xmax = jax.lax.stop_gradient(xmax)
-            ymin = jax.lax.stop_gradient(ymin)
-            ymax = jax.lax.stop_gradient(ymax)
 
         source_x_axis, source_y_axis, _, _ = build_source_grid(
             self.source_n, xmin, xmax, ymin, ymax
@@ -377,11 +365,6 @@ class PixelizedLensSimulator:
             source_bbox = self.infer_source_bbox(beta_x_seed, beta_y_seed)
 
         xmin, xmax, ymin, ymax = source_bbox
-        if self.detach_bbox:
-            xmin = jax.lax.stop_gradient(xmin)
-            xmax = jax.lax.stop_gradient(xmax)
-            ymin = jax.lax.stop_gradient(ymin)
-            ymax = jax.lax.stop_gradient(ymax)
 
         source_x_axis, source_y_axis, _, _ = build_source_grid(
             self.source_n, xmin, xmax, ymin, ymax

@@ -12,7 +12,6 @@ from TinyLensGpu.Inference.param_u import ParamU
 from TinyLensGpu.utils.inversion.regularization import (
     VALID_ADAPTIVE_REG_ENVELOPES,
     VALID_REGULARIZATION_TYPES,
-    VALID_REGULARIZATION_UNITS,
     validate_adaptive_reg_envelope,
 )
 from TinyLensGpu.utils.lensing.mapping import (
@@ -30,17 +29,13 @@ class PixelizedSourceModel(ck.Module):
     n : int
         Number of source pixels per side. The source grid is ``n x n``.
     log_lambda_reg : float or ParamU or None, optional
-        Natural-log of the regularization strength. Stored in log-space so
-        that the optimiser works with O(1) values even when the physical
-        λ is very small (e.g. 1e-6).  Wrapped as a ``ParamU`` with a
-        uniform prior over ``[log(1e-4), log(1e4)]`` when provided as a
-        scalar.
+        Natural-log of the regularization strength (in pixel units). Stored in
+        log-space so that the optimiser works with O(1) values. Wrapped as a
+        ``ParamU`` with a uniform prior over ``[log(1e-3), log(1e4)]`` when
+        provided as a scalar.
     regularization_type : str, optional
         Regularization family. Supported values are ``"zero-order"``,
-        ``"first-order"``, and ``"second-order"``.
-    regularization_units : str, optional
-        ``"angular"`` (default) scales finite differences by the angular node
-        spacing. ``"pixel"`` uses unit node spacing, independent of the box size.
+        ``"first-order"``, and ``"second-order"`` (unit pixel spacing).
     adaptive_reg_rho : float or ParamU, optional
         Galan-style adaptive regularization strength. ``0.0`` (default)
         disables adaptation and recovers uniform regularization. Larger
@@ -58,7 +53,6 @@ class PixelizedSourceModel(ck.Module):
         *,
         log_lambda_reg: float | ParamU | None = None,
         regularization_type: str = "second-order",
-        regularization_units: str = "angular",
         adaptive_reg_rho: float | ParamU = 0.0,
         adaptive_reg_envelope: str = "asinh",
         adaptive_reg_alpha: float | ParamU | None = None,
@@ -75,8 +69,6 @@ class PixelizedSourceModel(ck.Module):
 
         if regularization_type not in VALID_REGULARIZATION_TYPES:
             raise ValueError(f"Unsupported regularization_type: {regularization_type}")
-        if regularization_units not in VALID_REGULARIZATION_UNITS:
-            raise ValueError(f"Unsupported regularization_units: {regularization_units!r}.")
         adaptive_reg_envelope = validate_adaptive_reg_envelope(adaptive_reg_envelope)
 
         n_int = int(n)
@@ -89,7 +81,6 @@ class PixelizedSourceModel(ck.Module):
 
         object.__setattr__(self, "n", n_int)
         object.__setattr__(self, "regularization_type", regularization_type)
-        object.__setattr__(self, "_regularization_units", regularization_units)
         object.__setattr__(self, "_adaptive_reg_envelope", adaptive_reg_envelope)
         object.__setattr__(self, "is_pixelized_source", True)
         object.__setattr__(
@@ -100,8 +91,8 @@ class PixelizedSourceModel(ck.Module):
             log_lambda_reg if isinstance(log_lambda_reg, ParamU)
             else ParamU("log_lambda_reg", log_lambda_reg,
                         prior_type="uniform",
-                        prior_settings=[jnp.log(1e-4), jnp.log(1e4)],
-                        limits=[jnp.log(1e-4), jnp.log(1e4)])
+                        prior_settings=[jnp.log(1e-3), jnp.log(1e4)],
+                        limits=[jnp.log(1e-3), jnp.log(1e4)])
         )
         self.adaptive_reg_rho = (
             adaptive_reg_rho if isinstance(adaptive_reg_rho, ParamU)
@@ -112,11 +103,6 @@ class PixelizedSourceModel(ck.Module):
     def interpolation(self) -> str:
         """Interpolation selected at construction; legacy models use bilinear."""
         return getattr(self, "_interpolation", "bilinear")
-
-    @property
-    def regularization_units(self) -> str:
-        """Finite-difference units selected at construction."""
-        return getattr(self, "_regularization_units", "angular")
 
     @property
     def adaptive_reg_envelope(self) -> str:

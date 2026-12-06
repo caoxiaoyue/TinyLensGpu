@@ -37,31 +37,30 @@ from TinyLensGpu.utils.inversion.gp_regularization import (
 )
 
 
-@pytest.mark.parametrize("reg_type,exponent", [("first-order", 2), ("second-order", 4)])
-def test_pixel_units_apply_to_dense_and_matrix_free_precision(reg_type, exponent):
+@pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+def test_pixel_units_apply_to_dense_and_matrix_free_precision(reg_type):
     n = 5
-    bbox = (-0.4, 0.4, -0.4, 0.4)
-    moved_bbox = (0.1, 0.5, -0.2, 0.2)
     scale = jnp.linspace(1.0, 3.0, n**2)
     source = jnp.linspace(0.0, 1.0, n**2)
-    pixel = FiniteDifferenceRegularization(n, reg_type, regularization_units="pixel")
-    angular = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type)
+
+    with pytest.raises(TypeError):
+        FiniteDifferenceRegularization(n, reg_type, regularization_units="angular")
 
     # Compare the operator with full float32 dense arithmetic on CUDA.
     with jax.default_matmul_precision("float32"):
-        matrix = pixel.matrix(*bbox, scale=scale)
-        pitch = (bbox[1] - bbox[0]) / (n - 1)
-        np.testing.assert_allclose(matrix, angular.matrix(*bbox, scale=scale) * pitch**exponent, rtol=1e-6)
-        np.testing.assert_array_equal(pixel.matrix(*moved_bbox, scale=scale), matrix)
+        matrix = builder.matrix(scale=scale)
         np.testing.assert_allclose(
-            pixel.matvec_free(source, *moved_bbox, scale=scale),
+            builder.matvec_free(source, scale=scale),
             matrix @ source,
             rtol=1e-5,
             atol=1e-5,
         )
-    np.testing.assert_allclose(pixel.diag_R(*moved_bbox, scale=scale), np.diag(matrix), rtol=1e-6)
-    np.testing.assert_allclose(pixel.block_matrices(*moved_bbox, scale=scale, block_size=n)[0], matrix, rtol=1e-6)
-    assert float(pixel.make_reg_data(*moved_bbox, scale=scale).scale_factor) == 1.0
+    np.testing.assert_allclose(builder.diag_R(scale=scale), np.diag(matrix), rtol=1e-6)
+    np.testing.assert_allclose(builder.block_matrices(scale=scale, block_size=n)[0], matrix, rtol=1e-6)
+    reg_data = builder.make_reg_data(scale=scale)
+    np.testing.assert_allclose(reg_data.scale, scale)
+    np.testing.assert_allclose(reg_data.inv_scale, 1.0 / scale, rtol=1e-6)
 
 
 @pytest.fixture
@@ -106,7 +105,7 @@ class TestFiniteDifferenceRegularization:
         n = small_source_grid_shape
         builder = FiniteDifferenceRegularization(n, regularization_type)
 
-        matrix = builder.matrix(-1.0, 1.0, -1.0, 1.0)
+        matrix = builder.matrix()
 
         assert_valid_regularization_matrix(matrix, n * n)
 
@@ -115,7 +114,7 @@ class TestFiniteDifferenceRegularization:
         n = small_source_grid_shape
         builder = FiniteDifferenceRegularization(n, "zero-order")
 
-        matrix = builder.matrix(-1.0, 1.0, -1.0, 1.0)
+        matrix = builder.matrix()
 
         assert jnp.allclose(matrix, jnp.eye(n * n))
 
@@ -132,7 +131,7 @@ def test_adaptive_dense_matrix_is_warning_free_with_x64_enabled(
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
-            matrix = builder.matrix(-1.0, 1.0, -1.0, 1.0, scale=scale)
+            matrix = builder.matrix(scale=scale)
 
         assert matrix.dtype == jnp.float64
 
@@ -149,7 +148,7 @@ def test_adaptive_diagonal_is_warning_free_with_x64_enabled(
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
-            diagonal = builder.diag_R(-1.0, 1.0, -1.0, 1.0, scale=scale)
+            diagonal = builder.diag_R(scale=scale)
 
         assert diagonal.dtype == jnp.float64
 
@@ -174,10 +173,6 @@ def test_adaptive_block_matrix_is_warning_free_with_x64_enabled(
                     jnp.asarray(5, dtype=jnp.int32),
                     jnp.asarray(0, dtype=jnp.int32),
                     jnp.asarray(5, dtype=jnp.int32),
-                    -1.0,
-                    1.0,
-                    -1.0,
-                    1.0,
                     scale=scale,
                     block_size=5,
                 )
@@ -187,10 +182,6 @@ def test_adaptive_block_matrix_is_warning_free_with_x64_enabled(
                     3,
                     0,
                     3,
-                    -1.0,
-                    1.0,
-                    -1.0,
-                    1.0,
                     scale=scale,
                 )
 
@@ -210,42 +201,11 @@ def test_adaptive_block_logdet_is_warning_free_with_x64_enabled(
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             logdet = builder.logdet_free(
-                -1.0,
-                1.0,
-                -1.0,
-                1.0,
                 scale=scale,
                 block_size=3,
             )
 
         assert logdet.dtype == jnp.float64
-
-
-@pytest.mark.unit
-class TestTraditionalRegularizationScaling:
-    """Test physical-grid scaling for finite-difference regularization."""
-
-    def test_first_order_regularization_scales_with_inverse_spacing_squared(self, small_source_grid_shape):
-        """Test first-order matrix scaling when physical grid spacing changes."""
-        n = small_source_grid_shape
-        builder = FiniteDifferenceRegularization(n, "first-order")
-
-        matrix_half_size_1 = builder.matrix(-1.0, 1.0, -1.0, 1.0)
-        matrix_half_size_2 = builder.matrix(-2.0, 2.0, -2.0, 2.0)
-
-        # first-order: H = (D/dx).T @ (D/dx), so doubling dx divides H by 4.
-        assert jnp.allclose(matrix_half_size_2, matrix_half_size_1 / 4.0, rtol=1e-5, atol=1e-6)
-
-    def test_second_order_regularization_scales_with_inverse_spacing_fourth(self, small_source_grid_shape):
-        """Test second-order matrix scaling when physical grid spacing changes."""
-        n = small_source_grid_shape
-        builder = FiniteDifferenceRegularization(n, "second-order")
-
-        matrix_half_size_1 = builder.matrix(-1.0, 1.0, -1.0, 1.0)
-        matrix_half_size_2 = builder.matrix(-2.0, 2.0, -2.0, 2.0)
-
-        # second-order: H = (L/dx^2).T @ (L/dx^2), so doubling dx divides H by 16.
-        assert jnp.allclose(matrix_half_size_2, matrix_half_size_1 / 16.0, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.unit
@@ -342,71 +302,19 @@ class TestGaussianProcessRegularization:
         )
 
 @pytest.mark.unit
-class TestSlogdetMatchesAnalyticalForSquareGrid:
-    """Regression: slogdet on square-grid H must equal the old analytical formula.
+class TestSlogdetMatchesUnitPrecision:
+    """Regression: slogdet on unit-spacing Q0_sym matches exact logdet_free."""
 
-    Before the rectangular bbox refactoring, logdet(H) was computed via
-    ``logdet(H_unit) + scaling * log(half_size)`` which is exact for square
-    grids because H(h) = H_unit / h^{2k}.  The new code uses slogdet
-    unconditionally.  This test cross-validates both paths on square grids.
-    """
-
-    def test_slogdet_first_order_matches_analytical(self, small_source_grid_shape):
-        """slogdet(H) == logdet(H_unit) + n_s * (-2) * log(h) for first-order."""
+    @pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
+    def test_slogdet_matches_exact_logdet_free(self, small_source_grid_shape, reg_type):
         n = small_source_grid_shape
-        n_s = n * n
-        builder = FiniteDifferenceRegularization(n, "first-order")
-
-        # --- analytical reference ---
-        H_unit = builder.matrix(-1.0, 1.0, -1.0, 1.0)  # h=1, scale=1
-        sign_u, logdet_u = jnp.linalg.slogdet(H_unit)
-        logdet_u = jnp.where(sign_u > 0.0, logdet_u, -jnp.inf)
-
-        for h in (0.5, 2.0, 4.0):
-            H = builder.matrix(-h, h, -h, h)
-            sign_h, logdet_h = jnp.linalg.slogdet(H)
-            logdet_h = jnp.where(sign_h > 0.0, logdet_h, -jnp.inf)
-
-            expected = logdet_u + n_s * (-2) * jnp.log(h)
-            assert jnp.allclose(logdet_h, expected, rtol=1e-5, atol=1e-5), (
-                f"first-order logdet mismatch at h={h}: slogdet={logdet_h}, "
-                f"analytical={expected}"
-            )
-
-    def test_slogdet_second_order_matches_analytical(self, small_source_grid_shape):
-        """slogdet(H) == logdet(H_unit) + n_s * (-4) * log(h) for second-order."""
-        n = small_source_grid_shape
-        n_s = n * n
-        builder = FiniteDifferenceRegularization(n, "second-order")
-
-        # --- analytical reference ---
-        H_unit = builder.matrix(-1.0, 1.0, -1.0, 1.0)  # h=1
-        sign_u, logdet_u = jnp.linalg.slogdet(H_unit)
-        logdet_u = jnp.where(sign_u > 0.0, logdet_u, -jnp.inf)
-
-        for h in (0.5, 2.0, 4.0):
-            H = builder.matrix(-h, h, -h, h)
-            sign_h, logdet_h = jnp.linalg.slogdet(H)
-            logdet_h = jnp.where(sign_h > 0.0, logdet_h, -jnp.inf)
-
-            expected = logdet_u + n_s * (-4) * jnp.log(h)
-            assert jnp.allclose(logdet_h, expected, rtol=1e-5, atol=1e-5), (
-                f"second-order logdet mismatch at h={h}: slogdet={logdet_h}, "
-                f"analytical={expected}"
-            )
-
-    def test_slogdet_zero_order_is_zero(self, small_source_grid_shape):
-        """slogdet(identity) == 0 regardless of bbox."""
-        n = small_source_grid_shape
-        builder = FiniteDifferenceRegularization(n, "zero-order")
-
-        for bbox in [(-1.0, 1.0, -1.0, 1.0), (-2.0, 2.0, -0.5, 0.5)]:
-            H = builder.matrix(*bbox)
-            sign_h, logdet_h = jnp.linalg.slogdet(H)
-            logdet_h = jnp.where(sign_h > 0.0, logdet_h, -jnp.inf)
-            assert jnp.allclose(logdet_h, 0.0, atol=1e-6), (
-                f"zero-order logdet should be 0, got {logdet_h} for bbox={bbox}"
-            )
+        builder = FiniteDifferenceRegularization(n, reg_type)
+        H = builder.matrix()
+        sign_h, logdet_h = jnp.linalg.slogdet(H)
+        assert float(sign_h) > 0.0
+        assert jnp.allclose(logdet_h, builder.logdet_free(exact=True), rtol=1e-5, atol=1e-5)
+        if reg_type == "zero-order":
+            assert jnp.allclose(logdet_h, 0.0, atol=1e-6)
 
 
 @pytest.mark.unit
@@ -496,7 +404,7 @@ class TestAdaptiveRegUtilities:
         scale = jnp.ones(n * n, dtype=jnp.float32)
         scale = scale.at[n//2 * n:].set(0.3)  # bottom half "bright"
 
-        matrix = builder.matrix(*bbox, scale=scale)
+        matrix = builder.matrix(scale=scale)
         eigenvalues = jnp.linalg.eigvalsh(matrix)
         assert jnp.min(eigenvalues) >= -1e-5, (
             f"{reg_type} with non-uniform scale not PSD"
@@ -517,10 +425,7 @@ class TestAdaptiveRegUtilities:
             }[reg_type]
             assert builder.factor_row_count == expected_rows
 
-            bbox = tuple(
-                jnp.asarray(v, dtype=jnp.float64) for v in (-1.2, 1.2, -1.2, 1.2)
-            )
-            q0 = np.asarray(builder.matrix(*bbox))
+            q0 = np.asarray(builder.matrix(dtype=jnp.float64))
             # Centrosymmetry: J Q0_sym J == Q0_sym
             q0_flipped = q0[::-1, ::-1]
             np.testing.assert_allclose(q0_flipped, q0, rtol=1e-12, atol=1e-12)
@@ -529,23 +434,23 @@ class TestAdaptiveRegUtilities:
             d = jnp.asarray(rng.uniform(1.0, 6.0, size=grid_n * grid_n), dtype=jnp.float64)
             v = jnp.asarray(rng.normal(size=grid_n * grid_n), dtype=jnp.float64)
 
-            R_dense = np.asarray(builder.matrix(*bbox, scale=d))
+            R_dense = np.asarray(builder.matrix(scale=d))
             D = np.diag(np.asarray(d))
             np.testing.assert_allclose(R_dense, D @ q0 @ D, rtol=1e-12, atol=1e-12)
             np.testing.assert_allclose(
-                np.asarray(builder.matvec_free(v, *bbox, scale=d)),
+                np.asarray(builder.matvec_free(v, scale=d)),
                 R_dense @ np.asarray(v),
                 rtol=1e-12,
                 atol=1e-12,
             )
             np.testing.assert_allclose(
-                np.asarray(builder.diag_R(*bbox, scale=d)),
+                np.asarray(builder.diag_R(scale=d)),
                 np.diag(R_dense),
                 rtol=1e-12,
                 atol=1e-12,
             )
 
-            reg_data = builder.make_reg_data(*bbox, scale=d)
+            reg_data = builder.make_reg_data(scale=d)
             np.testing.assert_allclose(np.asarray(reg_data.inv_scale), 1.0 / np.asarray(d), rtol=1e-13)
             eye = jnp.eye(grid_n * grid_n, dtype=jnp.float64)
             F = np.asarray(builder.apply_factor_free(eye, reg_data))
@@ -566,13 +471,13 @@ class TestAdaptiveRegUtilities:
 
             _, expected_logdet = np.linalg.slogdet(R_dense)
             np.testing.assert_allclose(
-                float(builder.logdet_free(*bbox, scale=d, exact=True)),
+                float(builder.logdet_free(scale=d, exact=True)),
                 expected_logdet,
                 rtol=1e-12,
                 atol=1e-12,
             )
 
-            blk = builder.block_diag_R(0, min(3, grid_n), 0, min(3, grid_n), *bbox, scale=d)
+            blk = builder.block_diag_R(0, min(3, grid_n), 0, min(3, grid_n), scale=d)
             sub_idx = [
                 iy * grid_n + ix
                 for iy in range(min(3, grid_n))
@@ -585,7 +490,6 @@ class TestAdaptiveRegUtilities:
                     jnp.asarray(10, dtype=jnp.int32),
                     jnp.asarray(5, dtype=jnp.int32),
                     jnp.asarray(10, dtype=jnp.int32),
-                    *bbox,
                     scale=d,
                     block_size=5,
                 )
@@ -915,7 +819,7 @@ def test_operator_regularization_preparation_has_linear_storage(regularization_t
     n = 48
     existing = {id(array) for array in jax.live_arrays()}
     builder = FiniteDifferenceRegularization(n, regularization_type)
-    reg_data = builder.make_reg_data(-1.0, 1.0, -1.0, 1.0)
+    reg_data = builder.make_reg_data()
     jax.block_until_ready(reg_data)
     allocated = sum(
         array.nbytes for array in jax.live_arrays() if id(array) not in existing
@@ -928,36 +832,34 @@ def test_operator_regularization_preparation_has_linear_storage(regularization_t
 @pytest.mark.unit
 @pytest.mark.parametrize("regularization_type", ["zero-order", "first-order", "second-order"])
 def test_explicit_double_precision_survives_source_prior_preparation(regularization_type):
-    """Explicit x64 bounds retain their spacing precision in compact priors."""
+    """Explicit x64 scale arrays retain their precision in compact priors."""
     with jax.experimental.disable_x64():
         builder = FiniteDifferenceRegularization(4, regularization_type)
-        builder.matrix(-1.0, 1.0, -1.0, 1.0)
+        builder.matrix()
     with jax.experimental.enable_x64():
-        bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (
-            -0.123456789123, 1.234567891234, -0.123456789123, 1.234567891234
-        ))
-        reg_data = builder.make_reg_data(*bbox)
-        diagonal = builder.diag_R(*bbox)
-        block = builder.block_diag_R(0, 4, 0, 4, *bbox)
-        exponent = {"zero-order": 0, "first-order": 2, "second-order": 4}[regularization_type]
-        expected_scale = (3.0 / (1.234567891234 + 0.123456789123)) ** exponent
-        assert reg_data.scale_factor.dtype == jnp.float64
-        np.testing.assert_allclose(reg_data.scale_factor, expected_scale, rtol=1e-14)
+        scale = jnp.linspace(0.5, 1.75, 16, dtype=jnp.float64)
+        reg_data = builder.make_reg_data(scale=scale)
+        diagonal = builder.diag_R(scale=scale)
+        block = builder.block_diag_R(0, 4, 0, 4, scale=scale)
+        assert reg_data.scale.dtype == jnp.float64
+        assert reg_data.inv_scale.dtype == jnp.float64
         assert diagonal.dtype == block.dtype == jnp.float64
-        matrix = builder.matrix(*bbox)
+        matrix = builder.matrix(scale=scale)
         assert matrix.dtype == jnp.float64
         np.testing.assert_allclose(block, matrix, rtol=1e-13, atol=1e-13)
         np.testing.assert_allclose(diagonal, np.diag(matrix), rtol=1e-13, atol=1e-13)
-        assert builder.logdet_free(*bbox, block_size=4).dtype == jnp.float64
+        assert builder.logdet_free(scale=scale, block_size=4).dtype == jnp.float64
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("regularization_type, exponent", [("first-order", 2), ("second-order", 4)])
-def test_first_dense_request_is_jittable_and_differentiable(regularization_type, exponent):
+@pytest.mark.parametrize("regularization_type", ["first-order", "second-order"])
+def test_first_dense_request_is_jittable_and_differentiable(regularization_type):
     """Lazy constants remain valid across subsequent traces and gradients."""
     builder = FiniteDifferenceRegularization(3, regularization_type)
-    penalty = jax.jit(lambda width: jnp.trace(builder.matrix(0.0, width, 0.0, width)))
+    penalty = jax.jit(
+        lambda s: jnp.trace(builder.matrix(scale=jnp.full((9,), s)))
+    )
     first = penalty(jnp.asarray(2.0))
     second = penalty(jnp.asarray(4.0))
-    np.testing.assert_allclose(second, first / 2**exponent, rtol=1e-6)
-    np.testing.assert_allclose(jax.grad(penalty)(jnp.asarray(2.0)), -exponent * first / 2.0, rtol=1e-6)
+    np.testing.assert_allclose(second, 4.0 * first, rtol=1e-6)
+    np.testing.assert_allclose(jax.grad(penalty)(jnp.asarray(2.0)), first, rtol=1e-6)

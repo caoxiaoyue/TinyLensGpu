@@ -98,9 +98,10 @@ def _make_problem(*, n_src=12, reg_type="first-order", adaptive_rho=0.0, with_le
         center_y=0.0,
     )
     sie.theta_E.to_dynamic()
+    default_log_lam = {"zero-order": -2.5, "first-order": 2.5, "second-order": 7.5}[reg_type]
     src = PixelizedSourceModel(
         n=n_src,
-        log_lambda_reg=ParamU("log_lambda_reg", -2.5),
+        log_lambda_reg=ParamU("log_lambda_reg", default_log_lam),
         regularization_type=reg_type,
         interpolation="cubic_hermite",
         adaptive_reg_rho=adaptive_rho,
@@ -142,12 +143,11 @@ def _make_one_observed_pixel(n_src, reg_type, sigma, dtype):
 def test_cyclic_reduction_exact_against_dense_cholesky(reg_type, n):
     with jax.experimental.enable_x64():
         rng = np.random.default_rng(31 + n)
-        bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.6, 0.6, -0.6, 0.6))
-        span = jnp.asarray(1.2, dtype=jnp.float64)
+        span = jnp.asarray(n - 1, dtype=jnp.float64)
         lam = jnp.asarray(0.07, dtype=jnp.float64)
         d_2d = jnp.asarray(rng.uniform(0.5, 20.0, size=(n, n)), dtype=jnp.float64)
         reg = FiniteDifferenceRegularization(n, reg_type)
-        r_dense = reg.matrix(*bbox, scale=None)
+        r_dense = reg.matrix(scale=None, dtype=jnp.float64)
         p_dense = jnp.diag(d_2d.ravel()) + lam * r_dense
         p_dense = 0.5 * (p_dense + p_dense.T)
         chol_dense = jnp.linalg.cholesky(p_dense)
@@ -1225,7 +1225,7 @@ def test_single_pixel_slq_weak_reg_matches_analytic(
     # logE = -0.5 * log(2 * pi * (sigma^2 + w^T R^{-1} w / lambda)).
     with jax.experimental.enable_x64():
         reg = FiniteDifferenceRegularization(n_src, reg_type)
-        r_dense = np.asarray(reg.matrix(*bbox, scale=None), dtype=np.float64)
+        r_dense = np.asarray(reg.matrix(scale=None, dtype=jnp.float64), dtype=np.float64)
     w_2d = np.zeros((n_src, n_src), dtype=np.float64)
     w_2d[n_src // 2 - 1 : n_src // 2 + 1, n_src // 2 - 1 : n_src // 2 + 1] = 0.25
     w = w_2d.ravel()
@@ -1261,7 +1261,7 @@ def _tiny_zero_order_logdet(log_lam, rows):
     sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
     reg = FiniteDifferenceRegularization(4, "zero-order")
     bbox = (-0.7, 0.7, -0.7, 0.7)
-    reg_data = reg.make_reg_data(*bbox, scale=None)
+    reg_data = reg.make_reg_data(scale=None)
     estimator = ProbingSLQLogdet(sim, reg, jnp.ones(rows.shape[0], dtype=rows.dtype))
     estimator._fixed_whitened_design = rows
     return estimator(None, None, bbox, reg_data, jnp.exp(log_lam), None, log_lambda=log_lam)
@@ -1315,7 +1315,7 @@ def test_tiny_exact_design_keeps_a_small_independent_direction(repeats, strong, 
     sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
     reg = FiniteDifferenceRegularization(4, "zero-order")
     bbox = (-0.7, 0.7, -0.7, 0.7)
-    reg_data = reg.make_reg_data(*bbox, scale=None)
+    reg_data = reg.make_reg_data(scale=None)
     ll = -49.0
     design = jnp.zeros((repeats + 1, 16), dtype=jnp.float32).at[:repeats, :4].set(strong)
     design = design.at[-1, :2].set(jnp.asarray([weak, -weak], dtype=jnp.float32))
@@ -1368,7 +1368,7 @@ def test_tiny_zero_design_extreme_strength_has_zero_logdet_gradient():
     sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
     reg = FiniteDifferenceRegularization(4, "zero-order")
     bbox = (-0.7, 0.7, -0.7, 0.7)
-    reg_data = reg.make_reg_data(*bbox, scale=None)
+    reg_data = reg.make_reg_data(scale=None)
 
     def fn(ll, design):
         estimator = ProbingSLQLogdet(sim, reg, jnp.ones(2, dtype=jnp.float32))
@@ -1535,9 +1535,8 @@ def test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds(
         slq = model32._slq_logdet
         op_data = model32._prepared.mapping[0]
         d_lfull = model32._prepared.mapping[3]
-        base_reg = model32._prepared.regularization[0]
         reg_scale = model32._get_reg_scale(op_data)
-        reg_data = slq_logdet.RegData(reg_scale, base_reg.scale_factor, 1.0 / reg_scale)
+        reg_data = slq_logdet.RegData(reg_scale, 1.0 / reg_scale)
         lam = jnp.exp(jnp.asarray(log_lambda, dtype=jnp.float32))
         src_op = model32.sim_obj.build_source_curvature_operator(
             model32.noise_1d, *model32._fixed_source_bbox, lam, reg_data, op_data=op_data, z_space=True,
@@ -1600,9 +1599,8 @@ def test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64(
         monkeypatch.setattr(slq_logdet, "factor_2nd_order_bqr", spy_bqr)
         op_data32 = model32._prepared.mapping[0]
         d_lfull32 = model32._prepared.mapping[3]
-        base_reg32 = model32._prepared.regularization[0]
         reg_scale32 = model32._get_reg_scale(op_data32)
-        reg_data32 = slq_logdet.RegData(reg_scale32, base_reg32.scale_factor, 1.0 / reg_scale32)
+        reg_data32 = slq_logdet.RegData(reg_scale32, 1.0 / reg_scale32)
         lam32 = jnp.exp(jnp.asarray(ll, dtype=jnp.float32))
         src_op32 = model32.sim_obj.build_source_curvature_operator(
             model32.noise_1d, *model32._fixed_source_bbox, lam32, reg_data32, op_data=op_data32, z_space=True,
@@ -1643,9 +1641,8 @@ def test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64(
         )
         op_data64 = model64._prepared.mapping[0]
         d_lfull64 = model64._prepared.mapping[3]
-        base_reg64 = model64._prepared.regularization[0]
         reg_scale64 = model64._get_reg_scale(op_data64)
-        reg_data64 = slq_logdet.RegData(reg_scale64, base_reg64.scale_factor, 1.0 / reg_scale64)
+        reg_data64 = slq_logdet.RegData(reg_scale64, 1.0 / reg_scale64)
         lam64 = jnp.exp(jnp.asarray(ll, dtype=jnp.float64))
         src_op64 = model64.sim_obj.build_source_curvature_operator(
             model64.noise_1d, *model64._fixed_source_bbox, lam64, reg_data64, op_data=op_data64, z_space=True,

@@ -419,13 +419,11 @@ def test_source_prior_and_fit_precision_preserve_process_defaults(
             source_precision = np.array(
                 [[4, -1, -1, 0], [-1, 4, 0, -1], [-1, 0, 4, -1], [0, -1, -1, 4]]
             )
-            order = 2
         else:
             source_precision = np.array(
                 [[6, -2, -2, 0], [-2, 6, 0, -2], [-2, 0, 6, -2], [0, -2, -2, 6]]
             )
-            order = 4
-        prior[:4, :4] = 1.3 * source_precision / 0.6**order
+        prior[:4, :4] = 1.3 * source_precision
     expected = np.linalg.solve(
         design.T @ (design / noise.ravel()[:, None] ** 2) + prior,
         design.T @ (image.ravel() / noise.ravel() ** 2),
@@ -578,7 +576,6 @@ def test_fixed_adaptive_source_scale_enters_dense_operator_penalty_and_evidence(
         )
         scale[:] = 100.0
         source_prior = FiniteDifferenceRegularization(2, "first-order").matrix(
-            *renderer.source_bbox,
             scale=jnp.array([1.0, 2.0, 4.0, 8.0]),
         )
         q = np.asarray(problem.dense_prior(0.3, 0.02))

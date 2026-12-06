@@ -2,10 +2,11 @@
 
 These small dense results and diagnostic values were refreshed using
 `.scratch/potential-correction/experiments/capture_review_consumers.py` for the
-symmetric-boundary `FiniteDifferenceRegularization` (`Q0_sym`) and updated
-PSF/support core counts (`all_core=49`, `illuminated_core=15`,
-`local_core=20`). `baseline.json` records the complete input configuration,
-source hashes, calibration schemas/metrics and scientific summaries.
+unit-pixel-spacing symmetric-boundary `FiniteDifferenceRegularization`
+(`Q0_sym`) and updated PSF/support core counts (`all_core=49`,
+`illuminated_core=15`, `local_core=20`). `baseline.json` records the complete
+input configuration, source hashes, calibration schemas/metrics and scientific
+summaries.
 The NPZ/JSON pairs restore through public `load_result()` without fitting.
 
 The 12-by-12 paired mock deliberately uses nominal `b_sub=0.4` so that the

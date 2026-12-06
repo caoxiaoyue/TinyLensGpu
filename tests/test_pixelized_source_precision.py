@@ -59,11 +59,10 @@ def test_reconstruction_keeps_explicit_double_precision_source_geometry(backend)
 
         # Independent Gaussian reference using the symmetric 2nd-order factor.
         difference = make_1d_reg_factor_f64(3, "second-order")
-        dx = float(bbox[1] - bbox[0]) / 2.0
         horizontal = np.kron(np.eye(3), difference)
         vertical = np.kron(difference, np.eye(3))
         prior = (
-            np.exp(-3.0) * (horizontal.T @ horizontal + vertical.T @ vertical) / dx**4
+            np.exp(-3.0) * (horizontal.T @ horizontal + vertical.T @ vertical)
         )
         mapping = np.asarray(design)
         curvature = mapping.T @ mapping / 0.05**2 + prior

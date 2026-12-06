@@ -619,9 +619,8 @@ def test_A_matvec_matches_explicit():
     lam = jnp.asarray(1.0)
 
     builder = FiniteDifferenceRegularization(5, "first-order")
-    xmif, xmaf, ymif, ymaf = float(xmi), float(xma), float(ymi), float(yma)
-    reg_dense = builder.matrix(xmif, xmaf, ymif, ymaf)
-    reg_data = builder.make_reg_data(xmif, xmaf, ymif, ymaf)
+    reg_dense = builder.matrix()
+    reg_data = builder.make_reg_data()
 
     # Build explicit F from operator's design_matrix (uses same bbox)
     F_op, bbox_op = sim_op.design_matrix()
@@ -654,9 +653,7 @@ def test_source_and_joint_curvature_operators_match_jit_and_dense():
     _, _, beta_x, beta_y = simulator._get_beta_sub_and_seed()
     xmin, xmax, ymin, ymax = simulator._infer_and_fix_bbox(beta_x, beta_y)
     builder = FiniteDifferenceRegularization(5, "first-order")
-    reg_data = builder.make_reg_data(
-        float(xmin), float(xmax), float(ymin), float(ymax),
-    )
+    reg_data = builder.make_reg_data()
     noise_1d = noise[~config.mask].ravel()
     image_1d = image[~config.mask].ravel()
     lambda_reg = jnp.asarray(1.0)
@@ -710,9 +707,7 @@ def test_source_and_joint_curvature_operators_match_jit_and_dense():
         in_axes=1,
         out_axes=1,
     )(jnp.eye(source_operator.size))
-    regularization = builder.matrix(
-        float(xmin), float(xmax), float(ymin), float(ymax),
-    )
+    regularization = builder.matrix()
     noise_variance = noise_1d ** 2
     source_block = (
         source_design.T @ (source_design / noise_variance[:, None])
@@ -1428,10 +1423,9 @@ def test_operator_pnpg_joint_matches_dense_nnls_objective():
     operator_image, operator_source, operator_lens = operator.forward_model(
         return_components=True
     )
-    _, source_bbox = dense.sim_obj.design_matrix()
     reg_matrix = FiniteDifferenceRegularization(
         5, "first-order"
-    ).matrix(*source_bbox)
+    ).matrix()
     dense_objective = _joint_objective(
         dense_image,
         image,
@@ -1506,7 +1500,7 @@ def test_adapt_image_map_matches_across_backends(reg_type, dense_solver, op_solv
     np.testing.assert_allclose(op_diagnostics.regularization_scale.ravel(), scale, rtol=1e-6)
     design_matrix, _ = dense.sim_obj.design_matrix(source_bbox=_fixed_bbox())
     reg_matrix = FiniteDifferenceRegularization(5, reg_type).matrix(
-        *_fixed_bbox(), scale=scale,
+        scale=scale,
     )
     lambda_reg = jnp.exp(jnp.asarray(source.log_lambda_reg.value))
 
@@ -1549,7 +1543,7 @@ def test_dynamic_adaptive_pixel_prior_uses_the_proposal_grid(reg_type, n):
     rho.to_dynamic()
     source = PixelizedSourceModel(
         n=n, log_lambda_reg=0.0, regularization_type=reg_type,
-        regularization_units="pixel", adaptive_reg_rho=rho,
+        adaptive_reg_rho=rho,
     )
     phys = PhysicalModel(lens_mass=[AffineMass()], source_light=[source])
     cfg = SimulatorConfig(dpix=0.125, npix=10, psf_kernel=_blur_psf(), nsub=2)
@@ -2078,6 +2072,7 @@ def test_matrix_vs_operator_source_consistency_blur_psf():
     """Source reconstruction parity with a symmetric non-delta PSF."""
     psf = _blur_psf()
     mock, noise, phys, config = _make_test_data(psf=psf)
+    phys.source_light[0].log_lambda_reg.to_static(3.5)
 
     prob_mat = PixelizedImageProbModel(
         mock, noise, psf, 0.08, phys, mask=config.mask,
@@ -2109,7 +2104,7 @@ def test_operator_forward_model_converges_pcg():
     lambda_reg = jnp.exp(jnp.asarray(prob_op.source_model.log_lambda_reg.value))
     (xmin, xmax, ymin, ymax, _bx_sub, _by_sub,
      _bx_seed, _by_seed) = prob_op._get_bbox()
-    reg_data = prob_op._regularization_data(xmin, xmax, ymin, ymax)
+    reg_data = prob_op._regularization_data()
 
     block_chols, block_masks = prob_op.sim_obj.build_block_diag_preconditioner(
         prob_op.noise_1d, xmin, xmax, ymin, ymax, lambda_reg,
@@ -2363,9 +2358,8 @@ def test_nonsymmetric_psf_A_matvec_matches_explicit():
     lam = jnp.asarray(1.0)
 
     builder = FiniteDifferenceRegularization(5, "first-order")
-    xmif, xmaf, ymif, ymaf = float(xmi), float(xma), float(ymi), float(yma)
-    reg_dense = builder.matrix(xmif, xmaf, ymif, ymaf)
-    reg_data = builder.make_reg_data(xmif, xmaf, ymif, ymaf)
+    reg_dense = builder.matrix()
+    reg_data = builder.make_reg_data()
 
     # Explicit F from operator's design_matrix (uses same bbox and PSF)
     F_op, _ = sim_op.design_matrix()
@@ -2424,12 +2418,11 @@ def test_matvec_free_matches_dense(reg_type):
     """matvec_free should give identical result to dense R @ s."""
     n = 7  # test different grid sizes
     builder = FiniteDifferenceRegularization(n, reg_type)
-    xmin, xmax, ymin, ymax = -1.0, 2.0, -0.5, 1.5
 
-    reg_dense = builder.matrix(xmin, xmax, ymin, ymax)
+    reg_dense = builder.matrix()
     s = jnp.linspace(-1.0, 1.0, n * n)
 
-    result_free = builder.matvec_free(s, xmin, xmax, ymin, ymax)
+    result_free = builder.matvec_free(s)
     result_dense = reg_dense @ s
 
     np.testing.assert_allclose(
@@ -2443,11 +2436,10 @@ def test_logdet_free_matches_dense(reg_type):
     """logdet_free should match slogdet of dense R."""
     n = 5
     builder = FiniteDifferenceRegularization(n, reg_type)
-    xmin, xmax, ymin, ymax = -2.0, 2.0, -1.0, 3.0
 
-    reg_dense = builder.matrix(xmin, xmax, ymin, ymax)
+    reg_dense = builder.matrix()
     _, logdet_expected = jnp.linalg.slogdet(reg_dense)
-    logdet_computed = builder.logdet_free(xmin, xmax, ymin, ymax)
+    logdet_computed = builder.logdet_free()
 
     np.testing.assert_allclose(
         float(logdet_computed), float(logdet_expected), rtol=1e-4, atol=1e-3,
@@ -2460,19 +2452,18 @@ def test_congruence_constant_source_has_zero_internal_energy(reg_type):
     """Symmetric congruence ``R = D Q0_sym D`` maps ``s = 1 / d`` to interior zero."""
     n = 6
     builder = FiniteDifferenceRegularization(n, reg_type)
-    xmin, xmax, ymin, ymax = -1.0, 1.0, -1.0, 1.0
     scale = jnp.linspace(0.5, 1.5, n * n)
     s_null = 1.0 / scale
 
-    Rs = builder.matvec_free(s_null, xmin, xmax, ymin, ymax, scale=scale)
+    Rs = builder.matvec_free(s_null, scale=scale)
     Rs_2d = np.array(Rs).reshape(n, n)
     pad = 1 if reg_type == "first-order" else 2
     np.testing.assert_allclose(Rs_2d[pad:-pad, pad:-pad], 0.0, atol=1e-5)
 
     s = jnp.sin(jnp.arange(n * n) * 0.7 + 0.2)
     z = scale * s
-    e_phys = float(jnp.dot(s, builder.matvec_free(s, xmin, xmax, ymin, ymax, scale=scale)))
-    e_z = float(jnp.dot(z, builder.matvec_free(z, xmin, xmax, ymin, ymax, scale=None)))
+    e_phys = float(jnp.dot(s, builder.matvec_free(s, scale=scale)))
+    e_z = float(jnp.dot(z, builder.matvec_free(z, scale=None)))
     np.testing.assert_allclose(e_phys, e_z, rtol=1e-5, atol=1e-6)
 
 
@@ -2482,9 +2473,8 @@ def test_to_dense_free_matches_matrix():
     n = 6
     for reg_type in ("zero-order", "first-order", "second-order"):
         builder = FiniteDifferenceRegularization(n, reg_type)
-        xmin, xmax, ymin, ymax = -1.5, 1.5, -0.5, 2.0
-        expected = builder.matrix(xmin, xmax, ymin, ymax)
-        computed = builder.to_dense_free(xmin, xmax, ymin, ymax)
+        expected = builder.matrix()
+        computed = builder.to_dense_free()
         np.testing.assert_allclose(
             np.array(computed), np.array(expected), rtol=1e-4, atol=1e-4,
         ), f"Failed for {reg_type}"
@@ -2493,19 +2483,16 @@ def test_to_dense_free_matches_matrix():
 @pytest.mark.unit
 @pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
 def test_diag_R_matches_dense_matrix_diagonal(reg_type):
-    """diag_R should match jnp.diag(matrix()) for non-square grids with
-    non-uniform adaptive scale — this catches coefficient errors and
-    scale_x/scale_y cross-contamination."""
+    """diag_R should match jnp.diag(matrix()) with non-uniform adaptive scale."""
     n = 7  # square grid
     builder = FiniteDifferenceRegularization(n, reg_type)
-    xmin, xmax, ymin, ymax = -2.0, 3.0, -1.0, 4.0  # asymmetric, dx != dy
     scale = jnp.linspace(0.3, 2.0, n * n)  # non-uniform
 
     # Reference: extract diagonal from the full dense matrix.
-    R_dense = builder.matrix(xmin, xmax, ymin, ymax, scale=scale)
+    R_dense = builder.matrix(scale=scale)
     expected = jnp.diag(R_dense)
 
-    computed = builder.diag_R(xmin, xmax, ymin, ymax, scale=scale)
+    computed = builder.diag_R(scale=scale)
 
     # diag_R (analytic stencil) vs jnp.diag(matrix()) (dense matmul) differ only
     # by float32 accumulation noise (~2.5e-4 relative at n=35); the analytic
@@ -2528,19 +2515,18 @@ def test_regularization_scale_validation_rejects_invalid_scale(bad_scale):
     """Invalid adaptive scale should fail before sqrt/logdet paths diverge."""
     builder = FiniteDifferenceRegularization(5, "first-order")
     with pytest.raises(ValueError, match="scale"):
-        builder.matrix(-1.0, 1.0, -1.0, 1.0, scale=bad_scale)
+        builder.matrix(scale=bad_scale)
 
 
 @pytest.mark.unit
 def test_make_reg_data_shapes():
-    """make_reg_data should return scale and physical factors."""
+    """make_reg_data should return None scale fields when unscaled."""
     n = 8
     builder = FiniteDifferenceRegularization(n, "first-order")
-    rd = builder.make_reg_data(-1.0, 1.0, -1.0, 1.0)
+    rd = builder.make_reg_data()
 
     assert rd.scale is None
-    assert rd.scale_factor.shape == ()
-    assert rd.scale_factor.shape == ()
+    assert rd.inv_scale is None
 
 
 @pytest.mark.unit
@@ -2549,7 +2535,7 @@ def test_make_reg_data_propagates_scale():
     n = 8
     builder = FiniteDifferenceRegularization(n, "first-order")
     scale = jnp.linspace(0.5, 1.5, n * n)
-    rd = builder.make_reg_data(-1.0, 1.0, -1.0, 1.0, scale=scale)
+    rd = builder.make_reg_data(scale=scale)
     assert rd.scale is not None
     assert rd.scale.shape == (n * n,)
 
@@ -2563,14 +2549,13 @@ def test_matvec_free_nonuniform_scale_matches_dense(reg_type):
     matvec test cannot exercise: a bug in axis congruence scaling would only
     surface with a non-constant source and non-uniform scale.
     """
-    n = 7  # test different grid sizes so dx != dy
+    n = 7
     builder = FiniteDifferenceRegularization(n, reg_type)
-    xmin, xmax, ymin, ymax = -1.0, 2.0, -0.5, 1.5
     scale = jnp.linspace(0.3, 2.0, n * n)  # non-uniform
     s = jnp.linspace(-1.0, 1.0, n * n)     # non-constant
 
-    reg_dense = builder.matrix(xmin, xmax, ymin, ymax, scale=scale)
-    result_free = builder.matvec_free(s, xmin, xmax, ymin, ymax, scale=scale)
+    reg_dense = builder.matrix(scale=scale)
+    result_free = builder.matvec_free(s, scale=scale)
     result_dense = reg_dense @ s
 
     # Tolerance accommodates float32 accumulation noise from the different
@@ -2599,25 +2584,24 @@ def test_logdet_free_block_diag_approximation(reg_type):
     """
     n = 9  # smaller than default block_size=10
     builder = FiniteDifferenceRegularization(n, reg_type)
-    xmin, xmax, ymin, ymax = -2.0, 2.0, -1.0, 3.0
     scale = jnp.linspace(0.3, 2.0, n * n)
 
-    reg_dense = builder.matrix(xmin, xmax, ymin, ymax, scale=scale)
+    reg_dense = builder.matrix(scale=scale)
     logdet_slogdet = float(jnp.linalg.slogdet(reg_dense)[1])
 
     # exact=True must match slogdet of the full R matrix.
     logdet_exact = float(builder.logdet_free(
-        xmin, xmax, ymin, ymax, scale=scale, exact=True,
+        scale=scale, exact=True,
     ))
     np.testing.assert_allclose(logdet_exact, logdet_slogdet, rtol=1e-4, atol=1e-3)
 
     # Multi-block: 9x9 grid with block_size=4 -> 3x3 = 9 blocks (approximate).
     logdet_multiblock = float(builder.logdet_free(
-        xmin, xmax, ymin, ymax, scale=scale, block_size=4,
+        scale=scale, block_size=4,
     ))
     # Single-block: block_size >= grid_dim -> exact (up to jitter).
     logdet_single = float(builder.logdet_free(
-        xmin, xmax, ymin, ymax, scale=scale, block_size=16,
+        scale=scale, block_size=16,
     ))
 
     # Single-block must match exact slogdet (jitter ~1e-6 * diag).
@@ -2648,12 +2632,11 @@ def test_matvec_free_degenerate_grid_matches_dense(n, reg_type):
     ``if self.n > 2`` / ``if self.n > 2`` boundary branches.
     """
     builder = FiniteDifferenceRegularization(n, reg_type)
-    xmin, xmax, ymin, ymax = -1.0, 1.0, -0.5, 1.5
 
-    reg_dense = builder.matrix(xmin, xmax, ymin, ymax)
+    reg_dense = builder.matrix()
     s = jnp.linspace(-1.0, 1.0, n * n)
 
-    result_free = builder.matvec_free(s, xmin, xmax, ymin, ymax)
+    result_free = builder.matvec_free(s)
     result_dense = reg_dense @ s
 
     np.testing.assert_allclose(
@@ -2674,10 +2657,9 @@ def test_block_diag_R_is_principal_submatrix(reg_type, use_scale):
     """
     n = 10  # square grid with block_size=4
     builder = FiniteDifferenceRegularization(n, reg_type)
-    xmin, xmax, ymin, ymax = -2.0, 2.0, -1.0, 3.0
     scale = jnp.linspace(0.3, 2.0, n * n) if use_scale else None
 
-    R_full = builder.matrix(xmin, xmax, ymin, ymax, scale=scale)
+    R_full = builder.matrix(scale=scale)
 
     # Check several blocks: interior, edge, and corner blocks
     for x_s, x_e, y_s, y_e in [(2, 6, 2, 6), (0, 4, 0, 4), (6, 10, 6, 10)]:
@@ -2687,7 +2669,7 @@ def test_block_diag_R_is_principal_submatrix(reg_type, use_scale):
         )
         R_principal = R_full[jnp.ix_(bf, bf)]
         R_block = builder.block_diag_R(
-            x_s, x_e, y_s, y_e, xmin, xmax, ymin, ymax, scale=scale,
+            x_s, x_e, y_s, y_e, scale=scale,
         )
         # Tolerance accommodates float32 accumulation noise from the different
         # operation orderings of the stencil scatter vs the dense matmul.
@@ -2802,7 +2784,7 @@ def _operator_effective_dof_reference(model, bbox, block_size, scale):
         scale=scale,
     )
     reg_blocks = model.reg_builder.block_matrices(
-        *bbox, scale=scale, block_size=block_size
+        scale=scale, block_size=block_size
     )
     trace = 0.0
     for chol, rblock in zip(block_chols, reg_blocks):
@@ -3448,7 +3430,6 @@ def test_operator_float64_congruence_parity_with_dense_and_block_evidence(
             n=4,
             log_lambda_reg=lam,
             regularization_type="second-order",
-            regularization_units="pixel",
             adaptive_reg_rho=rho,
             adaptive_reg_envelope=envelope,
         )

@@ -33,7 +33,7 @@ def _make_operator_likelihood(*, reg_type: str = "first-order", evidence_logdet:
     )
     theta_e.to_dynamic()
     log_lam = ParamU(
-        "log_lambda_reg", -2.0, prior_type="uniform", prior_settings=[-6.0, 2.0], limits=[-6.0, 2.0],
+        "log_lambda_reg", 4.0, prior_type="uniform", prior_settings=[-2.0, 10.0], limits=[-2.0, 10.0],
     )
     log_lam.to_dynamic()
     sie = SIE(theta_E=theta_e, e1=0.05, e2=-0.02, center_x=0.0, center_y=0.0)
@@ -69,11 +69,11 @@ class _DummySampler:
         # Unsorted proposals to exercise batch_sort_param ordering and un-sorting.
         self.eval_batch = np.array(
             [
-                [0.35, -2.0],
-                [0.25, -2.0],
+                [0.35, 4.0],
+                [0.25, 4.0],
                 [0.30, 25.0],
-                [0.22, -2.0],
-                [0.38, -2.0],
+                [0.22, 4.0],
+                [0.38, 4.0],
             ],
             dtype=np.float32,
         )
@@ -122,11 +122,11 @@ def test_run_sampling_uses_model_default_chunk_size_for_batch_sort_param(capsys,
     def capture_schedule(_prior, loglike, _names):
         batch = np.array(
             [
-                [0.35, -2.0],
-                [0.25, -2.0],
-                [0.30, -2.0],
-                [0.22, -2.0],
-                [0.38, -2.0],
+                [0.35, 4.0],
+                [0.25, 4.0],
+                [0.30, 4.0],
+                [0.22, 4.0],
+                [0.38, 4.0],
             ],
             dtype=np.float32,
         )
@@ -178,7 +178,7 @@ def test_run_sampling_uses_model_default_chunk_size_for_batch_sort_param(capsys,
 def test_sampling_config_forwards_evidence_floor_to_make_likelihood():
     """P2.4b: SamplingConfig.evidence_floor is forwarded to make_likelihood and prunes proposals."""
     lkl = _make_operator_likelihood(reg_type="second-order", evidence_logdet="slq")
-    ref_val = float(lkl(jnp.asarray([0.30, -2.0], dtype=jnp.float32)))
+    ref_val = float(lkl(jnp.asarray([0.30, 4.0], dtype=jnp.float32)))
     assert np.isfinite(ref_val) and ref_val > -1.0e9
     floor = ref_val - 50.0
 

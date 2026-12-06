@@ -71,37 +71,56 @@ def _make_models(joint=False, operator=False):
             return model
         return PixelizedImageProbModel(**shared, solver_type="cholesky")
 
-    return observation_model(differentiate_source_bbox=True), observation_model()
+    return observation_model()
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("operator", [False, True], ids=["cholesky", "pcg_slq"])
 def test_dynamic_source_bbox_evidence_gradient_matches_finite_difference(operator):
     with jax.experimental.enable_x64():
-        model, default = _make_models(operator=operator)
+        model = _make_models(operator=operator)
         theta = model.get_values()
         value_and_grad = jax.jit(jax.value_and_grad(model))
         value, gradient = value_and_grad(theta)
-        default_value, default_gradient = jax.jit(jax.value_and_grad(default))(theta)
         step = 1e-6
         numeric = jnp.stack([
             (value_and_grad(theta + offset)[0] - value_and_grad(theta - offset)[0]) / (2 * step)
             for offset in step * jnp.eye(theta.size)
         ])
-        names = [param.name for param in model.get_dynamic_params()]
-        gamma = names.index("gamma")
-        log_lambda = names.index("log_lambda_reg")
 
-    np.testing.assert_allclose(value, default_value, rtol=0.0, atol=1e-8)
+    assert np.isfinite(float(value))
     np.testing.assert_allclose(gradient, numeric, rtol=3e-4, atol=2e-4)
-    assert abs(float(gradient[gamma] - default_gradient[gamma])) > 0.05
-    np.testing.assert_allclose(gradient[log_lambda], default_gradient[log_lambda], atol=1e-8)
+
+
+@pytest.mark.unit
+def test_removed_differentiate_source_bbox_and_detach_bbox_kwargs_rejected():
+    model = _make_models(operator=False)
+    with pytest.raises(TypeError):
+        PixelizedImageProbModel(
+            image_data=model.image_data,
+            noise_map=model.noise_map,
+            psf_kernel=model.sim_obj.sim_config.psf_kernel,
+            dpix=model.sim_obj.sim_config.dpix,
+            phys_model=model.phys_model,
+            differentiate_source_bbox=False,
+        )
+    with pytest.raises(TypeError):
+        PixelizedImageProbModelOperator(
+            image_data=model.image_data,
+            noise_map=model.noise_map,
+            psf_kernel=model.sim_obj.sim_config.psf_kernel,
+            dpix=model.sim_obj.sim_config.dpix,
+            phys_model=model.phys_model,
+            differentiate_source_bbox=False,
+        )
+    with pytest.raises(TypeError):
+        PixelizedLensSimulator(model.phys_model, model.sim_obj.sim_config, detach_bbox=True)
 
 
 @pytest.mark.integration
 def test_lbfgsb_improves_joint_pcg_slq_evidence_with_dynamic_source_bbox():
     with jax.experimental.enable_x64():
-        model, _ = _make_models(joint=True, operator=True)
+        model = _make_models(joint=True, operator=True)
         initial = model.get_values()
         optimizer = LBFGSBOptimizer(model)
         names = [param.name for param in model.get_dynamic_params()]

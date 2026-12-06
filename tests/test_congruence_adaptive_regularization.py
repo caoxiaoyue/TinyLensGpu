@@ -64,7 +64,12 @@ def _build_fixture(
     if dynamic_mass:
         sie.theta_E.to_dynamic()
 
-    log_lam = ParamU("log_lambda_reg", -2.5, limits=[-12.0, 6.0]) if dynamic_lambda else -2.5
+    default_log_lam = {"zero-order": -2.5, "first-order": 1.6, "second-order": 5.5}[reg_type]
+    log_lam = (
+        ParamU("log_lambda_reg", default_log_lam, limits=[-6.0, 12.0])
+        if dynamic_lambda
+        else default_log_lam
+    )
     if dynamic_lambda:
         log_lam.to_dynamic()
 

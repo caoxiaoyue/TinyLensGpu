@@ -766,7 +766,7 @@ def second_order_unit_diag(d_hat: Array) -> Array:
     n = d_hat.shape[0]
     dtype = d_hat.dtype
     r_diag = second_order_diag(
-        n, jnp.ones((), dtype=dtype), None, dtype=dtype,
+        n, None, dtype=dtype,
     ).astype(dtype)
     diag_2d = jnp.maximum(d_hat + r_diag, jnp.asarray(0.0, dtype=dtype))
     if n % 2:
@@ -812,7 +812,7 @@ def second_order_cr_accuracy_ok(
     last_inv_sg = lax.stop_gradient(last_inv)
     diagonals_sg = lax.stop_gradient(diagonals)
 
-    r_diag = second_order_diag(n, one, None, dtype=dtype).astype(dtype)
+    r_diag = second_order_diag(n, None, dtype=dtype).astype(dtype)
     max_contrast = jnp.max(jnp.maximum(d_hat_sg, zero) / jnp.maximum(r_diag, tiny))
     contrast_ok = jnp.isfinite(max_contrast) & (
         max_contrast * eps <= jnp.asarray(CR_2ND_ORDER_CONTRAST_EPS_TOL, dtype=dtype)

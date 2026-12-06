@@ -44,7 +44,7 @@ def _make_phys(gamma: float = 2.1, source_n: int = 12, interpolation: str = "bil
         n=source_n,
         interpolation=interpolation,
         regularization_type="first-order",
-        log_lambda_reg=-2.0,
+        log_lambda_reg=2.5,
     )
     lens_light = (
         [SersicEllipse(R_sersic=0.5, n_sersic=2.0, Ie=1.0, e1=0.05, e2=0.0, center_x=0.0, center_y=0.0)]

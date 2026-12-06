@@ -406,7 +406,7 @@ class ProbingSLQLogdet:
             if inv_scale is not None:
                 design = design * inv_scale[None, :].astype(dtype)
             unit = jnp.eye(self._n_source, dtype=dtype)
-            uniform_reg = RegData(None, reg_data.scale_factor, None)
+            uniform_reg = RegData()
             prior_factor = self._reg_builder.apply_factor_free(unit, uniform_reg)
             _, r = jnp.linalg.qr(prior_factor, mode="reduced")
 
@@ -610,8 +610,7 @@ class ProbingSLQLogdet:
         self, source_operator, reg_data, lam, d_flat, prior_diagonal, *, has_data_factors: bool,
     ) -> Array:
         dtype = d_flat.dtype
-        physical_scale = reg_data.scale_factor.astype(dtype)
-        inv_sqrt_scale = lax.rsqrt(physical_scale)
+        inv_sqrt_scale = jnp.ones((), dtype=dtype)
         inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
         d_flat_z = d_flat if inv_scale is None else d_flat * (inv_scale.astype(dtype) ** 2)
 
@@ -624,7 +623,7 @@ class ProbingSLQLogdet:
         if not has_data_factors:
             probes = jnp.asarray(self._probes_f64, dtype=dtype)
             relative = d_flat_z / lam
-            normalized = relative.reshape(self._n, self._n) / physical_scale
+            normalized = relative.reshape(self._n, self._n)
             levels, last, diagonal = factor_first_order_cr(normalized)
             prior_diag = (
                 _prior_cr_diagonal(jnp.zeros_like(normalized))
@@ -641,13 +640,8 @@ class ProbingSLQLogdet:
         has_data = jnp.any(d_flat_z != 0)
         safe_lam = jnp.where(has_data, lam, jnp.ones_like(lam))
         relative = jnp.where(has_data, d_flat_z / safe_lam, jnp.zeros_like(d_flat_z))
-        normalized = relative.reshape(self._n, self._n) / physical_scale
-        all_finite = (
-            scale_valid
-            & jnp.all(jnp.isfinite(normalized))
-            & jnp.isfinite(physical_scale)
-            & (physical_scale > 0)
-        )
+        normalized = relative.reshape(self._n, self._n)
+        all_finite = scale_valid & jnp.all(jnp.isfinite(normalized))
 
         min_prior = jnp.asarray(self._unit_min_eigenvalue, dtype=dtype)
         near_identity = jnp.max(normalized) <= 0.5 * min_prior
@@ -703,8 +697,7 @@ class ProbingSLQLogdet:
         self, source_operator, reg_data, lam, d_flat, prior_diagonal, *, has_data_factors: bool,
     ) -> Array:
         dtype = d_flat.dtype
-        physical_scale = reg_data.scale_factor.astype(dtype)
-        inv_sqrt_scale = lax.rsqrt(physical_scale)
+        inv_sqrt_scale = jnp.ones((), dtype=dtype)
         inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
         d_flat_z = d_flat if inv_scale is None else d_flat * (inv_scale.astype(dtype) ** 2)
 
@@ -753,7 +746,7 @@ class ProbingSLQLogdet:
             # Kept for curvature-only callers that expose just a matvec.
             probes = jnp.asarray(self._probes_f64, dtype=dtype)
             relative = d_flat_z / lam
-            normalized = relative.reshape(self._n, self._n) / physical_scale
+            normalized = relative.reshape(self._n, self._n)
             factor = factor_2nd_order_bqr(normalized)
             diagonal = bqr_diagonal(factor)
             ratio = matched_pivot_logdet_ratio(diagonal, cached_bqr_diag)
@@ -766,13 +759,8 @@ class ProbingSLQLogdet:
         has_data = jnp.any(d_flat_z != 0)
         safe_lam = jnp.where(has_data, lam, jnp.ones_like(lam))
         relative = jnp.where(has_data, d_flat_z / safe_lam, jnp.zeros_like(d_flat_z))
-        normalized = relative.reshape(self._n, self._n) / physical_scale
-        all_finite = (
-            scale_valid
-            & jnp.all(jnp.isfinite(normalized))
-            & jnp.isfinite(physical_scale)
-            & (physical_scale > 0)
-        )
+        normalized = relative.reshape(self._n, self._n)
+        all_finite = scale_valid & jnp.all(jnp.isfinite(normalized))
         valid_nonzero = has_data & all_finite
 
         min_prior = jnp.asarray(self._unit_min_eigenvalue, dtype=dtype)
@@ -896,7 +884,7 @@ class ProbingSLQLogdet:
         data = source.data
         inv_sigma = lax.rsqrt(data.noise_variance.astype(probes.dtype) * strength)
         n_observed = inv_sigma.size
-        uniform_reg = RegData(None, reg.scale_factor, None)
+        uniform_reg = RegData()
 
         def prior_factor(z):
             return self._reg_builder.apply_factor_free(z[:, None], uniform_reg).ravel()

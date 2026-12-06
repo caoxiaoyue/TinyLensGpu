@@ -69,7 +69,7 @@ def test_tuning_reruns_remove_all_invalid_products_and_recover(tmp_path):
 
     # Bounds themselves are representable: failure comes from the real coupled
     # system at these source strengths, rather than a mocked numerical result.
-    invalid_bounds = (tuple(np.log([1e307, 1e308])), (-4.0, 2.0))
+    invalid_bounds = (tuple(np.log([5e307, 1e308])), (-4.0, 2.0))
     failed = run_tuning(log_bounds=invalid_bounds, **arguments)
     assert not failed.has_valid_fit
     assert failed.reconstruction is None

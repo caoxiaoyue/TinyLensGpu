@@ -169,7 +169,7 @@ class DenseEvidence:
         self.source = jax.jit(
             lambda: _dense_response_columns(
                 lambda s: problem.source_regularizer.matvec_free(
-                    s, *problem.renderer.source_bbox, scale=problem.source_scale
+                    s, scale=problem.source_scale
                 ),
                 problem.n_source,
                 problem.dtype,
@@ -269,7 +269,7 @@ class DenseEvidence:
                 )
                 residual = y - weighted @ values
                 source_action = ls * problem.source_regularizer.matvec_free(
-                    source, *problem.renderer.source_bbox, scale=problem.source_scale
+                    source, scale=problem.source_scale
                 )
                 potential_action = problem.potential_regularizer.matvec(
                     potential, l4, l0
@@ -424,7 +424,7 @@ class DenseEvidence:
                 values = jnp.concatenate((source, potential))
                 residual = y - weighted @ values
                 source_action = ls * problem.source_regularizer.matvec_free(
-                    source, *problem.renderer.source_bbox, scale=problem.source_scale
+                    source, scale=problem.source_scale
                 )
                 potential_action = problem.potential_regularizer.matvec(
                     potential, l4, l0

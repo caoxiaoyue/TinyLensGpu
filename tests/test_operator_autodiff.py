@@ -20,7 +20,7 @@ from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light.pixelized_source import
 def _build_model(solver, joint=False, adaptive=False, interpolation="bilinear"):
     sie = SIE(theta_E=0.12, e1=0.1, e2=0.0, center_x=0.0, center_y=0.0)
     sie.theta_E.to_dynamic()
-    lam = ParamU("log_lambda_reg", 0.0)
+    lam = ParamU("log_lambda_reg", 3.8)
     lam.to_dynamic()
     rho = 0.0
     if adaptive:
@@ -283,7 +283,7 @@ def _build_chromatic_overlap_model(
 
     rho = ParamU("adaptive_reg_rho", 0.9, limits=(0.0, 3.0))
     rho.to_dynamic()
-    lam = ParamU("log_lambda_reg", -2.5)
+    lam = ParamU("log_lambda_reg", 4.2)
     lam.to_dynamic()
     source = PixelizedSourceModel(
         n=source_n,

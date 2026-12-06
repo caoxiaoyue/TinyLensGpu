@@ -197,7 +197,7 @@ def build_joint(image_data, noise_map, psf_kernel, data_mask, seed_mask, positio
         n=SOURCE_N,
         interpolation=os.environ.get("TINYLENS_SOURCE_INTERPOLATION", "bilinear"),
         regularization_type="first-order",
-        log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-5)), float(np.log(1e1))),
+        log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e4))),
     )
     phys = PhysicalModel(
         lens_mass=[epl, shear], source_light=[source], lens_light=[sersic_lens(stage)],

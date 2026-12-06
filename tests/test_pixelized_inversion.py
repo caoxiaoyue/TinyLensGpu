@@ -245,7 +245,7 @@ def test_bayesian_evidence_returns_finite_scalar_for_tiny_problem() -> None:
 @pytest.mark.unit
 def test_evidence_prefers_reasonable_regularization_over_extreme_values() -> None:
     """Test evidence ranking rejects strongly under- and over-smoothed solutions."""
-    reference = _prob_model(image_data=jnp.ones((10, 10)) * 0.05, source=_pixelized_source(log_lambda_value=0.0))
+    reference = _prob_model(image_data=jnp.ones((10, 10)) * 0.5, source=_pixelized_source(log_lambda_value=0.0))
     model_image, _ = reference.forward_model(return_source=True)
     noise_map = jnp.ones((10, 10)) * 0.05
 
@@ -902,71 +902,8 @@ def test_infer_source_bbox_custom_padding() -> None:
 
 
 @pytest.mark.unit
-def test_detach_bbox_false_allows_gradient_through_bbox() -> None:
-    """Test that detach_bbox=False produces different gradients than detach_bbox=True.
-
-    When detach_bbox=False, the bounding-box bounds flow through to the grid
-    construction and regularization matrix, contributing additional gradient
-    components not present when detach_bbox=True.
-    """
-    import jax
-
-    theta_e = ParamU("theta_E", 0.12, prior_type="uniform",
-                     prior_settings=[0.05, 0.20], limits=[0.0, 1.0])
-    sie = SIE(theta_E=theta_e, e1=0.1, e2=0.0, center_x=0.0, center_y=0.0)
-    sie.theta_E.to_dynamic()
-    for param in [sie.e1, sie.e2, sie.center_x, sie.center_y]:
-        param.to_static()
-
-    source = _pixelized_source(log_lambda_value=jnp.log(0.1))
-    phys_model = PhysicalModel(lens_mass=[sie], source_light=[source], lens_light=[])
-
-    def make_loss(detach_bbox):
-        sim = PixelizedLensSimulator(
-            phys_model, SimulatorConfig(
-                dpix=0.08, npix=10, psf_kernel=_delta_psf(), nsub=1,
-            ),
-            detach_bbox=detach_bbox,
-        )
-
-        def loss(theta_e_val):
-            sie.theta_E.value = theta_e_val
-            design_matrix, _ = sim.design_matrix()
-            return jnp.sum(design_matrix ** 2)
-
-        return loss
-
-    theta_e_val = jnp.array(0.12)
-    grad_detached = jax.grad(make_loss(detach_bbox=True))(theta_e_val)
-    grad_attached = jax.grad(make_loss(detach_bbox=False))(theta_e_val)
-
-    # Both should be finite and non-zero
-    assert jnp.isfinite(grad_detached).all()
-    assert jnp.isfinite(grad_attached).all()
-    assert grad_detached != 0.0
-    assert grad_attached != 0.0
-
-    # detach_bbox=False includes extra gradient components via bbox bounds,
-    # so the gradient magnitude should differ from the detached case
-    assert not jnp.allclose(grad_detached, grad_attached), (
-        "detach_bbox=True and detach_bbox=False produce identical gradients — "
-        "bbox gradient contribution is missing."
-    )
-
-
-@pytest.mark.unit
-def test_detach_bbox_gradients_flow_through_mass_params() -> None:
-    """Test that detach_bbox=True stops bbox gradients but preserves mass-param gradients.
-
-    With detach_bbox=True (default), the bounding-box bounds (xmin/xmax/ymin/ymax)
-    are detached via stop_gradient, but the mapping matrix still depends
-    differentiably on beta_x/beta_y which depend on mass parameters. This test
-    verifies that gradient flows from the design matrix back through the mass
-    model when detach_bbox is active.
-
-    Note: uses e1=0.1 (non-zero ellipticity) to avoid the singular gradient
-    of a perfectly circular SIS.
-    """
+def test_dynamic_bbox_gradients_flow_through_mass_and_bbox() -> None:
+    """Inferred dynamic source bboxes always remain differentiable through mass params."""
     import jax
 
     theta_e = ParamU("theta_E", 0.12, prior_type="uniform",
@@ -989,13 +926,12 @@ def test_detach_bbox_gradients_flow_through_mass_params() -> None:
 
     theta_e_val = jnp.array(0.12)
     grad = jax.grad(loss_fn)(theta_e_val)
+    eps = 1e-4
+    fd = (loss_fn(theta_e_val + eps) - loss_fn(theta_e_val - eps)) / (2.0 * eps)
 
     assert jnp.isfinite(grad).all()
-    assert grad != 0.0, (
-        "Gradient through mass params is zero — detach_bbox may be "
-        "incorrectly applied or the loss function has no dependence on "
-        "the mass parameter through the design matrix."
-    )
+    assert grad != 0.0
+    np.testing.assert_allclose(float(grad), float(fd), rtol=5e-3, atol=1e-3)
 
 
 def _normal_equation_evidence(model: PixelizedImageProbModel, source_bbox: tuple) -> float:
@@ -1320,10 +1256,10 @@ def test_fixed_grid_reuses_finite_difference_regularization(monkeypatch, reg_typ
 
     calls = []
 
-    def _count_other_bbox(xmin, xmax, ymin, ymax, **kwargs):
-        calls.append((xmin, xmax, ymin, ymax))
+    def _count_other_bbox(**kwargs):
+        calls.append(kwargs)
         builder = FiniteDifferenceRegularization(5, reg_type)
-        return builder.matrix(xmin, xmax, ymin, ymax, **kwargs)
+        return builder.matrix(**kwargs)
 
     monkeypatch.setattr(model.reg_builder, "matrix", _count_other_bbox)
     other_bbox = (0.0, 1.2, 0.0, 1.2)
@@ -1437,6 +1373,7 @@ def test_subpixel_joint_design_matches_a_cleared_cache() -> None:
         nsub=2,
         mask=mask,
         psf_kernel=_blur_psf(),
+        log_lambda=5.0,
     )
     _assert_cache_agreement(_dense_model(**kwargs), _dense_model(**kwargs))
 
@@ -1592,9 +1529,9 @@ def test_fixed_adaptive_rho_caches_weighted_regularization(monkeypatch, reg_type
 
     _, diagnostics = model.evaluate_with_diagnostics(model.get_values("flat"))
     expected_scale = diagnostics.regularization_scale.ravel()
-    expected_q0 = FiniteDifferenceRegularization(5, reg_type).matrix(*_FIXED_BBOX)
+    expected_q0 = FiniteDifferenceRegularization(5, reg_type).matrix()
     expected_matrix = FiniteDifferenceRegularization(5, reg_type).matrix(
-        *_FIXED_BBOX, scale=expected_scale,
+        scale=expected_scale,
     )
     np.testing.assert_allclose(
         np.asarray(model._prepared.regularization[0]),
@@ -2177,7 +2114,7 @@ def _dense_effective_dof_reference(model, source_bbox) -> tuple[float, float, fl
     design, _ = model.sim_obj.design_matrix(source_bbox=source_bbox)
     regularizer = FiniteDifferenceRegularization(
         int(model.source_model.n), model.reg_type
-    ).matrix(*source_bbox)
+    ).matrix()
     matrix = np.asarray(design, dtype=np.float64)
     precision = np.asarray(regularizer, dtype=np.float64)
     noise = np.asarray(model.noise_1d, dtype=np.float64)

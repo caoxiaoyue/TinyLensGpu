@@ -231,7 +231,7 @@ def test_direct_curvature_uses_changed_noise_and_prior_data(imaging, joint):
     assert mapping.n_render == simulator.psf_response.n_render
     assert mapping.n_render > simulator.n_active
     regularizer = FiniteDifferenceRegularization(n, "zero-order")
-    reg_data = regularizer.make_reg_data(*bbox)
+    reg_data = regularizer.make_reg_data()
     vector = jnp.linspace(-0.3, 0.8, n**2 + int(joint), dtype=jnp.float64)
     for scale in (1.0, 1.7):
         noise = scale * jnp.linspace(0.03, 0.07, simulator.n_active, dtype=jnp.float64)

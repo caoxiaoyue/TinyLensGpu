@@ -100,7 +100,7 @@ def _make_lens_scene(
     sie.theta_E.to_dynamic()
     src = PixelizedSourceModel(
         n=n_src,
-        log_lambda_reg=ParamU("log_lambda_reg", -3.0),
+        log_lambda_reg=ParamU("log_lambda_reg", 1.5),
         regularization_type=reg_type,
         interpolation=interpolation,
         adaptive_reg_rho=adaptive_rho,
@@ -139,7 +139,7 @@ def test_gmg_operator_is_symmetric_positive_definite(reg_type, n, adaptive):
     )
     hier = StaticGMGHierarchy(n, reg_type)
     gmg = build_gmg_preconditioner(
-        hier, d_2d, jnp.asarray(1e-2, dtype=jnp.float32), jnp.asarray(1.2, dtype=jnp.float32),
+        hier, d_2d, jnp.asarray(1e-2, dtype=jnp.float32),
         scale_2d,
     )
 
@@ -172,7 +172,6 @@ def test_gmg_hierarchy_float64_factorization_stable_on_64x64_second_order():
     for log_lam in (-12.0, -5.0, 2.0):
         gmg = build_gmg_preconditioner(
             hier, d_2d, jnp.exp(jnp.asarray(log_lam, dtype=jnp.float32)),
-            jnp.asarray(1.5, dtype=jnp.float32),
         )
         mx = apply_gmg(gmg, x)
         assert jnp.all(jnp.isfinite(mx))
@@ -418,9 +417,8 @@ def test_gmg_coarse_assembly_matches_between_eager_and_jit_on_128x128():
     def build_coarse_linv(lam_log):
         d = jnp.zeros((128, 128), dtype=jnp.float32)
         lam = jnp.exp(lam_log)
-        span = jnp.asarray(1.5, dtype=jnp.float32)
         scale = jnp.full((128, 128), float(np.exp(5.5)), dtype=jnp.float32)
-        return build_gmg_preconditioner(hier, d, lam, span, scale).coarse_linv
+        return build_gmg_preconditioner(hier, d, lam, scale).coarse_linv
 
     ll = jnp.asarray(0.0, dtype=jnp.float32)
     linv_eager = build_coarse_linv(ll)
@@ -452,21 +450,20 @@ def test_static_gmg_hierarchy_equality_hashing_and_jit_cache_reuse():
     rng = np.random.default_rng(101)
     d_2d = jnp.asarray(rng.uniform(0.5, 10.0, size=(32, 32)), dtype=jnp.float32)
     lam = jnp.asarray(1e-2, dtype=jnp.float32)
-    span = jnp.asarray(1.2, dtype=jnp.float32)
     r = jnp.asarray(rng.standard_normal(32 * 32), dtype=jnp.float32)
 
     build_traces = 0
 
-    def _build(hier, d, strength, box_span):
+    def _build(hier, d, strength):
         nonlocal build_traces
         build_traces += 1
-        return build_gmg_preconditioner(hier, d, strength, box_span)
+        return build_gmg_preconditioner(hier, d, strength)
 
     build_jit = jax.jit(_build, static_argnums=(0,))
-    gmg1 = build_jit(h1, d_2d, lam, span)
-    gmg2 = build_jit(h2, d_2d, lam, span)
+    gmg1 = build_jit(h1, d_2d, lam)
+    gmg2 = build_jit(h2, d_2d, lam)
     assert build_traces == 1
-    gmg_diff = build_jit(h_diff_sizes, d_2d, lam, span)
+    gmg_diff = build_jit(h_diff_sizes, d_2d, lam)
     assert build_traces == 2
 
     apply_traces = 0
@@ -497,10 +494,9 @@ def test_static_gmg_hierarchy_arrays_for_dtype_caching_and_tracer_safety():
     d_batch_f32 = jnp.asarray(rng.uniform(0.5, 10.0, size=(3, 16, 16)), dtype=jnp.float32)
     r_batch_f32 = jnp.asarray(rng.standard_normal((3, 16 * 16)), dtype=jnp.float32)
     lam_f32 = jnp.asarray(1e-2, dtype=jnp.float32)
-    span_f32 = jnp.asarray(1.2, dtype=jnp.float32)
 
     def _build_and_apply(d_2d, r_vec):
-        gmg = build_gmg_preconditioner(hier, d_2d, lam_f32, span_f32)
+        gmg = build_gmg_preconditioner(hier, d_2d, lam_f32)
         return apply_gmg(gmg, r_vec)
 
     # First materialization occurs inside jit(vmap) on a cold cache.
@@ -530,10 +526,9 @@ def test_static_gmg_hierarchy_arrays_for_dtype_caching_and_tracer_safety():
         d_batch_f64 = d_batch_f32.astype(jnp.float64)
         r_batch_f64 = r_batch_f32.astype(jnp.float64)
         lam_f64 = jnp.asarray(1e-2, dtype=jnp.float64)
-        span_f64 = jnp.asarray(1.2, dtype=jnp.float64)
 
         def _build_and_apply_f64(d_2d, r_vec):
-            gmg = build_gmg_preconditioner(hier, d_2d, lam_f64, span_f64)
+            gmg = build_gmg_preconditioner(hier, d_2d, lam_f64)
             return apply_gmg(gmg, r_vec)
 
         out_f64 = jax.jit(jax.vmap(_build_and_apply_f64))(d_batch_f64, r_batch_f64)
@@ -563,7 +558,6 @@ def test_unified_stencils_and_precomputed_reg_data_match_direct_and_autodiff(
     """Symmetric congruence stencils & RegData inv_scale match dense paths and AD."""
     with jax.experimental.enable_x64():
         builder = FiniteDifferenceRegularization(n, reg_type)
-        bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.6, 0.6, -0.6, 0.6))
         scale = (
             jnp.exp(jnp.linspace(-0.8, 2.4, n * n, dtype=jnp.float64))
             if adaptive
@@ -571,8 +565,8 @@ def test_unified_stencils_and_precomputed_reg_data_match_direct_and_autodiff(
         )
         s = jnp.sin(jnp.arange(n * n, dtype=jnp.float64) * 1.1 + 0.3)
 
-        reg_data = builder.make_reg_data(*bbox, scale=scale)
-        reg_legacy = RegData(scale=scale, scale_factor=reg_data.scale_factor)
+        reg_data = builder.make_reg_data(scale=scale)
+        reg_legacy = RegData(scale=scale)
         assert reg_legacy.inv_scale is None
         if adaptive:
             assert reg_data.inv_scale is not None
@@ -588,10 +582,10 @@ def test_unified_stencils_and_precomputed_reg_data_match_direct_and_autodiff(
             else _weighted_second_order_matvec_jit
         )
 
-        dense_mat = builder.matrix(*bbox, scale=scale)
+        dense_mat = builder.matrix(scale=scale, dtype=jnp.float64)
         dense_res = dense_mat @ s
-        free_res = builder.matvec_free(s, *bbox, scale=scale)
-        jit_res = matvec_jit(s, reg_data.scale, reg_data.scale_factor, n)
+        free_res = builder.matvec_free(s, scale=scale)
+        jit_res = matvec_jit(s, reg_data.scale, n)
 
         res_atol = 1e-11 * max(1.0, float(jnp.max(jnp.abs(dense_res))))
         np.testing.assert_allclose(np.asarray(free_res), np.asarray(dense_res), rtol=1e-12, atol=res_atol)
@@ -599,8 +593,8 @@ def test_unified_stencils_and_precomputed_reg_data_match_direct_and_autodiff(
 
         # Exact diagonal parity between shared helper, diag_R, and dense diagonal.
         scale_2d = None if scale is None else scale.reshape(n, n)
-        diag_shared = reg_diag_2d(n, reg_type, scale_2d, reg_data.scale_factor).ravel()
-        diag_builder = builder.diag_R(*bbox, scale=scale)
+        diag_shared = reg_diag_2d(n, reg_type, scale_2d, dtype=jnp.float64).ravel()
+        diag_builder = builder.diag_R(scale=scale, dtype=jnp.float64)
         dense_diag = jnp.diag(dense_mat)
         diag_atol = 1e-11 * max(1.0, float(jnp.max(jnp.abs(dense_diag))))
         np.testing.assert_allclose(np.asarray(diag_shared), np.asarray(dense_diag), rtol=1e-12, atol=diag_atol)
@@ -610,14 +604,14 @@ def test_unified_stencils_and_precomputed_reg_data_match_direct_and_autodiff(
         if adaptive:
             z = scale * s
             e_phys = jnp.dot(s, free_res)
-            e_z = jnp.dot(z, matvec_jit(z, None, reg_data.scale_factor, n))
+            e_z = jnp.dot(z, matvec_jit(z, None, n))
             np.testing.assert_allclose(float(e_phys), float(e_z), rtol=1e-12)
 
             def _energy_free(sc):
-                return jnp.dot(s, builder.matvec_free(s, *bbox, scale=sc))
+                return jnp.dot(s, builder.matvec_free(s, scale=sc))
 
             def _energy_jit(sc):
-                return jnp.dot(s, matvec_jit(s, sc, reg_data.scale_factor, n))
+                return jnp.dot(s, matvec_jit(s, sc, n))
 
             g_free = jax.grad(_energy_free)(scale)
             g_jit = jax.grad(_energy_jit)(scale)
@@ -649,11 +643,10 @@ def test_extreme_rho_float32_stencils_and_grad_do_not_overflow(reg_type, envelop
                 hier,
                 d_lfull * (w_2d * w_2d),
                 jnp.asarray(1e-2, dtype=jnp.float32),
-                jnp.asarray(5.0, dtype=jnp.float32),
             )
             z = apply_gmg(gmg, w_2d.ravel() * y_f32)
             return jnp.dot(y_f32, w_2d.ravel() * z) + jnp.sum(
-                reg_matvec_2d(z.reshape(n, n), reg_type, None, jnp.asarray(1.0, dtype=jnp.float32)) ** 2
+                reg_matvec_2d(z.reshape(n, n), reg_type, None) ** 2
             )
 
         v32, g32 = jax.value_and_grad(_z_objective_f32)(jnp.asarray(rho_val, dtype=jnp.float32))
@@ -666,7 +659,6 @@ def test_extreme_rho_float32_stencils_and_grad_do_not_overflow(reg_type, envelop
             hier,
             jnp.ones((n, n), dtype=jnp.float32) * (w50 * w50),
             jnp.asarray(1e-2, dtype=jnp.float32),
-            jnp.asarray(5.0, dtype=jnp.float32),
         )
         z50 = apply_gmg(gmg50, w50.ravel() * y_f32)
         assert bool(jnp.all(jnp.isfinite(z50)))
@@ -684,11 +676,10 @@ def test_extreme_rho_float32_stencils_and_grad_do_not_overflow(reg_type, envelop
                 hier64,
                 d_lfull * (w_2d * w_2d),
                 jnp.asarray(1e-2, dtype=jnp.float64),
-                jnp.asarray(5.0, dtype=jnp.float64),
             )
             z = apply_gmg(gmg, w_2d.ravel() * y_f64)
             return jnp.dot(y_f64, w_2d.ravel() * z) + jnp.sum(
-                reg_matvec_2d(z.reshape(n, n), reg_type, None, jnp.asarray(1.0, dtype=jnp.float64)) ** 2
+                reg_matvec_2d(z.reshape(n, n), reg_type, None) ** 2
             )
 
         v64, g64 = jax.value_and_grad(_z_objective_f64)(jnp.asarray(rho_val, dtype=jnp.float64))
@@ -699,32 +690,29 @@ def test_extreme_rho_float32_stencils_and_grad_do_not_overflow(reg_type, envelop
 
 @pytest.mark.unit
 @pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
-def test_gmg_honors_pixel_scale_factor_and_standalone_physical_scale(reg_type):
-    """build_gmg_preconditioner honors explicit scale_factor and wraps standalone scale_2d symmetrically."""
+def test_gmg_uses_unit_spacing_and_wraps_standalone_physical_scale(reg_type):
+    """build_gmg_preconditioner uses unit pixel spacing and wraps standalone scale_2d symmetrically."""
     with jax.experimental.enable_x64(True):
         n = 8
         hier = StaticGMGHierarchy(n, reg_type)
         d_lfull = jnp.linspace(1.0, 5.0, n * n, dtype=jnp.float64).reshape(n, n)
         d_diag = jnp.linspace(0.8, 4.0, n * n, dtype=jnp.float64).reshape(n, n)
         lam = jnp.asarray(0.15, dtype=jnp.float64)
-        span = jnp.asarray(0.4, dtype=jnp.float64)
         scale_2d = jnp.exp(jnp.linspace(-0.5, 1.5, n * n, dtype=jnp.float64)).reshape(n, n)
 
         gmg = build_gmg_preconditioner(
             hier,
             d_lfull,
             lam,
-            span,
             scale_2d,
             diag_data_2d=d_diag,
-            scale_factor=jnp.asarray(1.0, dtype=jnp.float64),
         )
         assert gmg.inv_node_scale is not None
         np.testing.assert_allclose(
             np.asarray(gmg.inv_node_scale), np.asarray(1.0 / scale_2d.ravel()), rtol=1e-13,
         )
         expected_r_diag = reg_diag_2d(
-            n, reg_type, scale_2d, jnp.asarray(1.0, dtype=jnp.float64), dtype=jnp.float64,
+            n, reg_type, scale_2d, dtype=jnp.float64,
         )
         expected_diag = (d_diag + lam * expected_r_diag).ravel()
         np.testing.assert_allclose(np.asarray(gmg.diag_flat), np.asarray(expected_diag), rtol=1e-12)
@@ -1383,7 +1371,7 @@ def test_gmg_mge20_second_order_cross_scale_healthy_and_fast_pcg(monkeypatch):
 
         src = PixelizedSourceModel(
             n=24,
-            log_lambda_reg=ParamU("log_lambda_reg", -5.0),
+            log_lambda_reg=ParamU("log_lambda_reg", 8.0),
             regularization_type="second-order",
             interpolation="cubic_hermite",
         )
@@ -1423,8 +1411,8 @@ def test_gmg_mge20_second_order_cross_scale_healthy_and_fast_pcg(monkeypatch):
     param_names = [p.name for p in model.get_dynamic_params()]
     lam_idx = param_names.index("log_lambda_reg")
 
-    qcs_iters_at_m5 = None
-    for log_lam in (-8.0, -5.0, -2.0):
+    qcs_iters_at_mid = None
+    for log_lam in (5.0, 8.0, 11.0):
         res, c_scale = _run_with_scale(model, theta0.at[lam_idx].set(log_lam))
         assert bool(res.solver_info.converged), f"PCG failed at log_lam={log_lam}: {res.solver_info}"
         assert not bool(res.solver_info.failed)
@@ -1435,16 +1423,16 @@ def test_gmg_mge20_second_order_cross_scale_healthy_and_fast_pcg(monkeypatch):
         assert int(res.solver_info.n_iter) < 220, (
             f"Too many PCG iterations ({int(res.solver_info.n_iter)}) at log_lam={log_lam}"
         )
-        if log_lam == -5.0:
-            qcs_iters_at_m5 = int(res.solver_info.n_iter)
+        if log_lam == 8.0:
+            qcs_iters_at_mid = int(res.solver_info.n_iter)
 
     # Non-vacuous contrast: naive P**2 coarsening degrades cross_scale and slows PCG.
     model_old = _build_mge20_model()
     model_old._gmg_hierarchy._Q1ds_f64 = tuple(P ** 2 for P in model_old._gmg_hierarchy._P1ds_f64)
     model_old._gmg_hierarchy._dtype_cache.clear()
-    res_old, c_scale_old = _run_with_scale(model_old, theta0.at[lam_idx].set(-5.0))
+    res_old, c_scale_old = _run_with_scale(model_old, theta0.at[lam_idx].set(8.0))
     assert c_scale_old < 0.98, f"Expected P**2 cross_scale degradation, got {c_scale_old}"
-    assert qcs_iters_at_m5 < int(res_old.solver_info.n_iter)
+    assert qcs_iters_at_mid < int(res_old.solver_info.n_iter)
 
 
 @pytest.mark.unit
@@ -1463,19 +1451,18 @@ def test_reg_stencils_1d_factor_and_dense_2d_consistency_including_n1(reg_type):
     assert L0.shape == (0, 0) and L0.dtype == np.float64
 
     with jax.experimental.enable_x64():
-        sf = jnp.asarray(2.75, dtype=jnp.float64)
         for n in (1, 2, 3, 6):
             L = make_1d_reg_factor_f64(n, reg_type)
             T = L.T @ L
             eye_n = np.eye(n, dtype=np.float64)
-            R_kron = float(sf) * (np.kron(eye_n, T) + np.kron(T, eye_n))
+            R_kron = np.kron(eye_n, T) + np.kron(T, eye_n)
 
-            R_dense = np.asarray(build_dense_reg_2d(n, reg_type, None, sf, dtype=jnp.float64))
+            R_dense = np.asarray(build_dense_reg_2d(n, reg_type, None, dtype=jnp.float64))
             eye_2d = jnp.eye(n * n, dtype=jnp.float64).reshape(n * n, n, n)
             R_mv = np.asarray(
-                jax.vmap(lambda e: reg_matvec_2d(e, reg_type, None, sf).ravel())(eye_2d)
+                jax.vmap(lambda e: reg_matvec_2d(e, reg_type, None).ravel())(eye_2d)
             ).T
-            diag_ref = np.asarray(reg_diag_2d(n, reg_type, None, sf, dtype=jnp.float64)).ravel()
+            diag_ref = np.asarray(reg_diag_2d(n, reg_type, None, dtype=jnp.float64)).ravel()
 
             atol = 1e-12 * max(1.0, float(np.max(np.abs(R_kron))))
             np.testing.assert_allclose(R_dense, R_kron, rtol=1e-13, atol=atol)
@@ -1485,15 +1472,13 @@ def test_reg_stencils_1d_factor_and_dense_2d_consistency_including_n1(reg_type):
         # Adaptive build_dense_reg_2d matches FiniteDifferenceRegularization.matrix for n >= 2.
         for n in (2, 5):
             builder = FiniteDifferenceRegularization(n, reg_type)
-            bbox = tuple(jnp.asarray(v, dtype=jnp.float64) for v in (-0.5, 0.5, -0.5, 0.5))
             scale = jnp.exp(jnp.linspace(-0.7, 1.8, n * n, dtype=jnp.float64))
-            reg_data = builder.make_reg_data(*bbox, scale=scale)
             R_built = np.asarray(
                 build_dense_reg_2d(
-                    n, reg_type, scale.reshape(n, n), reg_data.scale_factor, dtype=jnp.float64,
+                    n, reg_type, scale.reshape(n, n), dtype=jnp.float64,
                 )
             )
-            R_ref = np.asarray(builder.matrix(*bbox, scale=scale))
+            R_ref = np.asarray(builder.matrix(scale=scale, dtype=jnp.float64))
             atol = 1e-12 * max(1.0, float(np.max(np.abs(R_ref))))
             np.testing.assert_allclose(R_built, R_ref, rtol=1e-12, atol=atol)
 
@@ -1510,4 +1495,4 @@ def test_reg_stencils_1d_factor_and_dense_2d_consistency_including_n1(reg_type):
     with pytest.raises(ValueError):
         make_1d_reg_factor_f64(1, "invalid-order")
     with pytest.raises(ValueError):
-        build_dense_reg_2d(1, "invalid-order", None, jnp.asarray(1.0))
+        build_dense_reg_2d(1, "invalid-order", None)
