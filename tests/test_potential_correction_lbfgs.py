@@ -386,7 +386,13 @@ def _mixed_partition(n_source, n_joint, width):
     return tuple(tuple(mixed[i : i + width]) for i in range(0, n_joint, width))
 
 
-@pytest.mark.parametrize("backend", ["dense", "operator"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("dense", marks=pytest.mark.slow),
+        "operator",
+    ],
+)
 def test_float32_fit_matches_same_backend_float64(coupled_case, backend):
     from TinyLensGpu.ObservationModel import (
         LBFGSPotentialCorrection,

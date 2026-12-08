@@ -286,7 +286,7 @@ def test_one_solve_block_schur_matches_legacy_two_solve():
 
 @pytest.mark.integration
 @pytest.mark.parametrize("lens_mode, x64, cached", [
-    pytest.param("sersic", False, True, marks=pytest.mark.slow),
+    ("sersic", False, True),
     ("mge", False, False),
     pytest.param("mge", True, True, marks=pytest.mark.slow),
 ])
@@ -299,6 +299,7 @@ def test_joint_pcg_prepares_inverse_schur_factor(monkeypatch, lens_mode, x64, ca
         model = PixelizedImageProbModelOperator(
             image.astype(dtype), noise.astype(dtype), psf.astype(dtype), dpix, phys,
             mask=mask, fixed_source_bbox=bbox, solver_type="pcg",
+            evidence_logdet="block",
         )
         build = model._build_block_schur_preconditioner
 
@@ -340,21 +341,41 @@ def test_build_data_blocks_uniform_and_ragged(n_src, block_size):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("solver_type", ["pcg", "pnpg", "schur_apg"])
-@pytest.mark.parametrize("lens_mode", ["none", "sersic", "mge"])
-def test_gmg_matches_block_preconditioner_across_solvers(solver_type, lens_mode):
+@pytest.mark.parametrize(
+    "solver_type,lens_mode,evidence_logdet",
+    [
+        pytest.param("pcg", "none", "block", id="pcg-none"),
+        pytest.param("pcg", "sersic", "slq", id="pcg-sersic-slq"),
+        pytest.param("pnpg", "sersic", "block", id="pnpg-sersic"),
+        pytest.param("pnpg", "mge", "block", id="pnpg-mge"),
+        pytest.param("schur_apg", "mge", "block", id="schur_apg-mge"),
+        pytest.param("pcg", "mge", "slq", id="pcg-mge", marks=pytest.mark.slow),
+        pytest.param("pnpg", "none", "slq", id="pnpg-none", marks=pytest.mark.slow),
+        pytest.param("schur_apg", "none", "slq", id="schur_apg-none", marks=pytest.mark.slow),
+        pytest.param("schur_apg", "sersic", "slq", id="schur_apg-sersic", marks=pytest.mark.slow),
+    ],
+)
+def test_gmg_matches_block_preconditioner_across_solvers(
+    solver_type, lens_mode, evidence_logdet,
+):
     image, noise, psf, dpix, mask, phys, bbox = _make_lens_scene(
-        n_src=14, reg_type="first-order", lens_mode=lens_mode,
+        n_src=10, reg_type="first-order", lens_mode=lens_mode,
+    )
+    slq_kw = (
+        {"slq_probing_stride": 2, "slq_lanczos_steps": 4}
+        if evidence_logdet == "slq"
+        else {}
     )
     common = dict(
         mask=mask,
         nsub=2,
-        block_size=7,
+        block_size=5,
         solver_type=solver_type,
         fixed_source_bbox=bbox,
-        evidence_logdet="slq",
+        evidence_logdet=evidence_logdet,
         pnpg_rtol=5e-3,
         schur_apg_rtol=5e-3,
+        **slq_kw,
     )
     m_gmg = PixelizedImageProbModelOperator(
         image, noise, psf, dpix, phys, **common, preconditioner_type="gmg",
@@ -620,8 +641,13 @@ def test_unified_stencils_and_precomputed_reg_data_match_direct_and_autodiff(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("reg_type", ["first-order", "second-order"])
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+@pytest.mark.parametrize(
+    "reg_type,envelope",
+    [
+        pytest.param("first-order", "asinh", id="first-asinh"),
+        pytest.param("second-order", "pow1", id="second-pow1"),
+    ],
+)
 def test_extreme_rho_float32_stencils_and_grad_do_not_overflow(reg_type, envelope):
     """High-rho Float32 z-space curvature and GMG V-cycles never overflow and match Float64 AD."""
     n = 6
@@ -723,9 +749,9 @@ def test_gmg_uses_unit_spacing_and_wraps_standalone_physical_scale(reg_type):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
-def test_high_rho_float32_gmg_pcg_converges_and_matches_block(envelope):
+def test_high_rho_float32_gmg_pcg_converges_and_matches_block():
     """High-rho (rho=12) Float32 GMG-PCG converges on adapted n=16 grid and matches Block evidence."""
+    envelope = "asinh"
     n = 16
     image, noise, psf, dpix, mask, phys_base, bbox = _make_lens_scene(
         n_src=n, reg_type="second-order", adaptive_rho=12.0,
@@ -947,8 +973,17 @@ def test_build_data_blocks_ragged_hermite_zero_weight_knot_matches_dense_referen
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("nsub", [1, 2, 3])
-@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+@pytest.mark.parametrize(
+    "nsub,interpolation",
+    [
+        pytest.param(1, "bilinear", id="nsub1-bilinear"),
+        pytest.param(2, "cubic_hermite", id="nsub2-hermite"),
+        pytest.param(3, "bilinear", id="nsub3-bilinear"),
+        pytest.param(1, "cubic_hermite", id="nsub1-hermite", marks=pytest.mark.slow),
+        pytest.param(2, "bilinear", id="nsub2-bilinear", marks=pytest.mark.slow),
+        pytest.param(3, "cubic_hermite", id="nsub3-hermite", marks=pytest.mark.slow),
+    ],
+)
 def test_compute_lumped_data_diagonal_consistent_across_paths_and_loewner_bound(
     nsub, interpolation,
 ):

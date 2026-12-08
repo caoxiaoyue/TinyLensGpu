@@ -671,6 +671,35 @@ pytest benchmarks              # timing and scaling benchmarks
 pytest --cov=TinyLensGpu --cov-report=term-missing
 ```
 
+For local edits, run the smoke tests or pass the affected files or node IDs
+(either `tests/...` or relative to `tests/`).
+
+```bash
+python tests/run_local.py
+python tests/run_local.py tests/test_prior.py
+python tests/run_local.py 'test_integration.py::TestProbModelIntegration::test_likelihood_computation'
+python tests/run_local.py -m 'not slow' -n 4
+```
+
+The smoke tests cover mass profiles, autodiff, parametric image fitting, dense
+and operator inversion, potential-correction rendering, and prior transforms.
+Use `docs/agents/codebase-map.md` to find regression files for other changes.
+Run `pytest` for the complete core regression before merging.
+
+`run_local.py` enables JAX's on-disk compilation cache across pytest processes.
+It defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/tinylensgpu/jax`, caches short
+compilations as well, and respects existing JAX cache settings. Tests still
+execute all selected assertions. Set `JAX_ENABLE_COMPILATION_CACHE=false` on
+the command line to run with the disk cache disabled.
+
+To profile the non-slow core suite, compare uncached runs on the same device
+and sum the reported durations by test file.
+
+```bash
+JAX_ENABLE_COMPILATION_CACHE=false XLA_PYTHON_CLIENT_PREALLOCATE=false \
+    pytest -q -m 'not slow' --durations=0
+```
+
 Run the suites in separate processes: some example modules change JAX
 precision, working directories, or plotting configuration when imported.
 Use `XLA_PYTHON_CLIENT_PREALLOCATE=false` on memory-constrained GPUs and

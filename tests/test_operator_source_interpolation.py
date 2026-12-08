@@ -86,8 +86,15 @@ def test_hermite_preconditioner_data_blocks_match_native_curvature(imaging):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("joint", [False, True], ids=["source_only", "joint"])
-@pytest.mark.parametrize("solvers", [("cholesky", "pcg"), ("nnls", "pnpg")])
+@pytest.mark.parametrize(
+    "solvers,joint",
+    [
+        pytest.param(("cholesky", "pcg"), False, id="pcg-source_only"),
+        pytest.param(("nnls", "pnpg"), True, id="pnpg-joint"),
+        pytest.param(("cholesky", "pcg"), True, id="pcg-joint", marks=pytest.mark.slow),
+        pytest.param(("nnls", "pnpg"), False, id="pnpg-source_only", marks=pytest.mark.slow),
+    ],
+)
 def test_hermite_operator_inversion_matches_dense(imaging, solvers, joint):
     config, bbox = imaging
     dense_solver, operator_solver = solvers

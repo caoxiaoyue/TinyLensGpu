@@ -53,7 +53,13 @@ def _evidence(loss, noise, prior_logdet, posterior_logdet):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+@pytest.mark.parametrize(
+    "interpolation",
+    [
+        pytest.param("bilinear", marks=pytest.mark.slow),
+        "cubic_hermite",
+    ],
+)
 def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
     interpolation, record_property
 ):
@@ -178,8 +184,15 @@ def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("algorithm", ["single_step", "iterative"])
-@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+@pytest.mark.parametrize(
+    "algorithm,interpolation",
+    [
+        pytest.param("single_step", "bilinear", id="single_step-bilinear"),
+        pytest.param("iterative", "cubic_hermite", id="iterative-hermite"),
+        pytest.param("single_step", "cubic_hermite", id="single_step-hermite", marks=pytest.mark.slow),
+        pytest.param("iterative", "bilinear", id="iterative-bilinear", marks=pytest.mark.slow),
+    ],
+)
 def test_correction_evidence_uses_exact_curvature_principal_blocks(
     interpolation, algorithm, record_property
 ):

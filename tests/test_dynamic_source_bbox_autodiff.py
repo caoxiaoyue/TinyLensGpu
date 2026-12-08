@@ -65,7 +65,11 @@ def _make_models(joint=False, operator=False):
                       **geometry, **kwargs)
         if operator:
             model = PixelizedImageProbModelOperator(
-                **shared, solver_type="pcg", evidence_logdet="slq",
+                **shared,
+                solver_type="pcg",
+                evidence_logdet="slq",
+                slq_probing_stride=2,
+                slq_lanczos_steps=4,
             )
             model.pcg_rtol = 1e-11
             return model
@@ -118,6 +122,7 @@ def test_removed_differentiate_source_bbox_and_detach_bbox_kwargs_rejected():
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_lbfgsb_improves_joint_pcg_slq_evidence_with_dynamic_source_bbox():
     with jax.experimental.enable_x64():
         model = _make_models(joint=True, operator=True)

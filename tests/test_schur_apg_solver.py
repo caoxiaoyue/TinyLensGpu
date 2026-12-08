@@ -1052,7 +1052,9 @@ def test_operator_schur_apg_matches_dense_nnls_and_skips_external_pcg(monkeypatc
     """Joint Schur-APG matches dense NNLS without calling external unconstrained pcg_solve."""
     import TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator as op_mod
 
-    op_model, dense_model = _build_joint_operator_fixture(mge=mge, schur_apg_rtol=1e-5)
+    op_model, dense_model = _build_joint_operator_fixture(
+        mge=mge, evidence_logdet="block", schur_apg_rtol=1e-5,
+    )
 
     def unexpected_pcg(*args, **kwargs):
         raise AssertionError("schur_apg must not run external unconstrained pcg_solve warm-start")

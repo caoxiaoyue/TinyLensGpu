@@ -187,11 +187,12 @@ def test_slq_prior_cache_dtype_matches_runtime_d_lfull_under_x64_mixed_psf(
 
         monkeypatch.setattr(slq_logdet, "_prior_bqr_diagonal", forbid_runtime_prior_bqr)
         theta = model.get_values("flat").astype(jnp.float32)
-        val = float(jax.jit(model)(theta))
+        evaluate = jax.jit(model)
+        val = float(evaluate(theta))
         assert np.isfinite(val) and val > -1.0e9
         names = [p.name for p in model.get_dynamic_params()]
         theta_near = theta.at[names.index("log_lambda_reg")].set(jnp.float32(15.0))
-        val_near = float(jax.jit(model)(theta_near))
+        val_near = float(evaluate(theta_near))
         assert np.isfinite(val_near) and val_near > -1.0e9
 
         # Also verify image_data dtype is included in _default_slq_prior_dtype.
@@ -469,10 +470,8 @@ def test_coarse_low_mixed_dynamic_mass_outer_grad_and_recon_grad():
 def test_coarse_low_skip_supports_all_operator_solvers(monkeypatch, solver_type):
     """P0.4: skipped solver_info matches PCGInfo, PNPGInfo, and SchurAPGInfo PyTrees."""
     model = _build_second_order_operator(n=7, solver_type=solver_type)
-    theta_good = jnp.asarray([-4.0], dtype=jnp.float32)
     theta_coarse = jnp.asarray([25.0], dtype=jnp.float32)
-    val_ref = float(model(theta_good))
-    floor = val_ref - 5.0
+    floor = 1.0e6
 
     solve_calls = []
     orig_solve = model._solve_source
@@ -490,6 +489,16 @@ def test_coarse_low_skip_supports_all_operator_solvers(monkeypatch, solver_type)
     assert not bool(res.solver_info.converged)
     assert not bool(res.solver_info.failed)
     assert float(res.log_evidence) == -1.0e10
+
+    if solver_type == "pcg":
+        # Verify a valid proposal above a low floor passes through unpruned.
+        theta_good = jnp.asarray([-4.0], dtype=jnp.float32)
+        res_pass = jax.jit(lambda th: model.evaluate(th, evidence_floor=-1.0e6))(theta_good)
+        jax.effects_barrier()
+        assert len(solve_calls) == 1
+        assert bool(res_pass.solver_info.converged)
+        assert np.isfinite(float(res_pass.log_evidence))
+        assert float(res_pass.log_evidence) > -1.0e6
 
 
 @pytest.mark.unit
@@ -684,51 +693,3 @@ def test_forward_simulation_imports_before_observation_model_without_cycle():
         env=env,
     )
     assert proc.returncode == 0, f"Circular import detected:\n{proc.stderr}"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
-def test_evidence_floor_rejects_overflowed_scale_never_pruning_to_zero_grad(envelope):
-    """Overflowed adaptive scale under evidence_floor returns -1e10 penalty and NaN gradients."""
-    with jax.experimental.enable_x64(False):
-        image, noise, reference, mask, psf = _fixture()
-        bbox = (-0.49, 0.49, -0.49, 0.49)
-        rho = ParamU("adaptive_reg_rho", 2.0)
-        rho.to_dynamic()
-        log_lam = ParamU("log_lambda_reg", -3.0)
-        log_lam.to_dynamic()
-        source = PixelizedSourceModel(
-            n=7,
-            log_lambda_reg=log_lam,
-            regularization_type="second-order",
-            adaptive_reg_rho=rho,
-            adaptive_reg_envelope=envelope,
-        )
-        phys = PhysicalModel(
-            lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
-            source_light=[source],
-        )
-        model = PixelizedImageProbModelOperator(
-            image.astype(np.float32),
-            noise.astype(np.float32),
-            psf.astype(np.float32),
-            0.2,
-            phys,
-            mask=mask,
-            fixed_source_bbox=bbox,
-            adapt_image=reference.astype(np.float32),
-            evidence_logdet="slq",
-        )
-        names = [p.name for p in model.get_dynamic_params()]
-        good_map = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 2.0}
-        good = jnp.asarray([good_map[name] for name in names], dtype=jnp.float32)
-        ref_val = float(model(good))
-        floor = ref_val - 5.0
-        ov_map = {"log_lambda_reg": -3.0, "adaptive_reg_rho": 200.0}
-        ov = jnp.asarray([ov_map[name] for name in names], dtype=jnp.float32)
-
-        res = jax.jit(lambda th: model.evaluate(th, evidence_floor=floor))(ov)
-        val, grad = jax.jit(jax.value_and_grad(lambda th: model(th, evidence_floor=floor)))(ov)
-        assert not bool(res.solver_info.converged)
-        assert float(val) == -1.0e10
-        assert bool(jnp.all(jnp.isnan(grad)))

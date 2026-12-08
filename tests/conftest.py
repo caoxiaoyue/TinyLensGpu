@@ -3,6 +3,9 @@ Pytest configuration and shared fixtures for TinyLensGpu tests.
 """
 import pytest
 import numpy as np
+
+# Initialize TinyLensGpu's default Caskade JAX backend before collecting test modules.
+import TinyLensGpu  # noqa: F401
 import jax.numpy as jnp
 
 

@@ -111,9 +111,19 @@ def test_subpixel_seed_tracing_covers_all_seed_subpixels_with_zero_padding():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("nsub", [1, 3])
-@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
-@pytest.mark.parametrize("use_disk_support", [False, True])
+@pytest.mark.parametrize(
+    "nsub,interpolation,use_disk_support",
+    [
+        pytest.param(1, "bilinear", False, id="nsub1-bilinear-seed"),
+        pytest.param(1, "cubic_hermite", True, id="nsub1-hermite-disk"),
+        pytest.param(3, "bilinear", True, id="nsub3-bilinear-disk"),
+        pytest.param(3, "cubic_hermite", False, id="nsub3-hermite-seed"),
+        pytest.param(1, "bilinear", True, id="nsub1-bilinear-disk", marks=pytest.mark.slow),
+        pytest.param(1, "cubic_hermite", False, id="nsub1-hermite-seed", marks=pytest.mark.slow),
+        pytest.param(3, "bilinear", False, id="nsub3-bilinear-seed", marks=pytest.mark.slow),
+        pytest.param(3, "cubic_hermite", True, id="nsub3-hermite-disk", marks=pytest.mark.slow),
+    ],
+)
 def test_dense_and_operator_parity_with_source_support_mask(nsub, interpolation, use_disk_support):
     """Dense and operator forward, adjoint, and MAP reconstructions match with source_support_mask."""
     data_mask, seed_mask, disk_support_mask = _make_masks(20, 0.1)
@@ -197,8 +207,17 @@ def test_source_support_mask_is_pre_psf_and_keeps_zero_rows_constant_across_gamm
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("with_lens_light", [False, True])
-@pytest.mark.parametrize("evidence_logdet", ["slq", "overlap", "block"])
+@pytest.mark.parametrize(
+    "with_lens_light,evidence_logdet",
+    [
+        pytest.param(False, "slq", id="source-slq"),
+        pytest.param(True, "overlap", id="joint-overlap"),
+        pytest.param(True, "block", id="joint-block"),
+        pytest.param(True, "slq", id="joint-slq", marks=pytest.mark.slow),
+        pytest.param(False, "overlap", id="source-overlap", marks=pytest.mark.slow),
+        pytest.param(False, "block", id="source-block", marks=pytest.mark.slow),
+    ],
+)
 def test_prob_models_accept_source_support_mask_and_agree(with_lens_light, evidence_logdet):
     """Dense and Operator prob models produce matching reconstructions with source_support_mask."""
     data_mask, seed_mask, _ = _make_masks(20, 0.1)
@@ -217,11 +236,16 @@ def test_prob_models_accept_source_support_mask_and_agree(with_lens_light, evide
         mask=data_mask, source_seed_mask=seed_mask, source_support_mask=seed_mask,
         solver_type="cholesky",
     )
+    slq_kw = (
+        {"slq_probing_stride": 2, "slq_lanczos_steps": 4}
+        if evidence_logdet == "slq"
+        else {}
+    )
     op_model = PixelizedImageProbModelOperator(
         image_data=image, noise_map=noise, psf_kernel=psf, dpix=0.1, nsub=2,
         phys_model=_make_phys(gamma=2.2, source_n=10, with_lens_light=with_lens_light),
         mask=data_mask, source_seed_mask=seed_mask, source_support_mask=seed_mask,
-        solver_type="pcg", evidence_logdet=evidence_logdet,
+        solver_type="pcg", evidence_logdet=evidence_logdet, **slq_kw,
     )
 
     res_dense = dense_model.evaluate()

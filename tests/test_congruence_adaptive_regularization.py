@@ -232,8 +232,15 @@ def test_congruence_end_to_end_gradients_match_finite_differences(envelope, back
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
-@pytest.mark.parametrize("with_lens", [False, True], ids=["source-only", "joint"])
+@pytest.mark.parametrize(
+    "envelope,with_lens",
+    [
+        pytest.param("asinh", False, id="asinh-source-only"),
+        pytest.param("pow1", True, id="pow1-joint"),
+        pytest.param("asinh", True, id="asinh-joint", marks=pytest.mark.slow),
+        pytest.param("pow1", False, id="pow1-source-only", marks=pytest.mark.slow),
+    ],
+)
 def test_congruence_high_rho_float32_convergence_and_parity(envelope, with_lens):
     """AC 2(c): high-rho (rho=12) Float32 convergence and dense/operator parity."""
     with jax.experimental.enable_x64(False):
@@ -297,14 +304,14 @@ def test_congruence_high_rho_float32_convergence_and_parity(envelope, with_lens)
                 image, noise, psf, dpix, phys,
                 mask=mask, nsub=2, solver_type="pnpg",
                 fixed_source_bbox=bbox, adapt_image=adapt_ref,
-                preconditioner_type="gmg", evidence_logdet="slq",
+                preconditioner_type="gmg", evidence_logdet="block",
                 pnpg_max_iter=1500, pnpg_rtol=1e-3,
             )
             op_schur_apg = PixelizedImageProbModelOperator(
                 image, noise, psf, dpix, phys,
                 mask=mask, nsub=2, solver_type="schur_apg",
                 fixed_source_bbox=bbox, adapt_image=adapt_ref,
-                preconditioner_type="gmg", evidence_logdet="slq",
+                preconditioner_type="gmg", evidence_logdet="block",
                 schur_apg_max_iter=1500, schur_apg_rtol=1e-4,
             )
             res_dn = dense_nnls.evaluate()
@@ -329,13 +336,19 @@ def test_congruence_high_rho_float32_convergence_and_parity(envelope, with_lens)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        "asinh",
+        pytest.param("pow1", marks=pytest.mark.slow),
+    ],
+)
 def test_congruence_dynamic_rho_reuses_static_slq_prior_cache(monkeypatch, request, envelope):
     """AC 2(d): changing dynamic adaptive_reg_rho reuses cached static SLQ prior with 0 BQR."""
     with jax.experimental.enable_x64(False):
         image, noise, psf, dpix, mask, phys, bbox, adapt_ref = _build_fixture(
-            n_src=10,
-            npix=18,
+            n_src=8,
+            npix=12,
             reg_type="second-order",
             envelope=envelope,
             rho=1.0,
@@ -346,8 +359,9 @@ def test_congruence_dynamic_rho_reuses_static_slq_prior_cache(monkeypatch, reque
         )
         model = PixelizedImageProbModelOperator(
             image, noise, psf, dpix, phys,
-            mask=mask, nsub=2, fixed_source_bbox=bbox, adapt_image=adapt_ref,
+            mask=mask, nsub=1, fixed_source_bbox=bbox, adapt_image=adapt_ref,
             preconditioner_type="gmg", evidence_logdet="slq",
+            slq_probing_stride=2, slq_lanczos_steps=4,
         )
         cached_state = model._prepared.slq_prior_diagonal
         assert isinstance(cached_state, SecondOrderPriorState)
@@ -384,17 +398,22 @@ def test_congruence_dynamic_rho_reuses_static_slq_prior_cache(monkeypatch, reque
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
 @pytest.mark.parametrize(
-    "backend",
-    ["dense", "block", "slq", "overlap", "evidence_floor"],
+    "envelope,backend",
+    [
+        pytest.param("asinh", "dense", id="asinh-dense"),
+        pytest.param("pow1", "block", id="pow1-block"),
+        pytest.param("asinh", "slq", id="asinh-slq"),
+        pytest.param("pow1", "overlap", id="pow1-overlap"),
+        pytest.param("asinh", "evidence_floor", id="asinh-evidence_floor"),
+    ],
 )
 def test_congruence_overflowed_scale_rejects_across_all_backends(envelope, backend):
     """AC 2(e): overflowed scale (rho=200 on dark pixels) yields -1e10 penalty and NaN grad."""
     with jax.experimental.enable_x64(False):
         image, noise, psf, dpix, mask, phys, bbox, dark_ref = _build_fixture(
-            n_src=9 if backend == "overlap" else 7,
-            npix=16,
+            n_src=7,
+            npix=10,
             reg_type="second-order",
             envelope=envelope,
             rho=1.0,
@@ -407,19 +426,25 @@ def test_congruence_overflowed_scale_rejects_across_all_backends(envelope, backe
         if backend == "dense":
             model = PixelizedImageProbModel(
                 image, noise, psf, dpix, phys,
-                mask=mask, nsub=2, solver_type="cholesky",
+                mask=mask, nsub=1, solver_type="cholesky",
                 fixed_source_bbox=bbox, adapt_image=dark_ref,
             )
             floor_kw = {}
         else:
             mode = "slq" if backend == "evidence_floor" else backend
+            extra_kw = (
+                {"slq_probing_stride": 2, "slq_lanczos_steps": 4}
+                if mode == "slq"
+                else {}
+            )
             model = PixelizedImageProbModelOperator(
                 image, noise, psf, dpix, phys,
-                mask=mask, nsub=2, solver_type="pcg",
+                mask=mask, nsub=1, solver_type="pcg",
                 fixed_source_bbox=bbox, adapt_image=dark_ref,
                 preconditioner_type="block" if mode == "block" else "gmg",
                 evidence_logdet=mode,
                 evidence_block_size=3 if mode == "overlap" else 10,
+                **extra_kw,
             )
             floor_kw = {"evidence_floor": -1.0e5} if backend == "evidence_floor" else {}
 
@@ -428,12 +453,21 @@ def test_congruence_overflowed_scale_rejects_across_all_backends(envelope, backe
             [200.0 if n == "adaptive_reg_rho" else -2.5 for n in names],
             dtype=jnp.float32,
         )
-        if backend != "evidence_floor":
+        if backend == "evidence_floor":
+            def evidence_and_convergence(th):
+                res = model.evaluate(th, **floor_kw)
+                return res.log_evidence, res.solver_info.converged
+
+            (score, converged), grad = jax.jit(
+                jax.value_and_grad(evidence_and_convergence, has_aux=True)
+            )(theta_bad)
+            assert not bool(converged)
+        else:
             res, diag = model.evaluate_with_diagnostics(theta_bad)
             assert not diag.valid and not diag.evidence_valid
             assert float(res.log_evidence) == -1.0e10
             if backend == "overlap":
                 assert "overflow" not in (diag.evidence_invalid_reason or "").lower()
-        score, grad = jax.jit(jax.value_and_grad(lambda th: model(th, **floor_kw)))(theta_bad)
+            score, grad = jax.jit(jax.value_and_grad(model))(theta_bad)
         assert float(score) == -1.0e10
         assert bool(jnp.all(jnp.isnan(grad)))

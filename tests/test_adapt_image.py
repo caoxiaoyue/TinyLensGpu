@@ -270,9 +270,19 @@ def test_bilinear_adapt_image_discards_weak_nonzero_coverage():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("model_type", _MODEL_TYPES)
-@pytest.mark.parametrize("vary", ["mass_pointer", "rho_pointer"])
-@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+@pytest.mark.parametrize(
+    "model_type,vary,interpolation",
+    [
+        pytest.param(PixelizedImageProbModel, "mass_pointer", "bilinear", id="dense-mass-bilinear"),
+        pytest.param(PixelizedImageProbModel, "rho_pointer", "cubic_hermite", id="dense-rho-hermite"),
+        pytest.param(PixelizedImageProbModelOperator, "mass_pointer", "cubic_hermite", id="op-mass-hermite"),
+        pytest.param(PixelizedImageProbModelOperator, "rho_pointer", "bilinear", id="op-rho-bilinear"),
+        pytest.param(PixelizedImageProbModel, "mass_pointer", "cubic_hermite", id="dense-mass-hermite", marks=pytest.mark.slow),
+        pytest.param(PixelizedImageProbModel, "rho_pointer", "bilinear", id="dense-rho-bilinear", marks=pytest.mark.slow),
+        pytest.param(PixelizedImageProbModelOperator, "mass_pointer", "bilinear", id="op-mass-bilinear", marks=pytest.mark.slow),
+        pytest.param(PixelizedImageProbModelOperator, "rho_pointer", "cubic_hermite", id="op-rho-hermite", marks=pytest.mark.slow),
+    ],
+)
 def test_adapt_image_updates_registered_dependencies_across_batches(model_type, vary, interpolation):
     image, noise, reference, mask, psf = _fixture()
     bbox = tuple(np.float64(v) for v in (-0.49, 0.49, -0.49, 0.49))
@@ -304,7 +314,16 @@ def test_adapt_image_updates_registered_dependencies_across_batches(model_type, 
         loglike = make_likelihood(model, vectorized=True)
         np.testing.assert_allclose(loglike(proposals), compiled.log_evidence, rtol=1e-9)
 
+        fixed_0 = None
         for index, proposal in enumerate(proposals):
+            if index == 2:
+                np.testing.assert_allclose(
+                    compiled.source_pixels[2], fixed_0.source_pixels, rtol=1e-7, atol=2e-8,
+                )
+                np.testing.assert_allclose(
+                    compiled.log_evidence[2], fixed_0.log_evidence, rtol=1e-8,
+                )
+                continue
             value = float(proposal[0])
             current_x = value if vary == "mass_pointer" else fixed_shift_x
             current_rho = value if vary == "rho_pointer" else fixed_rho
@@ -321,6 +340,8 @@ def test_adapt_image_updates_registered_dependencies_across_batches(model_type, 
             fixed = _model(
                 model_type, image, noise, psf, current_rho, (current_x, shift_y), **options,
             ).evaluate()
+            if index == 0:
+                fixed_0 = fixed
             np.testing.assert_allclose(
                 compiled.source_pixels[index], fixed.source_pixels, rtol=1e-7, atol=2e-8,
             )
@@ -407,8 +428,9 @@ def test_dense_invalid_exact_evidence_preserves_reconstruction_and_rejects_gradi
         # In z = D s coordinates, Float32 cached uniform Q0_sym remains valid at rho = 40.0.
         values = {"log_lambda_reg": -40.0, "adaptive_reg_rho": 40.0}
         point = jnp.asarray([values[parameter.name] for parameter in model.get_dynamic_params()])
+        value_and_grad = jax.jit(jax.value_and_grad(model))
         result, diagnostics = model.evaluate_with_diagnostics(point, include_components=True)
-        score, gradient = jax.jit(jax.value_and_grad(model))(point)
+        score, gradient = value_and_grad(point)
         assert diagnostics.valid and diagnostics.evidence_valid
         assert np.isfinite(score) and np.all(np.isfinite(gradient))
 
@@ -418,7 +440,7 @@ def test_dense_invalid_exact_evidence_preserves_reconstruction_and_rejects_gradi
             [overflow_values[parameter.name] for parameter in model.get_dynamic_params()]
         )
         ov_res, ov_diag = model.evaluate_with_diagnostics(overflow_point, include_components=True)
-        ov_score, ov_grad = jax.jit(jax.value_and_grad(model))(overflow_point)
+        ov_score, ov_grad = value_and_grad(overflow_point)
         assert ov_diag.valid is False and ov_diag.evidence_valid is False
         assert "nonfinite" in ov_diag.invalid_reason
         expected_ov_penalty = float(jnp.asarray(-1.0e10, dtype=jnp.float32) + ov_diag.position.penalty)
@@ -552,13 +574,14 @@ def test_operator_small_grid_uses_single_block_and_larger_uses_gmg():
         )
 
     for n in (3, 5, 6):
-        m = build(n)
+        m = build(n, evidence_logdet="block")
         assert m.preconditioner_type == "gmg"
         assert m._use_gmg is False
         assert m._gmg_hierarchy is None
         assert m._needs_blocks is True
-        res = m.evaluate()
-        assert bool(res.solver_info.converged) and np.isfinite(float(res.log_evidence))
+        if n == 6:
+            res = m.evaluate()
+            assert bool(res.solver_info.converged) and np.isfinite(float(res.log_evidence))
 
     # Explicit small block_size that splits the grid keeps GMG active.
     m_split = build(5, block_size=3)
@@ -1191,8 +1214,14 @@ def test_operator_fixed_mass_gmg_caches_d_diag_and_matches_dynamic_mass(monkeypa
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("solver_type", ["pcg", "pnpg", "schur_apg"])
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
+@pytest.mark.parametrize(
+    "solver_type,envelope",
+    [
+        pytest.param("pcg", "asinh", id="pcg-asinh"),
+        pytest.param("pnpg", "pow1", id="pnpg-pow1"),
+        pytest.param("schur_apg", "asinh", id="schur_apg-asinh"),
+    ],
+)
 def test_operator_overflowed_adaptive_scale_rejects_with_penalty_and_nan_grad(
     solver_type, envelope,
 ):

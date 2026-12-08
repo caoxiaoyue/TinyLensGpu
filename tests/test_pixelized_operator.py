@@ -170,13 +170,19 @@ def _assert_square_bbox(source_bbox):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("model_cls,solver", [
-    (PixelizedImageProbModel, "cholesky"),
-    (PixelizedImageProbModel, "nnls"),
-    (PixelizedImageProbModelOperator, "pcg"),
-    (PixelizedImageProbModelOperator, "pnpg"),
-])
-@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize(
+    "model_cls,solver,joint",
+    [
+        pytest.param(PixelizedImageProbModel, "cholesky", False, id="dense-cholesky-source"),
+        pytest.param(PixelizedImageProbModel, "nnls", True, id="dense-nnls-joint"),
+        pytest.param(PixelizedImageProbModelOperator, "pcg", True, id="op-pcg-joint"),
+        pytest.param(PixelizedImageProbModelOperator, "pnpg", False, id="op-pnpg-source"),
+        pytest.param(PixelizedImageProbModel, "cholesky", True, id="dense-cholesky-joint", marks=pytest.mark.slow),
+        pytest.param(PixelizedImageProbModel, "nnls", False, id="dense-nnls-source", marks=pytest.mark.slow),
+        pytest.param(PixelizedImageProbModelOperator, "pcg", False, id="op-pcg-source", marks=pytest.mark.slow),
+        pytest.param(PixelizedImageProbModelOperator, "pnpg", True, id="op-pnpg-joint", marks=pytest.mark.slow),
+    ],
+)
 def test_evaluate_shares_one_solve_and_preserves_legacy_outputs(monkeypatch, model_cls, solver, joint):
     if joint:
         image, noise, phys = _make_joint_test_data()
@@ -229,13 +235,13 @@ def test_fixed_cache_bypasses_preparation_and_matches_dynamic_path(
     psf = jnp.asarray([[0.0, 0.15, 0.05], [0.0, 0.5, 0.2], [0.0, 0.1, 0.0]])
     mask = np.zeros((10, 10), dtype=bool)
     mask[0, :] = True
-    image, noise, _, _ = _make_test_data(psf=psf, mask=mask, nsub=4)
+    image, noise, _, _ = _make_test_data(psf=psf, mask=mask, nsub=2)
     source = PixelizedSourceModel(
         n=n, log_lambda_reg=_pix_src().log_lambda_reg,
         regularization_type=reg_type, adaptive_reg_rho=1.0,
     )
     phys = _phys_model(source)
-    kwargs = dict(mask=mask, nsub=4, block_size=block_size, evidence_logdet="block",
+    kwargs = dict(mask=mask, nsub=2, block_size=block_size, evidence_logdet="block",
                   fixed_source_bbox=_fixed_bbox(), adapt_image=image)
     cached = PixelizedImageProbModelOperator(image, noise, psf, 0.08, phys, **kwargs)
     reference = PixelizedImageProbModelOperator(image, noise, psf, 0.08, phys, **kwargs)
@@ -1556,7 +1562,7 @@ def test_dynamic_adaptive_pixel_prior_uses_the_proposal_grid(reg_type, n):
         adapt_image=reference, source_bbox_padding=0.125,
     )
     dense = PixelizedImageProbModel(**kwargs)
-    operator = PixelizedImageProbModelOperator(**kwargs)
+    operator = PixelizedImageProbModelOperator(**kwargs, evidence_logdet="block")
     scales = []
 
     for model in (dense, operator):
@@ -1702,6 +1708,8 @@ def test_operator_joint_inversion_supports_ragged_source_blocks(solver_type):
         0.08,
         phys,
         block_size=10,
+        preconditioner_type="block",
+        evidence_logdet="block",
         solver_type=solver_type,
     )
 
@@ -2798,9 +2806,19 @@ def _operator_effective_dof_reference(model, bbox, block_size, scale):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("solver", ["pcg", "pnpg"])
-@pytest.mark.parametrize("block_size", [2, 5])
-@pytest.mark.parametrize("rho", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "solver,block_size,rho",
+    [
+        pytest.param("pcg", 2, 0.0, id="pcg-b2-uniform"),
+        pytest.param("pcg", 5, 1.0, id="pcg-b5-adapt"),
+        pytest.param("pnpg", 2, 1.0, id="pnpg-b2-adapt"),
+        pytest.param("pnpg", 5, 0.0, id="pnpg-b5-uniform"),
+        pytest.param("pcg", 2, 1.0, id="pcg-b2-adapt", marks=pytest.mark.slow),
+        pytest.param("pcg", 5, 0.0, id="pcg-b5-uniform", marks=pytest.mark.slow),
+        pytest.param("pnpg", 2, 0.0, id="pnpg-b2-uniform", marks=pytest.mark.slow),
+        pytest.param("pnpg", 5, 1.0, id="pnpg-b5-adapt", marks=pytest.mark.slow),
+    ],
+)
 def test_operator_diagnostics_effective_dof_matches_block_reference(solver, block_size, rho):
     """Source-only effective parameters match an independent block trace."""
     image, noise, phys, _ = _make_test_data()
@@ -3166,7 +3184,13 @@ def test_average_subpixels_with_groups_matches_segment_sum_and_is_repeatable():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("evidence_logdet", ["block", "overlap"])
+@pytest.mark.parametrize(
+    "evidence_logdet",
+    [
+        pytest.param("block", marks=pytest.mark.slow),
+        "overlap",
+    ],
+)
 def test_operator_joint_batch_likelihood_repeatable_under_weak_reg(evidence_logdet):
     """Joint source/lens-light batched likelihood is repeatable across repeats and chunks
     even when a bright unit lens-light basis is combined with weak source regularization.
@@ -3404,9 +3428,23 @@ def test_precompute_operator_data_populates_traced_beta_active_without_extra_def
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
-@pytest.mark.parametrize("solver_pair", [("cholesky", "pcg"), ("nnls", "pnpg"), ("nnls", "schur_apg")])
-@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize(
+    "envelope,solver_pair,joint",
+    [
+        pytest.param("asinh", ("cholesky", "pcg"), False, id="asinh-pcg-source"),
+        pytest.param("pow1", ("cholesky", "pcg"), True, id="pow1-pcg-joint"),
+        pytest.param("pow1", ("nnls", "pnpg"), False, id="pow1-pnpg-source"),
+        pytest.param("asinh", ("nnls", "pnpg"), True, id="asinh-pnpg-joint"),
+        pytest.param("asinh", ("nnls", "schur_apg"), False, id="asinh-schur_apg-source"),
+        pytest.param("pow1", ("nnls", "schur_apg"), True, id="pow1-schur_apg-joint"),
+        pytest.param("pow1", ("cholesky", "pcg"), False, id="pow1-pcg-source", marks=pytest.mark.slow),
+        pytest.param("asinh", ("cholesky", "pcg"), True, id="asinh-pcg-joint", marks=pytest.mark.slow),
+        pytest.param("asinh", ("nnls", "pnpg"), False, id="asinh-pnpg-source", marks=pytest.mark.slow),
+        pytest.param("pow1", ("nnls", "pnpg"), True, id="pow1-pnpg-joint", marks=pytest.mark.slow),
+        pytest.param("pow1", ("nnls", "schur_apg"), False, id="pow1-schur_apg-source", marks=pytest.mark.slow),
+        pytest.param("asinh", ("nnls", "schur_apg"), True, id="asinh-schur_apg-joint", marks=pytest.mark.slow),
+    ],
+)
 def test_operator_float64_congruence_parity_with_dense_and_block_evidence(
     envelope, solver_pair, joint,
 ):
@@ -3590,8 +3628,17 @@ def test_float32_observations_with_float64_bbox_keep_float64_prior_blocks():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("evidence_logdet", ["block", "overlap", "slq"])
-@pytest.mark.parametrize("preconditioner_type", ["gmg", "block"])
+@pytest.mark.parametrize(
+    "preconditioner_type,evidence_logdet",
+    [
+        pytest.param("gmg", "block", id="gmg-block"),
+        pytest.param("block", "overlap", id="block-overlap"),
+        pytest.param("gmg", "slq", id="gmg-slq"),
+        pytest.param("block", "block", id="block-block", marks=pytest.mark.slow),
+        pytest.param("gmg", "overlap", id="gmg-overlap", marks=pytest.mark.slow),
+        pytest.param("block", "slq", id="block-slq", marks=pytest.mark.slow),
+    ],
+)
 def test_fixed_mass_without_fixed_source_bbox_caches_operator_mapping_and_logdet(
     monkeypatch, evidence_logdet, preconditioner_type,
 ):

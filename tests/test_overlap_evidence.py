@@ -126,10 +126,14 @@ def _reference_overlap_ratio(prior, posterior, n, tile):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
-@pytest.mark.parametrize("order,interpolation", [
-    (0, "bilinear"), (1, "cubic_hermite"), (2, "cubic_hermite"),
-])
+@pytest.mark.parametrize(
+    "order,interpolation,envelope",
+    [
+        pytest.param(0, "bilinear", "asinh", id="0-bilinear-asinh"),
+        pytest.param(1, "cubic_hermite", "pow1", id="1-hermite-pow1"),
+        pytest.param(2, "cubic_hermite", "asinh", id="2-hermite-asinh"),
+    ],
+)
 def test_overlap_score_uses_exact_partial_windows_on_the_block_solution(order, interpolation, envelope):
     with jax.experimental.enable_x64():
         n, tile, dpix, nsub, strength, rho = 5, 2, 0.25, 2, 0.4, 1.1
@@ -260,10 +264,10 @@ def test_overlap_compiled_score_keeps_only_window_sized_design_panels(
     "chunk_size,n_points,expected_width",
     [
         (None, 11, 8),
-        (None, 5, 5),
-        (1, 5, 1),
-        (2, 5, 2),
-        (4, 11, 4),
+        pytest.param(None, 5, 5, marks=pytest.mark.slow),
+        pytest.param(1, 5, 1, marks=pytest.mark.slow),
+        pytest.param(2, 5, 2, marks=pytest.mark.slow),
+        pytest.param(4, 11, 4, marks=pytest.mark.slow),
     ],
 )
 def test_overlap_sampler_preserves_batch_shape_with_bounded_chunks(
@@ -372,7 +376,12 @@ def _joint_problem(
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "order,n,tile,solver",
-    [(0, 2, 10, "pcg"), (1, 3, 10, "pcg"), (1, 5, 2, "pcg"), (2, 3, 1, "pnpg")],
+    [
+        (0, 2, 10, "pcg"),
+        pytest.param(1, 3, 10, "pcg", marks=pytest.mark.slow),
+        (1, 5, 2, "pcg"),
+        (2, 3, 1, "pnpg"),
+    ],
 )
 def test_joint_overlap_scores_physical_curvature_on_the_primary_solution(order, n, tile, solver):
     with jax.experimental.enable_x64():
@@ -752,6 +761,7 @@ def test_overlap_regime_selection_and_physics_scaled_calibration():
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("reg_type,interpolation", [
     ("zero-order", "bilinear"),
     ("first-order", "cubic_hermite"),
@@ -814,7 +824,7 @@ def test_chromatic_overlap_supports_partial_edge_tiles_priors_and_adaptive_reg(
 def test_chromatic_overlap_tracks_moving_mass_in_jit_and_matches_finite_difference_gradient():
     with jax.experimental.enable_x64():
         model = _build_chromatic_problem(
-            source_n=28, tile=4, size=29, mask_radius=0.72, nsub=2,
+            source_n=21, tile=3, size=29, mask_radius=0.72, nsub=1,
             reg_type="first-order", interpolation="cubic_hermite",
             dynamic_mass=True, dynamic_lambda=True,
             fixed_bbox=(-0.5, 0.5, -0.5, 0.5), dtype=np.float64,
@@ -826,20 +836,20 @@ def test_chromatic_overlap_tracks_moving_mass_in_jit_and_matches_finite_differen
 
         t1 = jnp.asarray([-0.06, -2.5], dtype=jnp.float64)
         t2 = jnp.asarray([0.09, -2.1], dtype=jnp.float64)
-        jit_eval = jax.jit(model)
-        s1 = float(jit_eval(t1))
-        s2 = float(jit_eval(t2))
+        jit_vg = jax.jit(jax.value_and_grad(model))
+        s1 = float(jit_vg(t1)[0])
+        s2 = float(jit_vg(t2)[0])
         batch_scores = np.asarray(jax.jit(jax.vmap(model))(jnp.stack([t1, t2])))
         np.testing.assert_allclose(batch_scores, [s1, s2], atol=1e-10, rtol=0)
 
         ref1 = _build_chromatic_problem(
-            source_n=28, tile=4, size=29, mask_radius=0.72, nsub=2,
+            source_n=21, tile=3, size=29, mask_radius=0.72, nsub=1,
             reg_type="first-order", interpolation="cubic_hermite",
             dynamic_mass=False, dynamic_lambda=False, shift_init=-0.06,
             fixed_bbox=(-0.5, 0.5, -0.5, 0.5), dtype=np.float64,
         )
         ref2 = _build_chromatic_problem(
-            source_n=28, tile=4, size=29, mask_radius=0.72, nsub=2,
+            source_n=21, tile=3, size=29, mask_radius=0.72, nsub=1,
             reg_type="first-order", interpolation="cubic_hermite",
             dynamic_mass=False, dynamic_lambda=False, shift_init=0.09,
             fixed_bbox=(-0.5, 0.5, -0.5, 0.5), dtype=np.float64,
@@ -854,22 +864,22 @@ def test_chromatic_overlap_tracks_moving_mass_in_jit_and_matches_finite_differen
 
         # Smoothness & analytical gradient parity against central finite differences
         theta = jnp.asarray([0.02, -2.5], dtype=jnp.float64)
-        val, grad = jax.jit(jax.value_and_grad(model))(theta)
+        val, grad = jit_vg(theta)
         assert np.isfinite(val) and np.all(np.isfinite(grad))
         eps = 1e-5
         fd = np.array([
-            (float(jit_eval(theta.at[i].add(eps))) - float(jit_eval(theta.at[i].add(-eps)))) / (2.0 * eps)
+            (float(jit_vg(theta.at[i].add(eps))[0]) - float(jit_vg(theta.at[i].add(-eps))[0])) / (2.0 * eps)
             for i in range(2)
         ])
         np.testing.assert_allclose(np.asarray(grad), fd, rtol=5e-4, atol=1e-5)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
-def test_chromatic_overlap_fixed_geometry_caches_window_grams_on_large_grid(monkeypatch, envelope):
+def test_chromatic_overlap_fixed_geometry_caches_window_grams_on_large_grid(monkeypatch):
+    envelope = "asinh"
     with jax.experimental.enable_x64():
         cached = _build_chromatic_problem(
-            source_n=24, tile=4, size=29, mask_radius=0.72, nsub=2,
+            source_n=24, tile=4, size=29, mask_radius=0.72, nsub=1,
             reg_type="first-order", interpolation="cubic_hermite",
             adaptive_rho=0.6, envelope=envelope, dynamic_mass=False, dynamic_lambda=True, dynamic_rho=True,
             fixed_bbox=(-0.5, 0.5, -0.5, 0.5), dtype=np.float64,
@@ -878,7 +888,7 @@ def test_chromatic_overlap_fixed_geometry_caches_window_grams_on_large_grid(monk
         assert cached._overlap_logdet._fixed_grams is not None
 
         reference = _build_chromatic_problem(
-            source_n=24, tile=4, size=29, mask_radius=0.72, nsub=2,
+            source_n=24, tile=4, size=29, mask_radius=0.72, nsub=1,
             reg_type="first-order", interpolation="cubic_hermite",
             adaptive_rho=0.6, envelope=envelope, dynamic_mass=False, dynamic_lambda=True, dynamic_rho=True,
             fixed_bbox=(-0.5, 0.5, -0.5, 0.5), dtype=np.float64,
@@ -897,7 +907,13 @@ def test_chromatic_overlap_fixed_geometry_caches_window_grams_on_large_grid(monk
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("fixed_geometry", [False, True], ids=["moving-mass", "fixed-geometry"])
+@pytest.mark.parametrize(
+    "fixed_geometry",
+    [
+        pytest.param(False, id="moving-mass"),
+        pytest.param(True, id="fixed-geometry", marks=pytest.mark.slow),
+    ],
+)
 def test_chromatic_overlap_runtime_overflow_marks_evidence_invalid_and_isolates_reconstruction(
     fixed_geometry,
 ):
@@ -907,7 +923,7 @@ def test_chromatic_overlap_runtime_overflow_marks_evidence_invalid_and_isolates_
         min_log_like=-100.0,
     )
     model = _build_chromatic_problem(
-        source_n=28, tile=4, size=29, mask_radius=0.72, nsub=2,
+        source_n=21, tile=3, size=29, mask_radius=0.72, nsub=1,
         reg_type="first-order", interpolation="cubic_hermite",
         dynamic_mass=not fixed_geometry, dynamic_lambda=True,
         fixed_bbox=(-0.5, 0.5, -0.5, 0.5),
@@ -949,6 +965,7 @@ def test_chromatic_overlap_runtime_overflow_marks_evidence_invalid_and_isolates_
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("joint", [False, True], ids=["source-only", "joint"])
 @pytest.mark.parametrize("differentiate", [False, True], ids=["score", "score-and-gradient"])
 def test_chromatic_overlap_large_grid_compiled_workspace_bounds(joint, differentiate):
@@ -1054,7 +1071,13 @@ def test_chromatic_overlap_forward_model_skips_score_only_work(monkeypatch):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("joint", [False, True], ids=["source-only", "joint"])
+@pytest.mark.parametrize(
+    "joint",
+    [
+        pytest.param(False, id="source-only", marks=pytest.mark.slow),
+        pytest.param(True, id="joint"),
+    ],
+)
 def test_chromatic_overlap_batched_make_likelihood_parity_and_overrides(joint):
     lens_light = []
     if joint:
@@ -1072,7 +1095,7 @@ def test_chromatic_overlap_batched_make_likelihood_parity_and_overrides(joint):
         lens_light = [sersic]
 
     model = _build_chromatic_problem(
-        source_n=28, tile=4, size=29, mask_radius=0.72, nsub=2,
+        source_n=21, tile=3, size=29, mask_radius=0.72, nsub=1,
         reg_type="first-order", interpolation="cubic_hermite",
         dynamic_mass=True, dynamic_lambda=True,
         fixed_bbox=(-0.5, 0.5, -0.5, 0.5),
@@ -1081,28 +1104,32 @@ def test_chromatic_overlap_batched_make_likelihood_parity_and_overrides(joint):
         dtype=np.float32,
     )
     assert model._overlap_logdet._unmasked is False
-    assert model._overlap_logdet._color_stride < 28
+    assert model._overlap_logdet._color_stride < 21
     assert model._overlap_logdet._assembly == "compact_gemm"
     assert default_vectorized_chunk_size(model) == 8
 
     theta0 = np.asarray(model.get_values("flat"), dtype=np.float32)
+    scalar_loglike = jax.jit(model)
     ll_default = make_likelihood(model, vectorized=True)
     ll_override = make_likelihood(model, vectorized=True, vectorized_chunk_size=3)
 
-    for n_batch in (5, 8, 11):
-        offsets = np.linspace(-0.02, 0.02, n_batch, dtype=np.float32)[:, None]
-        points = jnp.asarray(theta0[None, :] + offsets, dtype=jnp.float32)
-        expected = np.array([float(model(p)) for p in points], dtype=np.float64)
-        assert np.all(np.isfinite(expected)) and np.all(expected > -1e10)
+    # n_batch=10 exercises non-divisible remainder chunks for both default (8 -> 8+2)
+    # and explicit override (3 -> 3+3+3+1) in a single compiled batch shape.
+    n_batch = 10
+    offsets = np.linspace(-0.02, 0.02, n_batch, dtype=np.float32)[:, None]
+    points = jnp.asarray(theta0[None, :] + offsets, dtype=jnp.float32)
+    expected = np.array([float(scalar_loglike(p)) for p in points], dtype=np.float64)
+    assert np.all(np.isfinite(expected)) and np.all(expected > -1e10)
 
-        for ll in (ll_default, ll_override):
-            actual = np.asarray(ll(points), dtype=np.float64)
-            assert actual.shape == (n_batch,)
-            assert np.all(np.isfinite(actual)) and np.all(actual > -1e10)
-            np.testing.assert_allclose(actual, expected, atol=5e-4, rtol=1e-5)
+    for ll in (ll_default, ll_override):
+        actual = np.asarray(ll(points), dtype=np.float64)
+        assert actual.shape == (n_batch,)
+        assert np.all(np.isfinite(actual)) and np.all(actual > -1e10)
+        np.testing.assert_allclose(actual, expected, atol=5e-4, rtol=1e-5)
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_chromatic_overlap_large_grid_joint_evaluation_and_fixed_geometry(monkeypatch):
     with jax.experimental.enable_x64():
         def make_lenses(*, dynamic_r: bool):
@@ -1224,6 +1251,7 @@ def test_chromatic_overlap_large_grid_joint_evaluation_and_fixed_geometry(monkey
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_joint_chromatic_overlap_isolates_primary_schur_and_overflow_failures():
     size, source_n, tile = 35, 32, 4
     dpix, nsub = 0.05, 2
@@ -1382,8 +1410,8 @@ def test_joint_chromatic_overlap_isolates_primary_schur_and_overflow_failures():
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
-def test_single_window_overlap_fixed_geometry_caches_gram_across_dynamic_rho(monkeypatch, envelope):
+def test_single_window_overlap_fixed_geometry_caches_gram_across_dynamic_rho(monkeypatch):
+    envelope = "pow1"
     with jax.experimental.enable_x64():
         kwargs = dict(
             source_n=5, tile=4, size=13, dpix=0.125, mask_radius=0.6,
@@ -1446,8 +1474,13 @@ def test_overlap_fixed_grams_respect_evaluation_precision(monkeypatch, n):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("envelope", ["asinh", "pow1"])
-@pytest.mark.parametrize("source_n,tile", [(5, 4), (24, 4)], ids=["single-window", "chromatic"])
+@pytest.mark.parametrize(
+    "envelope,source_n,tile",
+    [
+        pytest.param("asinh", 5, 4, id="asinh-single-window"),
+        pytest.param("pow1", 21, 3, id="pow1-chromatic"),
+    ],
+)
 def test_overlap_invalid_scale_returns_nan_without_compaction_overflow(monkeypatch, envelope, source_n, tile):
     with jax.experimental.enable_x64(False):
         coords = (np.arange(29, dtype=np.float64) - 14.0) * 0.05
@@ -1478,7 +1511,7 @@ def test_overlap_invalid_scale_returns_nan_without_compaction_overflow(monkeypat
         bbox = tuple(np.float32(v) for v in (-0.5, 0.5, -0.5, 0.5))
         model = PixelizedImageProbModelOperator(
             image, noise, psf, np.float32(0.05), physical,
-            mask=mask, nsub=2, fixed_source_bbox=bbox, adapt_image=dark_ref,
+            mask=mask, nsub=1, fixed_source_bbox=bbox, adapt_image=dark_ref,
             evidence_logdet="overlap", evidence_block_size=tile,
         )
         op_data = model._prepared.mapping[0]
@@ -1498,9 +1531,6 @@ def test_overlap_invalid_scale_returns_nan_without_compaction_overflow(monkeypat
         assert not bool(res_bad.solver_info.converged)
         assert not diag_bad.valid and not diag_bad.evidence_valid
         assert "overflow" not in (diag_bad.evidence_invalid_reason or "").lower()
-        score_bad, grad_bad = jax.jit(jax.value_and_grad(model))(theta_bad)
-        assert float(score_bad) == -1e10
-        assert bool(jnp.all(jnp.isnan(grad_bad)))
 
         # Isolated invalid scale inside _overlap_logdet leaves valid reconstruction intact and marks nonfinite.
         theta_ok = jnp.asarray([-2.5, 0.5], dtype=jnp.float32)

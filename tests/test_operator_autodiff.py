@@ -79,21 +79,22 @@ def _check_reconstruction_and_evidence_jacobian(solver, joint, adaptive, interpo
     model, theta, steps = _build_model(solver, joint, adaptive, interpolation)
     weights = jnp.linspace(0.5, 1.5, 25)
 
-    def outputs(parameters):
-        result = model.evaluate(parameters)
+    def observables(result):
         values = [weights @ result.source_pixels, result.log_evidence]
         if joint:
             values.append(result.lens_amplitudes[0])
         return jnp.stack(values)
 
     assert model.evaluate(theta).solver_info.converged
-    actual = jax.jit(jax.jacrev(outputs))(theta)
+    jacobian = jax.jacrev(lambda parameters: observables(model.evaluate(parameters)))
+    actual = jax.jit(jacobian)(theta)
     columns = []
     for i, step in enumerate(steps):
         delta = jnp.zeros_like(theta).at[i].set(step)
-        assert model.evaluate(theta + delta).solver_info.converged
-        assert model.evaluate(theta - delta).solver_info.converged
-        columns.append((outputs(theta + delta) - outputs(theta - delta)) / (2 * step))
+        upper = model.evaluate(theta + delta)
+        lower = model.evaluate(theta - delta)
+        assert upper.solver_info.converged and lower.solver_info.converged
+        columns.append((observables(upper) - observables(lower)) / (2 * step))
     expected = jnp.stack(columns, axis=1)
     assert jnp.all(jnp.isfinite(actual))
     # Both the source derivative and the likelihood derivative are checked:
@@ -103,15 +104,31 @@ def _check_reconstruction_and_evidence_jacobian(solver, joint, adaptive, interpo
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("solver", ["pcg", "pnpg"])
-@pytest.mark.parametrize("joint", [False, True])
-@pytest.mark.parametrize("adaptive", [False, True])
+@pytest.mark.parametrize(
+    "solver,joint,adaptive",
+    [
+        pytest.param("pcg", False, False, id="pcg-source-uniform"),
+        pytest.param("pcg", True, True, id="pcg-joint-adaptive"),
+        pytest.param("pnpg", False, True, id="pnpg-source-adaptive"),
+        pytest.param("pnpg", True, False, id="pnpg-joint-uniform"),
+        pytest.param("pcg", False, True, id="pcg-source-adaptive", marks=pytest.mark.slow),
+        pytest.param("pcg", True, False, id="pcg-joint-uniform", marks=pytest.mark.slow),
+        pytest.param("pnpg", False, False, id="pnpg-source-uniform", marks=pytest.mark.slow),
+        pytest.param("pnpg", True, True, id="pnpg-joint-adaptive", marks=pytest.mark.slow),
+    ],
+)
 def test_operator_reconstruction_and_evidence_jacobian(solver, joint, adaptive):
     _check_reconstruction_and_evidence_jacobian(solver, joint, adaptive, "bilinear")
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("solver", ["pcg", "pnpg"])
+@pytest.mark.parametrize(
+    "solver",
+    [
+        "pcg",
+        pytest.param("pnpg", marks=pytest.mark.slow),
+    ],
+)
 def test_hermite_operator_reconstruction_and_evidence_jacobian(solver):
     with jax.experimental.enable_x64():
         _check_reconstruction_and_evidence_jacobian(solver, True, True, "cubic_hermite")
@@ -254,12 +271,12 @@ def _build_chromatic_overlap_model(
     joint: bool = False,
     assembly: str | None = None,
     use_epl: bool = False,
-    source_n: int = 32,
-    tile: int = 4,
+    source_n: int = 24,
+    tile: int = 3,
     size: int = 35,
     envelope: str = "asinh",
 ):
-    dpix, nsub = 0.05, 2
+    dpix, nsub = 0.05, 1
     coords = (np.arange(size, dtype=np.float64) - (size - 1) / 2.0) * dpix
     xx, yy = np.meshgrid(coords, coords, indexing="xy")
     mask = np.hypot(xx, yy) > 0.88
@@ -354,8 +371,15 @@ def _build_chromatic_overlap_model(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("joint", [False, True], ids=["source-only", "joint"])
-@pytest.mark.parametrize("assembly", ["compact_gemm", "masked_gemm"])
+@pytest.mark.parametrize(
+    "joint,assembly",
+    [
+        pytest.param(False, "masked_gemm", id="source-only-masked_gemm"),
+        pytest.param(True, "compact_gemm", id="joint-compact_gemm"),
+        pytest.param(False, "compact_gemm", id="source-only-compact_gemm", marks=pytest.mark.slow),
+        pytest.param(True, "masked_gemm", id="joint-masked_gemm", marks=pytest.mark.slow),
+    ],
+)
 def test_chromatic_overlap_float64_grad_and_vmap_grad_match_finite_differences(
     joint, assembly,
 ):
@@ -365,11 +389,10 @@ def test_chromatic_overlap_float64_grad_and_vmap_grad_match_finite_differences(
             assembly=None if assembly == "compact_gemm" else assembly,
         )
         ov = model._overlap_logdet
-        assert ov._unmasked is False and ov._color_stride < 32
+        assert ov._unmasked is False and ov._color_stride < model.sim_obj.source_n
         assert ov._assembly == assembly
 
         theta = jnp.asarray(model.get_values("flat"), dtype=jnp.float64)
-        jit_val = jax.jit(model)
         jit_vg = jax.jit(jax.value_and_grad(model))
         val, grad = jit_vg(theta)
         assert val.dtype == jnp.float64
@@ -378,7 +401,7 @@ def test_chromatic_overlap_float64_grad_and_vmap_grad_match_finite_differences(
 
         eps = 1e-5
         fd = np.array([
-            (float(jit_val(theta.at[i].add(eps))) - float(jit_val(theta.at[i].add(-eps))))
+            (float(jit_vg(theta.at[i].add(eps))[0]) - float(jit_vg(theta.at[i].add(-eps))[0]))
             / (2.0 * eps)
             for i in range(theta.size)
         ])
@@ -398,6 +421,7 @@ def test_chromatic_overlap_float64_grad_and_vmap_grad_match_finite_differences(
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_chromatic_overlap_compact_and_masked_gemm_gradient_parity():
     with jax.experimental.enable_x64():
         m_compact = _build_chromatic_overlap_model(joint=True, assembly=None)
@@ -412,11 +436,12 @@ def test_chromatic_overlap_compact_and_masked_gemm_gradient_parity():
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_chromatic_overlap_continuous_moving_mass_scan_is_c1_smooth():
     with jax.experimental.enable_x64():
         model = _build_chromatic_overlap_model(joint=True, assembly=None, use_epl=True)
         ov = model._overlap_logdet
-        assert ov._unmasked is False and ov._color_stride < 32
+        assert ov._unmasked is False and ov._color_stride < model.sim_obj.source_n
         assert ov._assembly == "compact_gemm"
 
         names = [p.name for p in model.get_dynamic_params()]
@@ -463,11 +488,12 @@ def test_chromatic_overlap_overflow_yields_nan_gradient_in_value_and_grad_and_vm
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_chromatic_overlap_pow1_float64_grad_and_vmap_match_finite_differences():
     with jax.experimental.enable_x64():
         model = _build_chromatic_overlap_model(joint=True, assembly=None, envelope="pow1")
         ov = model._overlap_logdet
-        assert ov._unmasked is False and ov._color_stride < 32
+        assert ov._unmasked is False and ov._color_stride < model.sim_obj.source_n
         assert ov._assembly == "compact_gemm"
 
         theta = jnp.asarray(model.get_values("flat"), dtype=jnp.float64)

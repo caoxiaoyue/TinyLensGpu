@@ -413,7 +413,7 @@ def test_integration_with_pixelized_operator():
     )
     shear = Shear(gamma1=ParamU("gamma1", mp["gamma1"]), gamma2=ParamU("gamma2", mp["gamma2"]))
     pix_src = PixelizedSourceModel(
-        n=30,
+        n=12,
         log_lambda_reg=ParamU("log_lambda_reg", 0.0),
         regularization_type="first-order",
         interpolation="bilinear",
@@ -427,15 +427,15 @@ def test_integration_with_pixelized_operator():
         noise_map=data["noise_map"],
         psf_kernel=data["psf"],
         dpix=data["dpix"],
-        nsub=2,
+        nsub=1,
         phys_model=phys,
         mask=data["fit_mask"],
         source_seed_mask=mask,
         source_support_mask=mask,
         solver_type="pcg",
         preconditioner_type="gmg",
+        block_size=4,
         evidence_logdet="block",
-        evidence_block_size=10,
     )
     result, diag = prob.evaluate_with_diagnostics()
     assert diag.valid
