@@ -20,7 +20,9 @@ Stages for the curated ``dataset/<target>`` inputs:
      ``source_support_mask``.
 
 The pixelized stages use spatially uniform first-order regularization by
-default. D and F solve lens-light amplitudes and source pixels together.
+default. With ``--adaptive-source-reg``, F uses D's median-reconstruction
+source arc as its brightness template and samples rho alongside log_lambda_reg.
+D and F solve lens-light amplitudes and source pixels together.
 
 Optional common mass and light center
 ------------------------------------
@@ -155,7 +157,7 @@ from TinyLensGpu.example_support import (
     save_stage,
     stage_from_payload,
 )
-from TinyLensGpu.example_support.adaptation import artifact_fingerprint
+from TinyLensGpu.example_support.adaptation import array_fingerprint, artifact_fingerprint
 from TinyLensGpu.utils import build_lensed_arc_mask, generate_radial_basis_knots
 from TinyLensGpu.utils.misc import weighted_quantile
 from TinyLensGpu.visualizer import overlay_critical_and_caustics, plot_model_results
@@ -166,6 +168,7 @@ import caskade as ck
 STAGE_ORDER = ("a", "b", "c", "d", "f")
 C_LOG_LAMBDA_BOUNDS = (float(np.log(1e-3)), float(np.log(1e4)))
 F_LOG_LAMBDA_BOUNDS = (float(np.log(1e-3)), float(np.log(1e4)))
+F_ADAPTIVE_RHO_BOUNDS = (0.0, 20.0)
 
 
 @dataclass(frozen=True)
@@ -214,6 +217,7 @@ class PipeConfig:
     n_eff_d: int = 800
     n_live_f: int = 300
     n_eff_f: int = 800
+    adaptive_source_reg: bool = False
 
 # ------------------------------------------------------------------ #
 # General helpers
@@ -226,10 +230,11 @@ def _storage(out_dir: Path, source_interpolation: str | None = None) -> StageSto
     )
 
 
-def _pixelized_objective(likelihood, n_live, n_eff, cfg):
+def _pixelized_objective(likelihood, n_live, n_eff, cfg, *, upstream=None):
     return pixelized_objective_provenance(
         likelihood,
         sampling=_sampling_config(n_live, n_eff, cfg, vectorized=True),
+        upstream=upstream,
     )
 
 
@@ -1666,7 +1671,8 @@ def run_stage_f(
     skip_done: bool = False,
 ):
     print("\n" + "=" * 66)
-    print(" Stage F : EPL + shear + joint Double Sersic + uniform pixelized source")
+    regularization = "adaptive" if cfg.adaptive_source_reg else "uniform"
+    print(f" Stage F : EPL + shear + joint Double Sersic + {regularization} source regularization")
     print("=" * 66)
     storage = _storage(out_dir, cfg.source_interpolation)
     ckpt_path = out_dir / "stage_f.pkl"
@@ -1742,11 +1748,24 @@ def run_stage_f(
         prior_type="uniform", prior_settings=F_LOG_LAMBDA_BOUNDS, limits=F_LOG_LAMBDA_BOUNDS,
     )
     log_lam.to_dynamic()
+    rho = 0.0
+    adapt_image = None
+    upstream = None
+    if cfg.adaptive_source_reg:
+        rho = ParamU(
+            "adaptive_reg_rho", float(np.mean(F_ADAPTIVE_RHO_BOUNDS)),
+            prior_type="uniform", prior_settings=F_ADAPTIVE_RHO_BOUNDS,
+            limits=F_ADAPTIVE_RHO_BOUNDS,
+        )
+        rho.to_dynamic()
+        adapt_image = model_source_d
+        upstream = {"stage_d_model_source": array_fingerprint(adapt_image)}
     pix_src = PixelizedSourceModel(
         n=cfg.nsrc,
         log_lambda_reg=log_lam,
         regularization_type=cfg.pixel_regularization_type,
         interpolation=resolve_source_interpolation(cfg.source_interpolation),
+        adaptive_reg_rho=rho,
     )
     phys = PhysicalModel(lens_mass=[epl, shear, *los_mass], source_light=[pix_src], lens_light=lens_sersics)
     likelihood = PixelizedImageProbModelOperator(
@@ -1765,9 +1784,10 @@ def run_stage_f(
         evidence_block_size=cfg.evidence_block_size,
         source_seed_mask=source_seed_mask,
         source_support_mask=source_seed_mask,
+        adapt_image=adapt_image,
     )
 
-    objective = _pixelized_objective(likelihood, cfg.n_live_f, cfg.n_eff_f, cfg)
+    objective = _pixelized_objective(likelihood, cfg.n_live_f, cfg.n_eff_f, cfg, upstream=upstream)
     if skip_done and ckpt_path.exists():
         payload = load_stage(storage, "f")
         extra = payload["extra"]
@@ -1829,6 +1849,12 @@ def run_stage_f(
         core_noise_info=core_info,
         prior_edge_report=edge_report,
     )
+    if cfg.adaptive_source_reg:
+        summary["adaptive_source_regularization"] = {
+            "rho_prior_bounds": list(F_ADAPTIVE_RHO_BOUNDS),
+            "template": "stage_d_model_source",
+            "template_fingerprint": upstream["stage_d_model_source"],
+        }
     if cfg.los_galaxy is not None:
         los_amplitude = float(result_f.lens_amplitudes[-1])
         _export_los_light(
@@ -1887,6 +1913,8 @@ def parse_args() -> argparse.Namespace:
                    help="Pixelized-stage evidence log-determinant method (default: block)")
     p.add_argument("--evidence-block-size", type=int, default=10,
                    help="Evidence tile width for overlap only (default: 10)")
+    p.add_argument("--adaptive-source-reg", action="store_true",
+                   help="Use the Stage D source arc for Stage F adaptive regularization and sample rho in [0, 20]")
     p.add_argument(
         "--source-interpolation",
         choices=("bilinear", "cubic_hermite"),
@@ -2001,6 +2029,7 @@ def main() -> None:
         n_eff_d=250 if args.fast else 800,
         n_live_f=120 if args.fast else 300,
         n_eff_f=300 if args.fast else 800,
+        adaptive_source_reg=args.adaptive_source_reg,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
