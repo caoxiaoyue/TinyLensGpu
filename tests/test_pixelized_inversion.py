@@ -2284,5 +2284,184 @@ def test_diagnostics_nonfinite_reconstruction_is_invalid() -> None:
     assert diagnostics.effective_dof_reason == diagnostics.invalid_reason
 
 
+@pytest.mark.unit
+def test_fixed_mass_without_fixed_source_bbox_caches_design_and_regularization(monkeypatch) -> None:
+    """Fixed mass caches inferred bbox, design, stencil, brightness and regularization."""
+    y_idx, x_idx = jnp.meshgrid(jnp.arange(10), jnp.arange(10), indexing="ij")
+    image = 0.02 + 0.30 * jnp.exp(-((x_idx - 6.2) ** 2 + (y_idx - 4.4) ** 2) / 3.0)
+
+    def _adaptive_source():
+        rho = ParamU(
+            "adaptive_reg_rho", 1.0, prior_type="uniform",
+            prior_settings=[0.0, 3.0], limits=[0.0, 3.0],
+        )
+        rho.to_dynamic()
+        return _regularized_source("first-order", adaptive_reg_rho=rho)
+
+    # 1. Source-only + adapt_image + dynamic (log_lambda_reg, adaptive_reg_rho)
+    cached = _dense_model(
+        fixed_source_bbox=None,
+        dynamic_mass=False,
+        source=_adaptive_source(),
+        image_data=image,
+        adapt_image=image,
+    )
+    cleared = _dense_model(
+        fixed_source_bbox=None,
+        dynamic_mass=False,
+        source=_adaptive_source(),
+        image_data=image,
+        adapt_image=image,
+    )
+    cleared._prepared = cleared._prepared._replace(
+        regularization=None, design=None, projected_brightness=None, source_stencil=None,
+    )
+    object.__setattr__(cleared, "_cached_source_bbox", None)
+    assert cached._fixed_source_bbox is None
+    assert cached._cached_source_bbox is not None
+    assert cached._prepared.regularization is not None
+    assert cached._prepared.design is not None
+    assert cached._prepared.projected_brightness is not None
+    assert cached._prepared.source_stencil is not None
+
+    proposals = jnp.asarray([[0.0, 0.5], [1.0, 2.0]])
+    expected = jax.jit(jax.vmap(cleared.evaluate))(proposals)
+
+    with monkeypatch.context() as m:
+        m.setattr(cached.sim_obj, "design_matrix", _refuse_reconstruction)
+        m.setattr(cached.sim_obj, "ray_trace_seed", _refuse_reconstruction)
+        m.setattr(cached.reg_builder, "matrix", _refuse_reconstruction)
+        m.setattr(dense_image_model.jnp.linalg, "slogdet", _refuse_reconstruction)
+
+        actual = jax.jit(jax.vmap(cached.evaluate))(proposals)
+        for field in ("log_evidence", "model_image", "source_pixels", "source_bbox"):
+            np.testing.assert_allclose(getattr(actual, field), getattr(expected, field), rtol=1e-5, atol=1e-5)
+        assert not jnp.allclose(actual.source_pixels[0], actual.source_pixels[1])
+
+        fwd_img, fwd_src = cached.forward_model(proposals[0], return_source=True)
+        np.testing.assert_allclose(fwd_img, actual.model_image[0], rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(fwd_src, actual.source_pixels[0], rtol=1e-4, atol=1e-4)
+
+        with ck.ActiveContext(cached):
+            cached.fill_params(proposals[0])
+            src_img, lens_img, rec_bbox = cached.reconstruct_component_images(
+                actual.source_pixels[0], None,
+            )
+        np.testing.assert_allclose(src_img, actual.model_image[0], rtol=1e-4, atol=1e-4)
+        np.testing.assert_array_equal(lens_img, jnp.zeros_like(image))
+        np.testing.assert_allclose(rec_bbox, [v[0] for v in actual.source_bbox], rtol=1e-6, atol=1e-6)
+
+    # 2. Joint with fixed lens_light caches design and matches cache-cleared copy
+    joint_fixed = _dense_model(
+        fixed_source_bbox=None,
+        dynamic_mass=False,
+        lens_light=[_unit_lens_light(sigma_dynamic=False)],
+        source=_regularized_source("first-order"),
+        image_data=image,
+    )
+    joint_cleared = _dense_model(
+        fixed_source_bbox=None,
+        dynamic_mass=False,
+        lens_light=[_unit_lens_light(sigma_dynamic=False)],
+        source=_regularized_source("first-order"),
+        image_data=image,
+    )
+    assert joint_fixed._fixed_source_bbox is None
+    assert joint_fixed._cached_source_bbox is not None
+    assert joint_fixed._prepared.design is not None
+    assert joint_fixed._prepared.regularization is not None
+    object.__setattr__(joint_cleared, "_cached_source_bbox", None)
+    _assert_cache_agreement(joint_fixed, joint_cleared)
+
+    # 3. Joint with dynamic lens_light (Stage-D pattern) caches regularization & bbox, skips design
+    joint_dyn = _dense_model(
+        fixed_source_bbox=None,
+        dynamic_mass=False,
+        lens_light=[_unit_lens_light(sigma_dynamic=True)],
+        source=_regularized_source("first-order"),
+        image_data=image,
+    )
+    assert joint_dyn._fixed_source_bbox is None
+    assert joint_dyn._cached_source_bbox is not None
+    assert joint_dyn._prepared.regularization is not None
+    assert joint_dyn._prepared.design is None
+    with monkeypatch.context() as m:
+        m.setattr(joint_dyn.sim_obj, "ray_trace_seed", _refuse_reconstruction)
+        m.setattr(joint_dyn.reg_builder, "matrix", _refuse_reconstruction)
+        m.setattr(dense_image_model.jnp.linalg, "slogdet", _refuse_reconstruction)
+        dyn_names = [p.name for p in joint_dyn.get_dynamic_params()]
+        theta_a = jnp.asarray([0.15 if name == "sigma" else 0.0 for name in dyn_names])
+        theta_b = jnp.asarray([0.40 if name == "sigma" else 0.0 for name in dyn_names])
+        res_a = joint_dyn.evaluate(theta_a)
+        res_b = joint_dyn.evaluate(theta_b)
+    assert not jnp.allclose(res_a.model_image, res_b.model_image)
+    assert float(res_a.log_evidence) != float(res_b.log_evidence)
+
+    # 4. Nonfinite fixed-mass seed rays skip caching at init and fall back to dynamic behavior
+    nan_sie = SIE(theta_E=float("nan"), e1=0.0, e2=0.0, center_x=0.0, center_y=0.0)
+    for param in (nan_sie.theta_E, nan_sie.e1, nan_sie.e2, nan_sie.center_x, nan_sie.center_y):
+        param.to_static()
+    nan_model = _dense_model(
+        fixed_source_bbox=None,
+        lens_mass=[nan_sie],
+        source=_regularized_source("first-order"),
+        image_data=image,
+    )
+    assert nan_model._fixed_source_bbox is None
+    assert nan_model._cached_source_bbox is None
+    assert nan_model._prepared.regularization is None
+    nan_ref = _dense_model(
+        fixed_source_bbox=None,
+        lens_mass=[_dynamic_sie()],
+        source=_regularized_source("first-order"),
+        image_data=image,
+    )
+    nan_result = nan_model.evaluate(jnp.asarray(nan_model.get_values("flat")))
+    ref_theta = jnp.asarray([
+        float("nan") if p.name == "theta_E" else 0.0 for p in nan_ref.get_dynamic_params()
+    ])
+    ref_result = nan_ref.evaluate(ref_theta)
+    assert all(bool(jnp.isnan(v)) for v in nan_result.source_bbox)
+    np.testing.assert_allclose(nan_result.log_evidence, ref_result.log_evidence, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(nan_result.model_image, ref_result.model_image)
+
+
+@pytest.mark.unit
+def test_is_concrete_finite_bbox_validates_shape_scalar_finiteness_and_extent() -> None:
+    """is_concrete_finite_bbox requires 4 concrete, finite, positive-extent scalars."""
+    from TinyLensGpu.ObservationModel.LensImage._pixelized_regularization import (
+        is_concrete_finite_bbox,
+    )
+
+    assert is_concrete_finite_bbox((-0.2, 0.2, -0.2, 0.2)) is True
+    assert is_concrete_finite_bbox(
+        (jnp.asarray(-0.2), jnp.asarray(0.2), jnp.asarray(-0.2), jnp.asarray(0.2))
+    ) is True
+
+    for bad in (
+        None,
+        42,
+        (),
+        (1.0, 2.0),
+        (np.array([0.0]), 1.0, 0.0, 1.0),
+        (0.0 + 0.0j, 1.0, 0.0, 1.0),
+        (float("nan"), 1.0, 0.0, 1.0),
+        (0.0, float("inf"), 0.0, 1.0),
+        (1e38, 1e38, 1e38, 1e38),
+        (1.0, 0.0, 0.0, 1.0),
+        (0.0, 1.0, 1.0, 0.0),
+    ):
+        assert is_concrete_finite_bbox(bad) is False, f"expected False for {bad!r}"
+
+    seen = []
+
+    def _trace_bbox(x):
+        seen.append(is_concrete_finite_bbox((x, 1.0, 0.0, 1.0)))
+        return x
+
+    jax.make_jaxpr(_trace_bbox)(jnp.asarray(0.0))
+    assert seen == [False]
+
+
 if __name__ == "__main__":
     pytest.main()

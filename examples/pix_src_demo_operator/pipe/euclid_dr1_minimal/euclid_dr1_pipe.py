@@ -11,8 +11,9 @@ Stages for the curated ``dataset/<target>`` inputs:
      Use the Stage-B arc mask as both ``source_seed_mask`` and
      ``source_support_mask``.
   D: Fit double Sérsic lens light on the original full circle, holding C's
-     reference mass, source box and log_lambda_reg fixed, with the arc mask
-     applied as ``source_seed_mask`` and ``source_support_mask``.
+     reference mass and log_lambda_reg fixed (inferring and caching the source
+     box from the fixed mass and arc mask), with the arc mask applied as
+     ``source_seed_mask`` and ``source_support_mask``.
   F: Rescale core noise using D residuals and update image positions from C.
      Jointly sample EPL + shear and log_lambda_reg on the original full circle,
      using the Stage-B arc mask as both ``source_seed_mask`` and
@@ -1517,7 +1518,6 @@ def run_stage_d(
     full_circle_mask,
     medians_a: dict[str, float],
     medians_c: dict[str, float],
-    s1_package: dict,
     source_seed_mask,
     out_dir: Path,
     cfg: PipeConfig,
@@ -1525,7 +1525,7 @@ def run_stage_d(
     skip_done: bool = False,
 ):
     print("\n" + "=" * 66)
-    print(" Stage D : Full-circle joint Double Sersic with fixed SIE, source box and lambda")
+    print(" Stage D : Full-circle joint Double Sersic with fixed SIE and lambda")
     print("=" * 66)
     storage = _storage(out_dir, cfg.source_interpolation)
     ckpt_path = out_dir / "stage_d.pkl"
@@ -1561,7 +1561,6 @@ def run_stage_d(
         evidence_block_size=cfg.evidence_block_size,
         source_seed_mask=source_seed_mask,
         source_support_mask=source_seed_mask,
-        fixed_source_bbox=tuple(s1_package["source_bbox"]),
     )
 
     objective = _pixelized_objective(likelihood, cfg.n_live_d, cfg.n_eff_d, cfg)
@@ -2083,7 +2082,7 @@ def main() -> None:
         return
 
     _stage_d, medians_d, _map_d, model_lens_d, model_source_d = run_stage_d(
-        image_data, noise_map, psf_kernel, full_circle_mask, medians_a, medians_c, s1_package, source_seed_mask,
+        image_data, noise_map, psf_kernel, full_circle_mask, medians_a, medians_c, source_seed_mask,
         out_dir, cfg, skip_done=args.skip_done,
     )
     if args.stop_after == "d":

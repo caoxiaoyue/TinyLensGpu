@@ -205,12 +205,15 @@ def _validate_reference(package, expected_n, source_interpolation=None):
 
 
 def adapt_image_kwargs(
-    package, *, expected_n, source_interpolation=None, use_reference_bbox=True,
+    package, *, expected_n, source_interpolation=None, use_reference_bbox=False,
 ):
-    """Validate the native reference and optionally reuse its fitted box.
+    """Validate the native reference and return adaptation keyword arguments.
 
-    ``use_reference_bbox=False`` returns only the image. The package must
-    still match ``expected_n`` and any supplied ``source_interpolation``.
+    By default (``use_reference_bbox=False``) only ``{"adapt_image": arc}`` is
+    returned so downstream stages retain inferred dynamic source grids. Pass
+    ``use_reference_bbox=True`` explicitly only when a stage intentionally locks
+    the source coordinate frame to the producer's bbox. The package must still
+    match ``expected_n`` and any supplied ``source_interpolation``.
     """
     record = _validate_reference(package, expected_n, source_interpolation)
     arc = _native_arc(package.get("adapt_image"), record["observation"]["image_shape"])

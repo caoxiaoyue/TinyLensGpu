@@ -30,6 +30,7 @@ from .inversion_result import InversionDiagnostics, InversionResult
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
 from ._inversion_score import penalize_invalid_evidence
 from ._pixelized_regularization import (
+    is_concrete_finite_bbox,
     is_fixed as _is_fixed,
     adaptive_reg_scale,
     prepare_adapt_image,
@@ -90,9 +91,15 @@ class PixelizedImageProbModel(ck.Module):
         non-negativity via FNNLS.
     fixed_source_bbox : tuple, optional
         Fixed square ``(xmin, xmax, ymin, ymax)`` source-plane bbox. When
-        omitted, each evaluation infers a bbox from seed rays. Rebuild this
-        model after changing any fixed physical parameter, the observations
-        or grid settings.
+        omitted, each evaluation infers a bbox from seed rays (while fixed-mass
+        models infer and cache the geometry once at construction). Omitting
+        ``fixed_source_bbox`` is recommended for mass-model inference —
+        especially radial mass-slope ``gamma`` and MST-degenerate parameters —
+        because fixed source boxes introduce systematic bias. Reserve
+        ``fixed_source_bbox`` for fixed-mass reconstructions on a prescribed
+        coordinate frame, controlled numerical comparisons, or explicit
+        source-support priors. Rebuild this model after changing any fixed
+        physical parameter, parameter mode, the observations or grid settings.
     adapt_image : array_like, optional
         Fixed, PSF-convolved reference source arc on the native image grid.
         At each mass proposal the active subpixel rays project its brightness
@@ -185,6 +192,7 @@ class PixelizedImageProbModel(ck.Module):
 
         self._pos_px, self._pos_py, self._pos_thr, self._pos_minl, self._has_pos_penalty = \
             resolve_position_likelihood_attrs(position_likelihood)
+        object.__setattr__(self, "_cached_source_bbox", None)
         self._store_fixed_grid_cache()
 
     @staticmethod
@@ -234,7 +242,7 @@ class PixelizedImageProbModel(ck.Module):
         return self.phys_model.source_light[0]
 
     def infer_source_bbox(self) -> tuple[float, float, float, float]:
-        """Return the square source bbox a second model can freeze.
+        """Return the square source bbox implied by the current model.
 
         A model constructed with ``fixed_source_bbox`` reports that grid.
         Otherwise the bbox is inferred from the current seed rays, using the
@@ -256,21 +264,28 @@ class PixelizedImageProbModel(ck.Module):
     def _inversion_source_bbox(self) -> tuple:
         """Return the source bbox for this evaluation.
 
-        A fixed bbox is used as stored. An inferred bbox remains differentiable
-        with respect to the lens-mass parameters.
+        A fixed or fixed-mass-cached bbox is used as stored. An inferred bbox
+        remains differentiable with respect to the lens-mass parameters.
         """
-        if self._fixed_source_bbox is not None:
-            return self._fixed_source_bbox
+        if self._cached_source_bbox is not None:
+            return self._cached_source_bbox
         beta_x_seed, beta_y_seed = self.sim_obj.ray_trace_seed()
         return self.sim_obj.infer_source_bbox(beta_x_seed, beta_y_seed)
 
     def _store_fixed_grid_cache(self) -> None:
         """Prepare terms whose geometry, bases and strength dependencies are fixed."""
+        mass_fixed = _modules_are_fixed(self.phys_model.lens_mass)
         bbox = self._fixed_source_bbox
+        if bbox is None and mass_fixed:
+            with ck.ActiveContext(self):
+                beta_x_seed, beta_y_seed = self.sim_obj.ray_trace_seed()
+                inferred = self.sim_obj.infer_source_bbox(beta_x_seed, beta_y_seed)
+            if is_concrete_finite_bbox(inferred):
+                bbox = inferred
+        object.__setattr__(self, "_cached_source_bbox", bbox)
         if bbox is None:
             return
 
-        mass_fixed = _modules_are_fixed(self.phys_model.lens_mass)
         regularization = self._build_cached_regularization(bbox, scale=None)
         design = source_stencil = projected_brightness = None
         with ck.ActiveContext(self):
@@ -287,15 +302,15 @@ class PixelizedImageProbModel(ck.Module):
             _DensePrepared(regularization, design, projected_brightness, source_stencil),
         )
 
-    def _bbox_matches_fixed(self, source_bbox) -> bool:
-        """Return whether ``source_bbox`` is the stored fixed grid."""
-        fixed = self._fixed_source_bbox
-        if fixed is None or source_bbox is None:
+    def _bbox_matches_cached(self, source_bbox) -> bool:
+        """Return whether ``source_bbox`` matches the cached grid."""
+        cached = self._cached_source_bbox
+        if cached is None or source_bbox is None:
             return False
-        if source_bbox is fixed:
+        if source_bbox is cached:
             return True
         try:
-            stored = np.asarray([np.asarray(value) for value in fixed])
+            stored = np.asarray([np.asarray(value) for value in cached])
             offered = np.asarray(
                 [np.asarray(value) for value in source_bbox], dtype=stored.dtype,
             )
@@ -304,8 +319,8 @@ class PixelizedImageProbModel(ck.Module):
         return bool(np.array_equal(offered, stored))
 
     def _matched_regularization(self, source_bbox):
-        """Return the stored regularizer when ``source_bbox`` is the fixed grid."""
-        if self._prepared.regularization is None or not self._bbox_matches_fixed(source_bbox):
+        """Return the stored regularizer when ``source_bbox`` matches the cached grid."""
+        if self._prepared.regularization is None or not self._bbox_matches_cached(source_bbox):
             return None
         return self._prepared.regularization
 
@@ -323,8 +338,8 @@ class PixelizedImageProbModel(ck.Module):
         projected_brightness = self._prepared.projected_brightness
         if self._adapt_brightness is not None:
             if source_bbox is None:
-                source_bbox = self._fixed_source_bbox
-            if projected_brightness is None or not self._bbox_matches_fixed(source_bbox):
+                source_bbox = self._cached_source_bbox
+            if projected_brightness is None or not self._bbox_matches_cached(source_bbox):
                 if source_stencil is None:
                     source_stencil = self.sim_obj.source_stencil(source_bbox)
                 projected_brightness = self._project_reference(source_stencil)
@@ -349,10 +364,10 @@ class PixelizedImageProbModel(ck.Module):
 
     def _design_terms(self, source_bbox) -> tuple[Array, Array, Array, tuple | None]:
         """Return the data normal equations and any shared proposal stencil."""
-        fixed_grid = self._bbox_matches_fixed(source_bbox)
-        if self._prepared.design is not None and fixed_grid:
+        cached_grid = self._bbox_matches_cached(source_bbox)
+        if self._prepared.design is not None and cached_grid:
             return *self._prepared.design, None
-        source_stencil = self._prepared.source_stencil if fixed_grid else None
+        source_stencil = self._prepared.source_stencil if cached_grid else None
         if self._adapt_brightness is not None and source_stencil is None:
             source_stencil = self.sim_obj.source_stencil(source_bbox)
         design_matrix, _ = self.sim_obj.design_matrix(
@@ -664,10 +679,10 @@ class PixelizedImageProbModel(ck.Module):
         if self.has_lens_light and lens_light_intensities is None:
             raise ValueError("lens_light_intensities is required when lens_light is present")
         bbox = self._inversion_source_bbox()
-        if self._prepared.design is not None and self._bbox_matches_fixed(bbox):
+        if self._prepared.design is not None and self._bbox_matches_cached(bbox):
             design_matrix = self._prepared.design[0]
         else:
-            stencil = self._prepared.source_stencil if self._bbox_matches_fixed(bbox) else None
+            stencil = self._prepared.source_stencil if self._bbox_matches_cached(bbox) else None
             design_matrix, _ = self.sim_obj.design_matrix(
                 source_bbox=bbox, _source_stencil=stencil,
             )

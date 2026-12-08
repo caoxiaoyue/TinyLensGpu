@@ -437,6 +437,7 @@ def test_dense_invalid_exact_evidence_preserves_reconstruction_and_rejects_gradi
                 min_log_like=-1.0e4,
             ),
         )
+        uncached_model._prepared = uncached_model._prepared._replace(regularization=None)
         orig_slogdet = dense_mod.jnp.linalg.slogdet
         try:
             dense_mod.jnp.linalg.slogdet = lambda m: (

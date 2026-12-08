@@ -150,7 +150,11 @@ def test_source_export_to_adaptive_stage_and_plot(
         jnp.asarray([m2_medians[n] for n in m2_names]), include_effective_dof=True
     )
     assert diagnostics.valid, diagnostics.invalid_reason
-    np.testing.assert_allclose(result.source_bbox, package["source_bbox"], atol=1e-7)
+    if "predefine" in relative:
+        np.testing.assert_allclose(result.source_bbox, package["source_bbox"], atol=1e-7)
+    else:
+        assert m2._fixed_source_bbox is None
+        np.testing.assert_allclose(result.source_bbox, m2.infer_source_bbox(), atol=1e-7)
     expected_scale = diagnostics.regularization_scale
     assert diagnostics.evidence_logdet == "overlap"
     assert np.ptp(expected_scale) > 0.0
@@ -320,6 +324,8 @@ def test_m1_reference_pipelines_reuse_matching_pixelized_stages(
     assert m2["grid"] == m3["grid"]
     if "predefine" in relative:
         np.testing.assert_allclose(m2["grid"]["source_bbox"], (-0.4, 0.4, -0.4, 0.4))
+    else:
+        assert m2["grid"]["source_bbox"] is None
     artifacts = {path: path.read_bytes() for path in tmp_path.glob("stage_m*.pkl")}
     case.main(skip_done=True)
     assert len(_ControlledSampler.instances) == before + 3

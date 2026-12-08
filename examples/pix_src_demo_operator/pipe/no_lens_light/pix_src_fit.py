@@ -35,7 +35,6 @@ DATA_DIR = ROOT / "data"
 OUT_DIR = ROOT / "output" / "pixelized"
 MASK_RADIUS = 2.5  # arcsec
 SOURCE_N = 80
-SOURCE_DPIX = 0.02  # arcsec/pixel
 NSUB = 4
 CHUNK_SIZE = 5
 
@@ -136,7 +135,8 @@ def save_reconstruction(tag, likelihood, point, dpix, out_dir):
     source = np.asarray(result.source_pixels).reshape(SOURCE_N, SOURCE_N)
     residuals = np.asarray(diagnostics.normalized_residuals)
     bbox = np.asarray(result.source_bbox)
-    extent = bbox + (SOURCE_DPIX / 2) * np.array([-1, 1, -1, 1])
+    source_dpix = float(bbox[1] - bbox[0]) / max(SOURCE_N - 1, 1)
+    extent = bbox + (source_dpix / 2) * np.array([-1, 1, -1, 1])
     mask = ~np.asarray(likelihood.unmask)
     print(f"[Stage {tag}] χ²/pixel = {diagnostics.chi2 / (~mask).sum():.3f}")
 
@@ -184,8 +184,6 @@ def main(data_dir=DATA_DIR, out_dir=OUT_DIR, *, interpolation="bilinear"):
 
     center = (stage_a.median("center_x_mass"), stage_a.median("center_y_mass"))
     src_x, src_y = stage_a.median("center_x_src"), stage_a.median("center_y_src")
-    half_width = (SOURCE_N - 1) * SOURCE_DPIX / 2  # extent of pixel centers
-    bbox = (src_x - half_width, src_x + half_width, src_y - half_width, src_y + half_width)
     position_solver = PointSourceProbModel(
         PhysicalModel(lens_mass=fixed_sie(stage_a, center)),
         observed_positions=[[0.0, 0.0]], position_sigma=0.01,
@@ -204,7 +202,7 @@ def main(data_dir=DATA_DIR, out_dir=OUT_DIR, *, interpolation="bilinear"):
         return PixelizedImageProbModelOperator(
             image, noise, psf, dpix, PhysicalModel(lens_mass=mass, source_light=[source]),
             mask=mask, nsub=NSUB, solver_type="pcg", position_likelihood=position_likelihood,
-            fixed_source_bbox=bbox, adapt_image=adapt_image,
+            adapt_image=adapt_image,
         )
 
     m0_bounds = (-8 * np.log(10), 8 * np.log(10))

@@ -224,7 +224,7 @@ def _pnpg_kwargs():
 
 
 def _fixed_source_kwargs(source_package):
-    return adapt_image_kwargs(source_package, expected_n=NSRC)
+    return adapt_image_kwargs(source_package, expected_n=NSRC, use_reference_bbox=True)
 
 
 def _source_param_value(value):

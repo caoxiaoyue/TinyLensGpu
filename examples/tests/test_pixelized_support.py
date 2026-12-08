@@ -474,6 +474,19 @@ def test_adapt_image_kwargs_without_reference_bbox_still_validates_grid():
         model, medians, list(medians), n=n, record_adapt_image=True,
     )
 
+    default_kwargs = adapt_image_kwargs(
+        package, expected_n=n, source_interpolation="bilinear",
+    )
+    assert set(default_kwargs) == {"adapt_image"}
+    np.testing.assert_array_equal(default_kwargs["adapt_image"], package["adapt_image"])
+
+    fixed_kwargs = adapt_image_kwargs(
+        package, expected_n=n, source_interpolation="bilinear", use_reference_bbox=True,
+    )
+    assert set(fixed_kwargs) == {"adapt_image", "fixed_source_bbox"}
+    np.testing.assert_array_equal(fixed_kwargs["adapt_image"], package["adapt_image"])
+    np.testing.assert_allclose(fixed_kwargs["fixed_source_bbox"], package["source_bbox"])
+
     kwargs = adapt_image_kwargs(
         package, expected_n=n, source_interpolation="bilinear", use_reference_bbox=False,
     )
@@ -706,10 +719,13 @@ def test_slacs_export_validate_next_stage_and_plot(
         model.image_data, model.noise_map, model.sim_obj.psf_kernel,
         ~np.asarray(model.unmask), m1_medians, None, prepared,
     )
-    # Public reconstruction uses the fixed grid and native reference arc.
+    # Public reconstruction uses the dynamic inferred grid (cached for fixed mass)
+    # and the native reference arc.
+    assert m2._fixed_source_bbox is None
+    assert m2._cached_source_bbox is not None
     result, diagnostics = m2.evaluate_with_diagnostics()
     require_valid_reconstruction(result, diagnostics, context="m2 build check")
-    assert tuple(float(v) for v in result.source_bbox) == tuple(prepared["source_bbox"])
+    np.testing.assert_allclose(result.source_bbox, m2.infer_source_bbox(), atol=1e-7)
     assert result.source_pixels.shape == (9,)
 
     # Plot the M2 stage (not the original model) with its own medians and

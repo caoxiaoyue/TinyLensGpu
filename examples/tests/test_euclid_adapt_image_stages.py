@@ -90,7 +90,8 @@ def test_m2_and_m3_record_one_reference_and_calibrated_strengths(euclid, small_f
     m1, m2, m3 = (euclid._load_stage(tag)["extra"] for tag in ("m1", "m2", "m3"))
     assert m2["objective"]["reference_id"] == m3["objective"]["reference_id"]
     assert m2["objective"]["grid"] == m3["objective"]["grid"]
-    assert tuple(m2["objective"]["grid"]["source_bbox"]) == package["source_bbox"]
+    assert m2["objective"]["grid"]["source_bbox"] is None
+    assert m3["objective"]["grid"]["source_bbox"] is None
     assert m3["objective"]["fixed_strengths"] == strengths
     assert m1["objective"]["evidence_logdet"] == "overlap"
     assert m2["objective"]["evidence_logdet"] == "overlap"

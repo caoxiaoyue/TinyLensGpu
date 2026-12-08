@@ -288,9 +288,10 @@ def test_survey_source_transition_and_render_data(case, tmp_path, monkeypatch, i
     prepared.update(lambda_best=1.0, log_lambda_best=0.0)
     next_stage = module.build_stage_m2_likelihood(image, noise, psf, mask, medians, None, prepared)
     assert next_stage.source_model.interpolation == exported["source_interpolation"]
+    assert next_stage._fixed_source_bbox is None
     result, diagnostics = next_stage.evaluate_with_diagnostics(include_effective_dof=True)
     assert diagnostics.valid
-    np.testing.assert_allclose(result.source_bbox, prepared['source_bbox'])
+    np.testing.assert_allclose(result.source_bbox, next_stage.infer_source_bbox())
     rendered = []
     original = Axes.imshow
 

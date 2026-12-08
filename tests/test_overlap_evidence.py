@@ -1409,6 +1409,43 @@ def test_single_window_overlap_fixed_geometry_caches_gram_across_dynamic_rho(mon
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("n", [5, 18], ids=["single-window", "grouped"])
+def test_overlap_fixed_grams_respect_evaluation_precision(monkeypatch, n):
+    with jax.experimental.disable_x64():
+        model = _build_chromatic_problem(
+            source_n=n, tile=4, size=13, nsub=1, mask_radius=0.18,
+            dynamic_mass=False, fixed_bbox=None, dtype=np.float32,
+        )
+    est = model._overlap_logdet
+    mapping = model._prepared.mapping[0]
+    bbox = model._cached_source_bbox
+    assert est._fixed_grams[0].dtype == jnp.float32
+    assert bool(est._windows) == (n == 18)
+
+    gram_dtypes = []
+    if not est._windows:
+        orig_full_gram = est._full_gram
+
+        def recording_full_gram(*args, **kwargs):
+            gram = orig_full_gram(*args, **kwargs)
+            gram_dtypes.append(gram.dtype)
+            return gram
+
+        monkeypatch.setattr(est, "_full_gram", recording_full_gram)
+
+    with jax.experimental.enable_x64():
+        strength = jnp.asarray(1e-8, dtype=jnp.float64)
+        actual = est(mapping, bbox, RegData(), strength)
+        monkeypatch.setattr(est, "_fixed_grams", None)
+        expected = est(mapping, bbox, RegData(), strength)
+        assert np.isfinite(expected)
+        np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-10)
+        if not est._windows:
+            assert gram_dtypes
+            assert all(d == jnp.float64 for d in gram_dtypes)
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("envelope", ["asinh", "pow1"])
 @pytest.mark.parametrize("source_n,tile", [(5, 4), (24, 4)], ids=["single-window", "chromatic"])
 def test_overlap_invalid_scale_returns_nan_without_compaction_overflow(monkeypatch, envelope, source_n, tile):

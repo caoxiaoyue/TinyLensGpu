@@ -3589,5 +3589,258 @@ def test_float32_observations_with_float64_bbox_keep_float64_prior_blocks():
         np.testing.assert_allclose(float(cached_logdet_h), float(expected_logdet), rtol=1e-13, atol=1e-13)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("evidence_logdet", ["block", "overlap", "slq"])
+@pytest.mark.parametrize("preconditioner_type", ["gmg", "block"])
+def test_fixed_mass_without_fixed_source_bbox_caches_operator_mapping_and_logdet(
+    monkeypatch, evidence_logdet, preconditioner_type,
+):
+    """Fixed mass caches operator mapping, regularization, brightness and logdet without fixed_source_bbox."""
+    psf = _blur_psf()
+    mask = np.zeros((10, 10), dtype=bool)
+    mask[0, :] = True
+    n_grid = 12
+
+    def _build_source():
+        lam = ParamU(
+            "log_lambda_reg", 0.0,
+            prior_type="uniform", prior_settings=[jnp.log(1e-3), jnp.log(1e3)],
+            limits=[jnp.log(1e-3), jnp.log(1e3)],
+        )
+        rho = ParamU(
+            "adaptive_reg_rho", 1.0,
+            prior_type="uniform", prior_settings=[0.0, 3.0],
+            limits=[0.0, 3.0],
+        )
+        lam.to_dynamic()
+        rho.to_dynamic()
+        return PixelizedSourceModel(
+            n=n_grid, log_lambda_reg=lam, regularization_type="first-order",
+            adaptive_reg_rho=rho,
+        )
+
+    sim_phys = PhysicalModel(lens_mass=[_static_sie()], source_light=[_build_source()], lens_light=[])
+    sim_cfg = _sim_config(psf=psf, mask=mask, nsub=2)
+    sim = PixelizedLensSimulator(sim_phys, sim_cfg)
+    sy, sx = np.indices((n_grid, n_grid))
+    true_src = jnp.asarray(np.exp(-0.5 * (((sx - 5.5) / 1.5) ** 2 + ((sy - 5.2) / 1.5) ** 2)).ravel())
+    image = sim.simulate(true_src)
+    noise = jnp.full_like(image, 0.05)
+
+    shared_kwargs = dict(
+        mask=mask,
+        nsub=2,
+        block_size=5,
+        evidence_block_size=4,
+        preconditioner_type=preconditioner_type,
+        evidence_logdet=evidence_logdet,
+        adapt_image=image,
+        fixed_source_bbox=None,
+    )
+    cached = PixelizedImageProbModelOperator(
+        image, noise, psf, 0.08,
+        PhysicalModel(lens_mass=[_static_sie()], source_light=[_build_source()]),
+        **shared_kwargs,
+    )
+    dyn_sie = SIE(theta_E=0.12, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0)
+    dyn_sie.theta_E.to_dynamic()
+    for p in (dyn_sie.e1, dyn_sie.e2, dyn_sie.center_x, dyn_sie.center_y):
+        p.to_static()
+    reference = PixelizedImageProbModelOperator(
+        image, noise, psf, 0.08,
+        PhysicalModel(lens_mass=[dyn_sie], source_light=[_build_source()]),
+        **shared_kwargs,
+    )
+    cached.pcg_rtol = reference.pcg_rtol = 1e-7
+
+    assert cached._fixed_source_bbox is None
+    assert cached._cached_source_bbox is not None
+    assert cached._prepared.mapping is not None
+    assert cached._prepared.regularization is not None
+    assert cached._prepared.projected_brightness is not None
+    if evidence_logdet == "overlap":
+        assert cached._overlap_logdet._fixed_grams is not None
+    assert reference._prepared.mapping is None
+    assert reference._prepared.regularization is None
+    assert reference._prepared.projected_brightness is None
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("fixed-mass dynamic-bbox preparation was repeated")
+
+    for name in (
+        "precompute_operator_data",
+        "build_rhs",
+        "build_data_blocks",
+        "compute_data_diagonal",
+        "compute_lumped_data_diagonal",
+    ):
+        monkeypatch.setattr(cached.sim_obj, name, unexpected)
+    monkeypatch.setattr(cached.reg_builder, "block_matrices", unexpected)
+    monkeypatch.setattr(cached, "_regularization_logdet", unexpected)
+
+    cached_names = [p.name for p in cached.get_dynamic_params()]
+    ref_names = [p.name for p in reference.get_dynamic_params()]
+    proposal_dicts = [
+        {"log_lambda_reg": 0.0, "adaptive_reg_rho": 0.5, "theta_E": 0.12},
+        {"log_lambda_reg": 1.0, "adaptive_reg_rho": 2.0, "theta_E": 0.12},
+    ]
+    cached_proposals = jnp.asarray([[d[name] for name in cached_names] for d in proposal_dicts])
+    ref_proposals = jnp.asarray([[d[name] for name in ref_names] for d in proposal_dicts])
+
+    expected = jax.jit(jax.vmap(reference.evaluate))(ref_proposals)
+    actual = jax.jit(jax.vmap(cached.evaluate))(cached_proposals)
+    assert bool(jnp.all(actual.solver_info.converged))
+    for field in ("log_evidence", "model_image", "source_pixels", "source_bbox"):
+        np.testing.assert_allclose(getattr(actual, field), getattr(expected, field), rtol=3e-5, atol=3e-5)
+    assert not jnp.allclose(actual.source_pixels[0], actual.source_pixels[1])
+
+
+@pytest.mark.unit
+def test_fixed_mass_without_fixed_source_bbox_operator_edge_cases(monkeypatch):
+    """Fixed mass without fixed_source_bbox handles joint dynamic lens_light, tiny grids, and nonfinite rays."""
+    from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import SersicEllipse
+
+    psf = _blur_psf()
+    mask = np.zeros((10, 10), dtype=bool)
+    mask[0, :] = True
+
+    def _sersic(*, dynamic_r: bool):
+        r_eff = ParamU(
+            "R_sersic", 0.35,
+            prior_type="uniform", prior_settings=[0.1, 0.8], limits=[0.05, 1.5],
+        )
+        if dynamic_r:
+            r_eff.to_dynamic()
+        else:
+            r_eff.to_static()
+        light = SersicEllipse(
+            R_sersic=r_eff, n_sersic=2.0, Ie=1.0, e1=0.05, e2=-0.02, center_x=0.0, center_y=0.0,
+        )
+        for p in (light.n_sersic, light.Ie, light.e1, light.e2, light.center_x, light.center_y):
+            p.to_static()
+        return light
+
+    def _joint_src(n_grid=5):
+        lam = ParamU(
+            "log_lambda_reg", 0.0,
+            prior_type="uniform", prior_settings=[jnp.log(1e-3), jnp.log(1e3)],
+            limits=[jnp.log(1e-3), jnp.log(1e3)],
+        )
+        lam.to_dynamic()
+        return PixelizedSourceModel(
+            n=n_grid, log_lambda_reg=lam, regularization_type="first-order",
+        )
+
+    def _dyn_sie():
+        sie = SIE(theta_E=0.12, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0)
+        sie.theta_E.to_dynamic()
+        for p in (sie.e1, sie.e2, sie.center_x, sie.center_y):
+            p.to_static()
+        return sie
+
+    # 1. Joint dynamic lens_light (Stage-D pattern) with fixed mass & fixed_source_bbox=None
+    sim_phys = PhysicalModel(
+        lens_mass=[_static_sie()], source_light=[_joint_src(5)], lens_light=[_sersic(dynamic_r=False)],
+    )
+    sim = PixelizedLensSimulator(sim_phys, _sim_config(psf=psf, mask=mask, nsub=1))
+    joint_image = sim.simulate(
+        jnp.linspace(0.05, 1.0, 25), lens_light_amplitudes=jnp.asarray([0.7]),
+    )
+    joint_noise = jnp.full_like(joint_image, 0.05)
+
+    cached_joint = PixelizedImageProbModelOperator(
+        joint_image, joint_noise, psf, 0.08,
+        PhysicalModel(lens_mass=[_static_sie()], source_light=[_joint_src(5)], lens_light=[_sersic(dynamic_r=True)]),
+        mask=mask, nsub=1, preconditioner_type="block", evidence_logdet="block", fixed_source_bbox=None,
+    )
+    ref_joint = PixelizedImageProbModelOperator(
+        joint_image, joint_noise, psf, 0.08,
+        PhysicalModel(lens_mass=[_dyn_sie()], source_light=[_joint_src(5)], lens_light=[_sersic(dynamic_r=True)]),
+        mask=mask, nsub=1, preconditioner_type="block", evidence_logdet="block", fixed_source_bbox=None,
+    )
+    assert cached_joint._fixed_source_bbox is None
+    assert cached_joint._cached_source_bbox is not None
+    assert cached_joint._prepared.mapping is not None
+    assert cached_joint._prepared.regularization is not None
+
+    ref_vals = {"theta_E": 0.12, "log_lambda_reg": 0.2, "R_sersic": 0.35}
+    ref_theta = jnp.asarray([ref_vals[p.name] for p in ref_joint.get_dynamic_params()])
+    expected_joint = ref_joint.evaluate(ref_theta)
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("fixed-mass operator mapping was recomputed")
+
+    with monkeypatch.context() as m:
+        m.setattr(cached_joint.sim_obj, "precompute_operator_data", unexpected)
+        theta_a = jnp.asarray([0.2 if p.name == "log_lambda_reg" else 0.35 for p in cached_joint.get_dynamic_params()])
+        theta_b = jnp.asarray([0.2 if p.name == "log_lambda_reg" else 0.55 for p in cached_joint.get_dynamic_params()])
+        actual_a = cached_joint.evaluate(theta_a)
+        actual_b = cached_joint.evaluate(theta_b)
+    for field in ("log_evidence", "model_image", "source_pixels", "lens_amplitudes", "source_bbox"):
+        np.testing.assert_allclose(getattr(actual_a, field), getattr(expected_joint, field), rtol=1e-4, atol=1e-4)
+    assert not jnp.allclose(actual_a.model_image, actual_b.model_image)
+    assert float(actual_a.log_evidence) != float(actual_b.log_evidence)
+
+    # 2. Tiny-grid n=4 SLQ (_fixed_whitened_design) and single-window Overlap (_fixed_grams)
+    sim_tiny = PixelizedLensSimulator(
+        PhysicalModel(lens_mass=[_static_sie()], source_light=[_joint_src(4)], lens_light=[]),
+        _sim_config(psf=psf, mask=mask, nsub=1),
+    )
+    tiny_image = sim_tiny.simulate(jnp.linspace(0.05, 1.0, 16))
+    tiny_noise = jnp.full_like(tiny_image, 0.05)
+
+    for logdet_mode in ("slq", "overlap"):
+        cached_tiny = PixelizedImageProbModelOperator(
+            tiny_image, tiny_noise, psf, 0.08,
+            PhysicalModel(lens_mass=[_static_sie()], source_light=[_joint_src(4)]),
+            mask=mask, nsub=1, evidence_block_size=4,
+            evidence_logdet=logdet_mode, fixed_source_bbox=None,
+        )
+        ref_tiny = PixelizedImageProbModelOperator(
+            tiny_image, tiny_noise, psf, 0.08,
+            PhysicalModel(lens_mass=[_dyn_sie()], source_light=[_joint_src(4)]),
+            mask=mask, nsub=1, evidence_block_size=4,
+            evidence_logdet=logdet_mode, fixed_source_bbox=None,
+        )
+        assert cached_tiny._cached_source_bbox is not None
+        if logdet_mode == "slq":
+            assert cached_tiny._slq_logdet._fixed_whitened_design is not None
+        else:
+            assert cached_tiny._overlap_logdet._fixed_grams is not None
+        with monkeypatch.context() as m:
+            m.setattr(cached_tiny.sim_obj, "precompute_operator_data", unexpected)
+            res_cached = cached_tiny.evaluate(jnp.asarray([0.1]))
+        tiny_vals = {"theta_E": 0.12, "log_lambda_reg": 0.1}
+        res_ref = ref_tiny.evaluate(jnp.asarray([tiny_vals[p.name] for p in ref_tiny.get_dynamic_params()]))
+        np.testing.assert_allclose(res_cached.log_evidence, res_ref.log_evidence, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(res_cached.source_bbox, res_ref.source_bbox, rtol=1e-5, atol=1e-5)
+
+    # 3. Nonfinite fixed-mass seed rays at construction skip caching and fall back to dynamic behavior
+    nan_sie = SIE(theta_E=float("nan"), e1=0.0, e2=0.0, center_x=0.0, center_y=0.0)
+    for p in (nan_sie.theta_E, nan_sie.e1, nan_sie.e2, nan_sie.center_x, nan_sie.center_y):
+        p.to_static()
+    nan_op = PixelizedImageProbModelOperator(
+        tiny_image, tiny_noise, psf, 0.08,
+        PhysicalModel(lens_mass=[nan_sie], source_light=[_joint_src(4)]),
+        mask=mask, nsub=1, evidence_logdet="block", fixed_source_bbox=None,
+    )
+    assert nan_op._fixed_source_bbox is None
+    assert nan_op._cached_source_bbox is None
+    assert nan_op._prepared.mapping is None
+    nan_ref_op = PixelizedImageProbModelOperator(
+        tiny_image, tiny_noise, psf, 0.08,
+        PhysicalModel(lens_mass=[_dyn_sie()], source_light=[_joint_src(4)]),
+        mask=mask, nsub=1, evidence_logdet="block", fixed_source_bbox=None,
+    )
+    nan_res = nan_op.evaluate(jnp.asarray([0.0]))
+    nan_ref_theta = jnp.asarray([
+        float("nan") if p.name == "theta_E" else 0.0 for p in nan_ref_op.get_dynamic_params()
+    ])
+    nan_ref_res = nan_ref_op.evaluate(nan_ref_theta)
+    assert all(bool(jnp.isnan(v)) for v in nan_res.source_bbox)
+    np.testing.assert_allclose(nan_res.log_evidence, nan_ref_res.log_evidence, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(nan_res.model_image, nan_ref_res.model_image)
+
+
 if __name__ == "__main__":
     pytest.main()

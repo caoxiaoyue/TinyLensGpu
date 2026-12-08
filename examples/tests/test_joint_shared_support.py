@@ -194,7 +194,8 @@ def test_j0946_resumes_before_and_after_source_package(
         source["adapt_image"], reports["stage-M1"][1].model_image, rtol=2e-5, atol=1e-7,
     )
     for tag, (_, result, scale, score_method) in reports.items():
-        np.testing.assert_allclose(result.source_bbox, source["source_bbox"])
+        if tag == "stage-M2":
+            np.testing.assert_allclose(result.source_bbox, source["source_bbox"])
         assert score_method == "overlap"
         if tag in ("stage-M2", "stage-M3", "stage-M4", "stage-M5"):
             assert np.any(scale > 1.0)
@@ -205,8 +206,18 @@ def test_j0946_resumes_before_and_after_source_package(
         assert payload["extra"]["source_interpolation"] == mode
         if tag != "a":
             assert payload["extra"]["objective"]["evidence_logdet"] == "overlap"
+        if tag in ("m0", "m1", "m2", "m3"):
+            assert payload["extra"]["objective"]["grid"]["source_bbox"] is None
     m4 = case._load_stage("m4")["extra"]
     m5 = case._load_stage("m5")["extra"]
+    comp_bbox = m4["objective"]["grid"]["source_bbox"]
+    assert comp_bbox is not None
+    np.testing.assert_allclose(comp_bbox, m5["objective"]["grid"]["source_bbox"])
+    np.testing.assert_allclose(reports["stage-M4"][1].source_bbox, comp_bbox)
+    np.testing.assert_allclose(reports["stage-M5"][1].source_bbox, comp_bbox)
+    m3_bbox = reports["stage-M3"][1].source_bbox
+    assert comp_bbox[0] < m3_bbox[0] and comp_bbox[1] > m3_bbox[1]
+    assert comp_bbox[2] < m3_bbox[2] and comp_bbox[3] > m3_bbox[3]
     assert m4["pipeline_schema"] == m5["pipeline_schema"]
     for key in ("reference_id", "adaptation", "grid", "observation", "fixed_strengths"):
         assert m4["objective"][key] == m5["objective"][key]
@@ -458,7 +469,7 @@ def test_subhalo_source_package_normalization_and_identity(
                    lambda_best=1.0, log_lambda_best=0.0)
     if relative == "pipe/subhalo_0946/model.py":
         with pytest.raises(ValueError, match="missing verifiable reference provenance"):
-            case._fixed_source_kwargs(package)
+            case._adapt_source_kwargs(package)
         return
     validated = case._validate_source_package(package)
     assert validated is package

@@ -63,6 +63,7 @@ from ._inversion_score import penalize_invalid_evidence
 from ._overlap_logdet import OverlapLogdet
 from ._slq_logdet import ProbingSLQLogdet
 from ._pixelized_regularization import (
+    is_concrete_finite_bbox,
     is_fixed as _is_fixed,
     adaptive_reg_scale,
     prepare_adapt_image,
@@ -269,7 +270,15 @@ class PixelizedImageProbModelOperator(ck.Module):
         Non-negative random seed for signed sublattice probes (default: 42).
     fixed_source_bbox : tuple, optional
         Fixed square ``(xmin, xmax, ymin, ymax)`` source-plane bbox. When
-        omitted, each evaluation infers a bbox from seed rays.
+        omitted, each evaluation infers a bbox from seed rays (while fixed-mass
+        models infer and cache the geometry once at construction). Omitting
+        ``fixed_source_bbox`` is recommended for mass-model inference —
+        especially radial mass-slope ``gamma`` and MST-degenerate parameters —
+        because fixed source boxes introduce systematic bias. Reserve
+        ``fixed_source_bbox`` for fixed-mass reconstructions on a prescribed
+        coordinate frame, controlled numerical comparisons, or explicit
+        source-support priors. Rebuild this model after changing any fixed
+        physical parameter, parameter mode, the observations or grid settings.
     adapt_image : array_like, optional
         Fixed, PSF-convolved reference source arc on the native image grid.
         At each mass proposal the active subpixel rays project its brightness
@@ -498,11 +507,21 @@ class PixelizedImageProbModelOperator(ck.Module):
                 else None
             )
             regularization = mapping = projected_brightness = None
+            mass_fixed = all(_is_fixed(mass) for mass in self.phys_model.lens_mass)
             bbox = self._fixed_source_bbox
+            cached_betas_sub = None
+            if bbox is None and mass_fixed:
+                xmin, xmax, ymin, ymax, bx_sub, by_sub, _, _ = self._get_bbox()
+                inferred = (xmin, xmax, ymin, ymax)
+                if is_concrete_finite_bbox(inferred):
+                    bbox = inferred
+                    cached_betas_sub = (bx_sub, by_sub)
+            object.__setattr__(self, "_cached_source_bbox", bbox)
             if bbox is not None:
-                mass_fixed = all(_is_fixed(mass) for mass in self.phys_model.lens_mass)
                 if mass_fixed:
-                    op_data = self.sim_obj.precompute_operator_data(*bbox)
+                    op_data = self.sim_obj.precompute_operator_data(
+                        *bbox, _betas_sub=cached_betas_sub,
+                    )
                     rhs = self.sim_obj.build_rhs(
                         self.data_1d,
                         self.noise_1d,
@@ -717,10 +736,10 @@ class PixelizedImageProbModelOperator(ck.Module):
     def infer_source_bbox(self) -> tuple[float, float, float, float]:
         """Return the source bbox implied by the current reference model.
 
-        This public helper is intended for constructing a second probability
-        model with ``fixed_source_bbox=...``.  Fixing the source coordinate
-        system is important during mass-model sampling: otherwise every mass
-        proposal changes both the lens mapping and the pixelized source basis.
+        Returns ``fixed_source_bbox`` when supplied, or the square bbox inferred
+        from the current seed rays. For mass-model sampling, omit
+        ``fixed_source_bbox`` and use inferred dynamic source grids with
+        pixel-unit regularization.
         """
         bbox = self._fixed_source_bbox
         if bbox is None:
@@ -729,9 +748,9 @@ class PixelizedImageProbModelOperator(ck.Module):
 
     def _mapping_terms(self):
         """Return proposal geometry and any invariant data normal terms."""
-        bbox = self._fixed_source_bbox
         if self._prepared.mapping is not None:
-            return bbox, *self._prepared.mapping
+            return self._cached_source_bbox, *self._prepared.mapping
+        bbox = self._fixed_source_bbox
         if bbox is None:
             *bounds, bx, by, _, _ = self._get_bbox()
             bbox = tuple(bounds)

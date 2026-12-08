@@ -220,21 +220,31 @@ from its own directory so its relative data paths resolve correctly.
   - The models clip negative reference brightness to zero and normalize by
     its 99.5th percentile over active native pixels, with a denominator floor
     of `1e-10` and normalized values capped at one. For each proposal, active
-    subpixel rays project their native parent brightness to the fixed source
+    subpixel rays project their native parent brightness to the current source
     nodes. Both signal and coverage include the subpixel averaging factor.
     Bilinear projection divides signal by coverage above `1e-8` and assigns
     zero brightness at or below that cutoff. Hermite squares each ray's stencil
     before accumulating and divides by coverage plus the internal offset
     `1e-4`. Image prediction and data curvature use the signed Hermite
-    weights. The projected brightness `u` weights the finite-difference
-    prior with node scale `exp(rho * (1 - u))`. Each evaluation applies
-    `exp(log_lambda_reg)` as a separate strength.
-  - Set parameter modes before constructing the model. Fixed mass and grid
-    allow both backends to reuse the mapping and projected brightness. They
-    also reuse weighted prior terms when rho is fixed. With moving mass, the
-    mapping and adaptive prior follow the proposal even when rho is fixed.
-    The dense joint design and its data-only normal equations also depend on
-    the unit-amplitude lens-light bases. The fixedness check includes
+    weights. The projected brightness `u` weights the congruence
+    finite-difference prior `D Q0_sym D` via per-node amplitude scale
+    `d_i = exp(0.5 * rho * (1 - u_eff))` for the default `"asinh"` envelope
+    (`u_eff = arcsinh(u / 0.08) / arcsinh(1 / 0.08)`, precision weight
+    `d_i^2 = exp(rho * (1 - u_eff))`) or
+    `d_i = 1 / (u + (1 - u) * exp(-0.5 * rho))` for `"pow1"`. Each evaluation
+    applies `exp(log_lambda_reg)` as a separate strength.
+  - Set parameter modes before constructing the model. Fixed mass allows both
+    backends to infer the source bbox once (even when `fixed_source_bbox` is
+    omitted) and reuse the base regularization terms. The operator backend
+    also reuses the source mapping. In a dense joint fit, the design matrix
+    and its data-only normal equations are cached only if the unit-amplitude
+    lens-light bases are fixed too. With fixed mass, dynamic lens-light bases,
+    and no `adapt_image`, each dense evaluation still ray-traces the source
+    and rebuilds its interpolation stencil and the joint design matrix.
+    With adaptive regularization and fixed mass, both backends reuse the
+    projected brightness and apply node scaling in `z`-space per evaluation.
+    With moving mass, the mapping and projected brightness follow each proposal
+    even when `rho` is fixed. The fixedness check includes
     registered pointer dependencies. Rebuild the model and compiled
     likelihood after changing a fixed value, parameter mode, observation,
     reference or grid setting.
@@ -355,11 +365,17 @@ from its own directory so its relative data paths resolve correctly.
 
     This utility is independent of `PixelizedSourceModel`; it is not a GP model
     workflow.
-  - Both backends support `source_bbox_padding` and
-    `source_bbox_outlier_frac` for inferred source-plane bboxes; the settings
-    are ignored when `fixed_source_bbox` is supplied.
-    Inferred source-plane bounds remain differentiable with respect to the
-    lens-mass parameters during reverse-mode autodiff.
+  - Both backends default to inferred dynamic source-plane bboxes
+    (`fixed_source_bbox=None`), which is recommended for mass-model inference —
+    especially radial mass-slope `gamma` and MST-degenerate parameters — paired
+    with pixel-unit regularization and `source_support_mask`. Inferred
+    source-plane bounds remain differentiable with respect to the lens-mass
+    parameters during reverse-mode autodiff, and support `source_bbox_padding`
+    and `source_bbox_outlier_frac` (both ignored when `fixed_source_bbox` is
+    supplied). Reserve `fixed_source_bbox` for fixed-mass reconstructions on a
+    prescribed coordinate frame, controlled numerical/autodiff checks, or
+    explicit source-support priors; never compare marginal evidence (`log Z`)
+    across different source-box definitions.
   - Use `TinyLensGpu.utils.build_lensed_arc_mask` to generate a safeguarded,
     physics-guided boolean lensed-arc mask (`True` = excluded, `False` = kept,
     satisfying `(~mask) <= (~fit_mask)`) for `source_seed_mask` and
@@ -417,7 +433,7 @@ from its own directory so its relative data paths resolve correctly.
         from TinyLensGpu.ObservationModel.LensImage.inversion_result import InvalidReconstructionError
         raise InvalidReconstructionError(diagnostics.invalid_reason)
     adapt_image = diagnostics.source_image  # native PSF-convolved source component
-    fixed_source_bbox = result.source_bbox
+    source_bbox = result.source_bbox        # metadata; omit fixed_source_bbox for dynamic mass sampling
     ```
 
     The single-parameter host-side diagnostic entry point returns the same
@@ -609,13 +625,17 @@ Use `export_source_package(..., record_adapt_image=True)` to package the
 producer's PSF-convolved native source component as `adapt_image`. The same
 package stores `source_image` as the source-plane raster, `source_pixels`,
 the fitted square grid, and reference provenance. For the same source grid
-dimension `n` and interpolation mode, use
-`adapt_image_kwargs(..., use_reference_bbox=False)` to reuse the image with
-an independently specified or inferred source bbox. In Euclid, M1 exports this
+dimension `n` and interpolation mode, `adapt_image_kwargs(...)` defaults to
+`use_reference_bbox=False` and returns only `{"adapt_image": ...}` so
+downstream stages retain inferred dynamic source grids; pass
+`use_reference_bbox=True` explicitly only when a stage intentionally locks the
+source coordinate frame to the producer's bbox. In Euclid, M1 exports this
 package, M2 fixes the M1 mass to calibrate `log_lambda_reg` and
-`adaptive_reg_rho`, and M3 fixes those strengths while varying mass on the
-same grid and reference. Workflows with an M0 reference producer export the
-arc there. [Maintained Euclid VIS qualification](../validation/adaptive-image-overlap-euclid-vis.md)
+`adaptive_reg_rho`, and M3 fixes those strengths while varying mass on dynamic
+source grids with the same reference arc. Workflows with an M0 reference
+producer export the arc there. ([Maintained Euclid VIS qualification](../validation/adaptive-image-overlap-euclid-vis.md)
+records the earlier fixed-grid M2/M3 qualification baseline before mass-inference
+workflows switched to dynamic source grids.)
 
 Use `--skip-done` to resume matching stage products. The objective record
 identifies the observation, masks, PSF, subpixel sampling, source grid and

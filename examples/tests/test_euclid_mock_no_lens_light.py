@@ -20,7 +20,6 @@ def test_pixelized_fit_reaches_m3_from_mock_fits(examples_dir, tmp_path, monkeyp
     example = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(example)
     monkeypatch.setattr(example, "SOURCE_N", 8)
-    monkeypatch.setattr(example, "SOURCE_DPIX", 0.08)
     monkeypatch.setattr(example, "NSUB", 1)
 
     data = tmp_path / "data"
@@ -43,6 +42,7 @@ def test_pixelized_fit_reaches_m3_from_mock_fits(examples_dir, tmp_path, monkeyp
     operator_type = example.PixelizedImageProbModelOperator
 
     def record_operator(*args, **kwargs):
+        assert kwargs.get("fixed_source_bbox") is None
         likelihood = operator_type(*args, **kwargs)
         operator_inputs.append((likelihood.source_model.interpolation, kwargs["adapt_image"]))
         return likelihood
@@ -78,7 +78,7 @@ def test_pixelized_fit_reaches_m3_from_mock_fits(examples_dir, tmp_path, monkeyp
     with np.load(output / "stage_m3_posterior.npz") as posterior:
         assert set(posterior["names"]) == {"theta_E", "gamma", "e1_mass", "e2_mass", "gamma1", "gamma2"}
     with np.load(output / "stage_m1_model.npz") as m1, np.load(output / "stage_m3_model.npz") as m3:
-        np.testing.assert_array_equal(m1["source_bbox"], m3["source_bbox"])
+        np.testing.assert_allclose(m1["source_bbox"], m3["source_bbox"], rtol=1e-5, atol=1e-6)
         np.testing.assert_array_equal(m1["model_image"], operator_inputs[2][1])
         np.testing.assert_array_equal(m1["model_image"], operator_inputs[3][1])
         assert m3["source_interpolation"].item() == interpolation

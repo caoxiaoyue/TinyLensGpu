@@ -334,18 +334,17 @@ class OverlapLogdet:
         self._fixed_cache_key = None
         if fixed_geometry is not None:
             bbox, mapping = fixed_geometry
+            dtype = jnp.result_type(
+                jnp.float32, mapping.weights, self._noise, self._simulator.psf_kernel,
+            )
             if self._windows:
-                dtype = jnp.result_type(
-                    mapping.weights, self._noise, self._simulator.psf_kernel,
-                )
                 self._fixed_grams, self._fixed_overflow = self._assemble_all_group_grams(
                     mapping, bbox, dtype,
                 )
-                self._fixed_cache_key = (self._assembly, self._compact_k)
             else:
-                self._fixed_grams = (self._full_gram(bbox, mapping),)
+                self._fixed_grams = (self._full_gram(bbox, mapping, dtype),)
                 self._fixed_overflow = jnp.asarray(False)
-                self._fixed_cache_key = (self._assembly, self._compact_k)
+            self._fixed_cache_key = (self._assembly, self._compact_k, dtype)
 
     def _max_active_pixels(self, ux_c: Array, uy_c: Array) -> int:
         max_nnz = 0
@@ -524,15 +523,15 @@ class OverlapLogdet:
         )
         return grams, jnp.asarray(False)
 
-    def _full_gram(self, bbox, mapping) -> Array:
+    def _full_gram(self, bbox, mapping, dtype) -> Array:
         """Assemble a full-grid window without storing an image-by-source panel."""
-        dtype = jnp.result_type(mapping.weights, self._noise, self._simulator.psf_kernel)
+        noise = self._noise.astype(dtype)
 
         def column(pixel):
             basis = jax.nn.one_hot(pixel, self._n_source, dtype=dtype)
             image = self._simulator.forward_model(basis, *bbox, op_data=mapping)
             return self._simulator.build_rhs(
-                image, self._noise, *bbox, op_data=mapping,
+                image, noise, *bbox, op_data=mapping,
             )
 
         columns = lax.map(
@@ -574,11 +573,16 @@ class OverlapLogdet:
         bands = tuple((offset, band.astype(dtype)) for offset, band in raw_bands)
         w = None if inv_scale is None else inv_scale.astype(dtype)
 
+        use_cache = (
+            self._fixed_grams is not None
+            and (self._assembly, self._compact_k, dtype) == self._fixed_cache_key
+        )
+
         if not self._windows:
             gram = (
-                self._full_gram(bbox, mapping)
-                if self._fixed_grams is None
-                else self._fixed_grams[0]
+                self._fixed_grams[0]
+                if use_cache
+                else self._full_gram(bbox, mapping, dtype)
             ).astype(dtype)
             if w is not None:
                 gram = (w[:, None] * gram) * w[None, :]
@@ -589,10 +593,6 @@ class OverlapLogdet:
                 return ratio, jnp.asarray(False)
             return ratio
 
-        use_cache = (
-            self._fixed_grams is not None
-            and (self._assembly, self._compact_k) == self._fixed_cache_key
-        )
         if use_cache:
             grams_per_group = self._fixed_grams
             overflow = self._fixed_overflow

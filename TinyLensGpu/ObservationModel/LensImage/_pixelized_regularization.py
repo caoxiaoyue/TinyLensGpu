@@ -1,6 +1,9 @@
 """Shared source regularization preparation and projection."""
 
+import math
+
 import caskade as ck
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -19,6 +22,31 @@ def is_fixed(value):
         return True
     params = (p for p in value.topological_ordering() if isinstance(p, ck.Param))
     return all(not p.dynamic and (not p.pointer or bool(p.children)) for p in params)
+
+
+def is_concrete_finite_bbox(bbox) -> bool:
+    """Return True when ``bbox`` has four concrete, finite, positive-extent scalar bounds."""
+    if bbox is None:
+        return False
+    try:
+        bounds = tuple(bbox)
+    except TypeError:
+        return False
+    if len(bounds) != 4 or any(isinstance(v, jax.core.Tracer) for v in bounds):
+        return False
+    vals = []
+    for v in bounds:
+        arr = np.asarray(v)
+        if arr.ndim != 0 or np.iscomplexobj(arr):
+            return False
+        try:
+            f = float(arr)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(f):
+            return False
+        vals.append(f)
+    return vals[1] > vals[0] and vals[3] > vals[2]
 
 
 def _param_value(value):

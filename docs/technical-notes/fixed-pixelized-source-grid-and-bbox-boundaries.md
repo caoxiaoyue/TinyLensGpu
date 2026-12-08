@@ -2,39 +2,69 @@
 
 ## Scope and conclusion
 
+> **Update / Supersession notice:** The earlier recommendation in this note to
+> freeze `fixed_source_bbox` during free lens-mass inference (along with the
+> retired detached-bbox and angular-unit regularization approaches) is
+> **superseded**. Dynamic source boxes (`fixed_source_bbox=None`) with unified
+> pixel-unit regularization and full reverse-mode autodiff through inferred
+> bounds are now the recommended default for lens-mass inference.
+
 This note records the design discussion around source-grid construction in a
-parametric-to-pixelized strong-lens modeling pipeline. It covers the current
-implementation, the case for freezing the pixelized-source coordinate system,
-the scientific prior introduced by a fixed source bounding box, out-of-bounds
-lens-mapping behavior, and the limited role of zero-valued ghost pixels.
+parametric-to-pixelized strong-lens modeling pipeline. It covers source-grid
+construction, why freezing `fixed_source_bbox` biases free mass-slope
+(`gamma`) inference, the scientific prior introduced by a fixed source bounding
+box, out-of-bounds lens-mapping behavior, and the limited role of zero-valued
+ghost pixels.
 
 The main conclusions are:
 
 1. The current default infers a square source-plane bounding box from
-   image-plane seed pixels ray-traced through the current lens mass model.
-2. A fixed source grid is preferable while optimizing or sampling lens mass:
-   every proposal then uses the same source basis, physical source-pixel scale,
-   and regularization geometry.
-3. A bbox derived from a preliminary parametric source fit is a reasonable way
-   to initialize that fixed grid, but rejecting models that leave the bbox
-   turns the bbox into an informative source-support prior. It is not merely a
-   numerical choice.
-4. The lens-mapping operator should remain finite and linear in source-pixel
+   image-plane seed pixels ray-traced through the current lens mass model, with
+   reverse-mode gradients propagating through the inferred bounds and unified
+   pixel-unit regularization.
+2. **Do not freeze `fixed_source_bbox` for free lens-mass inference** (especially
+   when measuring radial mass slope `gamma` or MST-degenerate parameters).
+   Studies on the `pix_src_epl_sh_lens_light` EPL + shear + Sersic mock
+   (`40x40` bilinear/Hermite source, pixel-unit regularization,
+   `source_support_mask = source_seed_mask`, `source_bbox_padding = 0.0`)
+   demonstrate that freezing `fixed_source_bbox` traps `gamma` recovery between:
+   - **tight fixed boxes** (e.g., inferred from an SIE stage), which trigger
+     positive `gamma` bias via ray escape beyond the fixed boundary even when
+     `source_support_mask` is enabled; and
+   - **wide fixed boxes** covering the full mass prior, which break MST
+     covariance on fixed pixel spacing: under first-order regularization, 2D
+     gradient energy cancels area scaling while the noise Occam volume expands
+     with active pixels (`N_eff`) and biases `gamma` low on Gaussian/extended
+     sources, whereas compact sources suffer coarse-grid discretization error and
+     flip sign.
+   These systematic biases persist across free or fixed `lambda_reg`, higher
+   grid resolution (`n -> 80`, where second-order curvature bias saturates),
+   and `cubic_hermite` interpolation. Strong luminosity-weighted adaptive
+   regularization mitigates outer ray-escape bias but still leaves luminous-core
+   scale breaking weaker than dynamic boxes.
+3. **Never compare marginal evidence (`log Z`) across different source-box
+   definitions** (dynamic vs. fixed, or different fixed widths), because changing
+   pixel scale and ray coverage alters the implicit source-plane prior volume.
+4. Reserve `fixed_source_bbox` strictly for fixed-mass reconstructions on a
+   prescribed coordinate frame, controlled numerical/autodiff verification, or
+   explicitly justified fixed-frame comparisons (e.g., localized subhalo
+   comparisons prior to dedicated dynamic-bbox validation).
+5. The lens-mapping operator should remain finite and linear in source-pixel
    amplitudes. Out-of-domain source brightness should be zero; clamping,
    extrapolating, renormalizing partial weights, and inserting NaNs are all
    undesirable.
-5. A zero-valued ghost ring only changes behavior within one source-grid
+6. A zero-valued ghost ring only changes behavior within one source-grid
    spacing of the bbox. It can replace a jump in model brightness with a
    continuous linear taper, but it does not recover gradients once rays lie
    beyond the halo. It is optional and is not a substitute for an explicit
    source-coverage constraint.
-6. Model admissibility belongs in the likelihood, using fixed arc/seed pixels
+7. Model admissibility belongs in the likelihood, using fixed arc/seed pixels
    and an explicit coverage diagnostic or signed-distance penalty. It should
    not be an accidental consequence of zero rows in the mapping matrix.
 
 ## Current source-grid construction
 
-[`SimulatorConfig`](../../TinyLensGpu/ForwardSimulation/LensImage/config.py#L131-L190)
+[`SimulatorConfig`](../../TinyLensGpu/ForwardSimulation/LensImage/config.py#L131-L212)
 contains two image-plane masks:
 
 - `mask` selects pixels used by the data likelihood;
@@ -46,16 +76,16 @@ within the active data region and should isolate the lensed arc.
 
 The dense simulator and matrix-free operator ray-trace active seed pixels
 through the current mass model. With the default settings,
-[`infer_source_bbox`](../../TinyLensGpu/utils/lensing/mapping.py#L142-L190):
+[`infer_source_bbox`](../../TinyLensGpu/utils/lensing/mapping.py#L319-L367):
 
 1. takes the absolute minimum and maximum of the seed-ray source coordinates
    (`source_bbox_outlier_frac=0`);
-2. adds 5% of each coordinate span on each side
-   (`source_bbox_padding=0.05`);
+2. optionally adds fractional padding of each coordinate span on each side
+   (default `source_bbox_padding=0.0`);
 3. enforces a small nonzero span for point-like inputs; and
 4. expands the shorter dimension to produce a square bbox.
 
-[`build_source_grid`](../../TinyLensGpu/utils/lensing/mapping.py#L86-L94)
+[`build_source_grid`](../../TinyLensGpu/utils/lensing/mapping.py#L254-L262)
 then constructs `n` nodes per axis with
 
 \[
@@ -72,50 +102,40 @@ The nodal spacing is therefore
 
 The bbox is inferred from seed pixels, but the final lens mapping is built for
 all active image pixels or subpixels. In the dense path this happens in
-[`PixelizedLensSimulator.design_matrix`](../../TinyLensGpu/ForwardSimulation/LensImage/pixelized.py#L347-L419).
+[`PixelizedLensSimulator.design_matrix`](../../TinyLensGpu/ForwardSimulation/LensImage/pixelized.py#L384-L411).
 
-### Dynamic bbox does not mean a differentiable bbox
+### Dynamic source grids preserve MST covariance and support full autodiff
 
-Without `fixed_source_bbox`, the dense
-[`PixelizedImageProbModel`](../../TinyLensGpu/ObservationModel/LensImage/pixelized_image_model.py#L239-L251)
-re-infers the bbox during every likelihood evaluation. The simulator applies
-`jax.lax.stop_gradient` to inferred bbox bounds by default. This avoids trying
-to differentiate through `min`, `max`, or quantiles, but it does not freeze the
-source coordinate system: bbox values still change between mass proposals.
-Consequently, the objective value changes with the bbox while its local
-gradient omits that dependence. Supplying a fixed bbox is a separate choice
-from that stop-gradient.
+The dense `PixelizedImageProbModel` and operator `PixelizedImageProbModelOperator`
+now default to inferred dynamic source bboxes (`fixed_source_bbox=None`), keep
+reverse-mode gradients enabled through the inferred bounds, and apply unified
+pixel-unit regularization. Under radial slope changes or mass-sheet scaling, an
+inferred dynamic box scales proportionally with the lensed source rays, preserving
+source-grid pixel resolution, effective degrees of freedom (`N_eff`), and the
+optimal regularization strength `log_lambda_reg` across the mass posterior.
 
-The matrix-free
-[`PixelizedImageProbModelOperator`](../../TinyLensGpu/ObservationModel/LensImage/pixelized_image_model_operator.py#L110-L195)
-already accepts `fixed_source_bbox`. Its public
-[`infer_source_bbox`](../../TinyLensGpu/ObservationModel/LensImage/pixelized_image_model_operator.py#L444-L452)
-helper is intended to obtain a reference bbox for constructing a second model.
-Current operator pipelines also pass a bbox frozen from an S0 reconstruction
-into later stages. The dense
-[`PixelizedImageProbModel`](../../TinyLensGpu/ObservationModel/LensImage/pixelized_image_model.py#L64-L120)
-accepts the same square bbox and exposes
-[`infer_source_bbox`](../../TinyLensGpu/ObservationModel/LensImage/pixelized_image_model.py#L219-L237).
-On a fixed model that helper returns the stored grid. On an unfixed model it
-returns the square bbox inferred from the current seed rays. Omitting the bbox
-keeps the seed-ray path above, including the detached bounds.
+Fixed-mass models still infer and cache the geometry once at construction even
+when `fixed_source_bbox` is omitted. Passing `fixed_source_bbox` explicitly is
+retained only for fixed-mass prescribed-frame reconstructions, controlled
+numerical comparisons, or explicit source-support priors; `infer_source_bbox`
+returns either the stored `fixed_source_bbox` or the square bbox inferred from
+the current seed rays.
 
-### Dense fixed-grid cache
+### Fixed-grid cache (when `fixed_source_bbox` is supplied or `mass_fixed=True`)
 
-With a fixed bbox and fixed `adaptive_reg_rho`, the dense evidence model
-stores the S0-weighted finite-difference matrix and its evidence determinant
-`logdet(R)`, using negative infinity when the matrix is not positive definite.
-On a cache hit, evidence reads that determinant without calling `slogdet`
-again, and the regularization helper returns the stored matrix `R`.
-A rho with dynamic or unresolved dependencies leaves this cache empty;
-each evaluation rebuilds the weighted matrix and its determinant using the
-current rho. The design cache described below is independent of rho.
-A different bbox is built for that call and does not replace the stored
-matrix or determinant. `log_lambda_reg` stays outside the cache: each
-evaluation uses `lambda * R` and still includes
-`0.5 * N_source * log(lambda)`.
+When `fixed_source_bbox` is supplied, or when every lens-mass component is
+fixed (`mass_fixed=True`) so the inferred bbox is invariant, the dense evidence
+model stores the uniform finite-difference matrix `Q0_sym` and its evidence
+determinant `logdet(Q0_sym)`, using negative infinity when the matrix is not
+positive definite. On a cache hit, evidence reads that determinant without
+calling `slogdet` again. Adaptive source regularization uses node scaling on
+the reference `adapt_image` brightness projected onto the current proposal
+stencil; weighted priors vary cleanly with dynamic `adaptive_reg_rho` or
+dynamic mass. `log_lambda_reg` stays outside the cache: each evaluation uses
+`lambda * Q0_sym` (or `D Q0_sym D` via whitened coordinates `z = D s`) and
+includes `0.5 * N_source * log(lambda)`.
 
-A second tier is filled only when that bbox is fixed and every lens-mass
+A second tier is filled when that cached grid exists and every lens-mass
 component and every unit-amplitude lens-light basis is fixed. An empty mass
 list or an empty lens-light list counts as fixed. The tier stores the joint
 design matrix `M` (sub-pixel aggregation and PSF convolution included), the
@@ -125,8 +145,8 @@ weak lens-light regularization on the lens-light intensities, then run the
 configured Cholesky or non-negative solver. The Cholesky factor is not stored.
 Lens-light intensities remain solved amplitudes. If any mass component or any
 lens-light basis is dynamic, none of those three arrays is stored; the
-fixed-grid regularization cache still applies, and the design matrix is built
-again from the current mass and bases.
+regularization cache still applies when the grid is fixed or mass is fixed, and
+the design matrix is built again from the current mass and bases.
 
 Fixedness follows the operator rule, including transitive dependencies. A
 parameter is fixed when it is not dynamic, and a pointer counts as fixed only
@@ -137,15 +157,13 @@ constructor and is not invalidated later. Changing a fixed physical value, a
 parameter mode, the observations, or the bbox requires a new evidence model
 and a newly compiled likelihood.
 
-[`PixelizedLensSimulator.design_matrix`](../../TinyLensGpu/ForwardSimulation/LensImage/pixelized.py#L347-L419)
+[`PixelizedLensSimulator.design_matrix`](../../TinyLensGpu/ForwardSimulation/LensImage/pixelized.py#L384-L411)
 stays a function of the current mass and the bbox it is given. It does not
 read the evidence-model cache. The position-likelihood penalty stays outside
 the cached solve, and a non-finite evidence value is still replaced by the
-existing large negative penalty. Adaptive source regularization is supported
-through the same `fixed_reg_template` S0 input as the operator backend; only
-its regularization cache, not its validity, depends on rho being fixed.
+existing large negative penalty.
 
-## Why freeze the source grid during mass inference
+## Historical motivation for freezing the source grid (superseded for free mass)
 
 With a fixed number of source pixels, a lens-dependent bbox changes all of the
 following between mass proposals:
@@ -157,25 +175,15 @@ following between mass proposals:
 - finite-difference regularization scaling; and
 - evidence terms that depend on the regularization and curvature matrices.
 
-Different mass proposals are therefore evaluated with different source
-discretizations and, in a practical sense, different discretized source
-priors. Detaching bbox gradients does not remove that inconsistency.
-
-A fixed source grid makes the source coordinate system an invariant of the
-pixelized stage:
-
-```text
-fixed source frame
-    +-- fixed source-node positions
-    +-- fixed source-pixel scale
-    +-- fixed regularization geometry
-    `-- lens proposals change only ray positions and interpolation weights
-```
-
-This improves automatic-differentiation consistency, but the statistical
-benefit is at least as important: likelihood or evidence values from different
-mass proposals become comparable under one source basis and one regularization
-geometry.
+Historically, freezing `fixed_source_bbox` was motivated by avoiding non-differentiable
+bbox jumps and keeping one fixed source basis across proposals. However, as
+summarized above, once pixel-unit regularization and dynamic-bbox autodiff are
+in place, freezing `fixed_source_bbox` during free lens-mass inference breaks
+MST covariance and introduces systematic `gamma` biases that cannot be cured by
+marginalizing `log_lambda_reg`, refining `n`, or switching to `cubic_hermite`.
+Therefore, **free lens-mass inference must use dynamic inferred source grids**;
+use `fixed_source_bbox` only when lens mass is fixed or when a shared fixed
+source coordinate frame is explicitly required.
 
 ## Building a fixed bbox from a parametric source fit
 
@@ -184,7 +192,7 @@ source center, scale, ellipticity, and orientation. These source results can be
 used to construct the fixed coordinate system for the later pixelized source.
 
 The repository already provides
-[`source_bbox_from_center_reff`](../../TinyLensGpu/utils/lensing/mapping.py#L115-L139):
+[`source_bbox_from_center_reff`](../../TinyLensGpu/utils/lensing/mapping.py#L292-L316):
 
 \[
     h = f_R R_e,
@@ -217,7 +225,7 @@ multiple of \(R_e\) depends strongly on Sersic index.
 
 Ellipticity also matters. TinyLensGpu uses an area-preserving circularized
 coordinate transform in
-[`ellipse2circle_transform`](../../TinyLensGpu/utils/geometry/transforms.py#L155-L176).
+[`ellipse2circle_transform`](../../TinyLensGpu/utils/geometry/transforms.py#L170-L197).
 For an isophote at circularized radius \(kR_e\), the approximate semi-major and
 semi-minor axes are
 
@@ -281,7 +289,7 @@ It is not, without that prior, a proof that the mass model is physically wrong.
 
 ## Current out-of-bounds lens mapping
 
-[`lens_mapping_operator_bilinear_from`](../../TinyLensGpu/utils/lensing/mapping.py#L40-L83)
+[`lens_mapping_operator_bilinear_from`](../../TinyLensGpu/utils/lensing/mapping.py#L95-L117)
 computes normalized coordinates
 
 \[
@@ -299,7 +307,7 @@ Valid points receive the usual four bilinear weights. Invalid points receive
 four zero weights. Neighbor indices are clipped only to keep gathers and
 scatters in bounds; zero weights ensure that invalid points do not contribute
 to edge source pixels. The resulting dense mapping row is zero, as covered by
-[`test_out_of_bounds_rays_produce_zero_rows`](../../tests/test_pixelized_source_utils.py#L85-L100).
+[`test_out_of_bounds_rays_produce_zero_rows`](../../tests/test_pixelized_source_utils.py#L107-L121).
 
 A zero row means zero **pre-PSF source contribution** for that image-plane
 sample. The final convolved image pixel can still receive flux from neighboring
@@ -554,35 +562,37 @@ native mapping remains the average over **all** subpixels:
 
 The denominator must not be changed to the number of valid subpixels; doing so
 would amplify the in-bounds contribution and violate image-pixel area
-integration. The current dense aggregation uses the fixed
-`nsub ** 2` denominator in
-[`_aggregate_mapping_to_native`](../../TinyLensGpu/ForwardSimulation/LensImage/pixelized.py#L325-L345).
+integration. The current subpixel aggregation uses the fixed `nsub ** 2` denominator in
+[`_native_source_columns`](../../TinyLensGpu/ForwardSimulation/LensImage/_pixelized_psf.py#L252-L257)
+and
+[`average_subpixels`](../../TinyLensGpu/ForwardSimulation/LensImage/_pixelized_psf.py#L238-L244).
 
 ## Recommended staged design
 
 A practical parametric-to-pixelized pipeline should use the following
 separation of concerns:
 
-1. Fit a parametric lens plus source model and retain the joint posterior, not
-   only its best fit.
-2. Build a conservative square bbox from a high posterior-predictive source
-   footprint, accounting for center uncertainty, source ellipticity, multiple
-   components, and detectable surface brightness.
-3. Choose `n` jointly with the bbox so that the source-pixel spacing remains
-   scientifically adequate.
-4. Freeze bbox, `n`, source-node coordinates, and regularization geometry for
-   the pixelized mass-inference stage.
-5. Keep the mapping finite and linear. Use bilinear interpolation inside and
-   zero source contribution outside. Do not clamp, extrapolate, renormalize, or
-   insert NaNs.
-6. Initially omit ghost pixels unless nonzero reconstructed edge brightness
-   produces observable boundary jumps. A one-spacing zero ghost ring is an
-   optional continuity improvement, not a validity mechanism.
-7. Evaluate a fixed arc/seed coverage diagnostic separately. Use a smooth
-   signed-distance penalty for gradient-based inference or a documented hard
-   coverage threshold for non-gradient sampling.
-8. Record minimum seed-ray margin, weighted outside fraction, and reconstructed
-   flux in the outer one or two source-node rings.
+1. Fit a parametric lens plus source model (Stage A) and build safeguarded
+   arc/seed masks (`source_seed_mask` and `source_support_mask`).
+2. For macro mass inference (SIE, EPL + shear, etc.), use **inferred dynamic
+   source grids** (`fixed_source_bbox=None`, `source_bbox_padding=0.0`,
+   `source_bbox_outlier_frac=0.0`) paired with pixel-unit regularization and
+   `source_support_mask = source_seed_mask`.
+3. Export the reference native PSF-convolved source arc (`adapt_image`) via
+   `export_source_package(..., record_adapt_image=True)` and pass it to
+   adaptive regularization stages via `adapt_image_kwargs(...)` (whose default
+   `use_reference_bbox=False` keeps downstream source grids dynamic).
+4. Fixed-mass stages (regularization calibration, lens-light refits) cache
+   the inferred grid and mapping automatically without passing
+   `fixed_source_bbox`.
+5. Keep the mapping finite and linear. Use bilinear (or `cubic_hermite`)
+   interpolation inside and zero source contribution outside. Do not clamp,
+   extrapolate, renormalize, or insert NaNs.
+6. Reserve `fixed_source_bbox` (or `use_reference_bbox=True`) strictly for
+   fixed-mass prescribed-frame reconstructions, controlled numerical/autodiff
+   checks, or explicitly justified fixed-frame comparisons (e.g., localized
+   subhalo comparisons prior to dedicated dynamic-bbox validation), and monitor
+   coverage/margin diagnostics whenever a fixed box is used.
 
 ## Validation and sensitivity checks
 

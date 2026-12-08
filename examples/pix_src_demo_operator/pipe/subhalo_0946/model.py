@@ -66,6 +66,8 @@ from astropy.cosmology import FlatLambdaCDM
 from astropy.io import fits
 from nautilus import Sampler
 
+from TinyLensGpu.ForwardSimulation.LensImage.config import SimulatorConfig
+from TinyLensGpu.ForwardSimulation.LensImage.pixelized import PixelizedLensSimulator
 from TinyLensGpu.Inference import ParamU
 from TinyLensGpu.Inference.build_likelihood import make_likelihood
 from TinyLensGpu.ObservationModel import PointSourceProbModel
@@ -129,7 +131,7 @@ ADAPTIVE_REG_RHO = 2.0
 ADAPTIVE_REG_RHO_PRIOR_MAX = 8.0
 PIXEL_REGULARIZATION_TYPE = "first-order"
 SOURCE_BBOX_PADDING = 0.0
-SOURCE_BBOX_HALF_WIDTH = 0.5  # arcsec about the stage-A source center
+COMPARISON_SOURCE_BBOX_PADDING = 0.25  # margin around M3 smooth ray footprint for shared M4/M5 box
 SOLVER_TYPE = "pcg"
 EVIDENCE_LOGDET = "overlap"
 EVIDENCE_BLOCK_SIZE = 10
@@ -313,19 +315,33 @@ def _make_circular_mask(image_shape, dpix, radius_arcsec=3.5):
 
 
 
-def _stage_a_source_bbox(stage_a: StagePosterior):
-    """Fixed square source grid centered on the stage-A source posterior."""
-    cx = stage_a.median("center_x_src")
-    cy = stage_a.median("center_y_src")
-    half_width = SOURCE_BBOX_HALF_WIDTH
-    return (cx - half_width, cx + half_width,
-            cy - half_width, cy + half_width)
-
-
-
-
-def _fixed_source_kwargs(source_package):
+def _adapt_source_kwargs(source_package):
     return adapt_image_kwargs(source_package, expected_n=NSRC)
+
+
+def _comparison_source_bbox(
+    image_shape, psf_kernel, mask, stage_m3: StagePosterior,
+) -> tuple[float, float, float, float]:
+    """Shared padded square source bbox from M3's smooth EPL+shear median."""
+    epl, shear = _smooth_mass_for_comparison(stage_m3)
+    ref_phys = PhysicalModel(
+        lens_mass=[epl, shear],
+        source_light=[PixelizedSourceModel(n=NSRC)],
+        lens_light=[],
+    )
+    ref_cfg = SimulatorConfig(
+        dpix=DPIX,
+        npix=int(image_shape[0]),
+        psf_kernel=psf_kernel,
+        nsub=NSUB_PIX,
+        mask=mask,
+        source_bbox_padding=COMPARISON_SOURCE_BBOX_PADDING,
+    )
+    ref_sim = PixelizedLensSimulator(ref_phys, ref_cfg)
+    with ck.ActiveContext(ref_phys):
+        beta_x, beta_y = ref_sim.ray_trace_seed()
+        bbox = ref_sim.infer_source_bbox(beta_x, beta_y)
+    return tuple(float(np.asarray(v)) for v in bbox)
 
 
 def _reg_hyperparams_from_payload(stage_payload, tag):
@@ -1149,9 +1165,8 @@ def build_stage_m0_likelihood(
     *, source_interpolation=None,
     evidence_logdet=EVIDENCE_LOGDET, evidence_block_size=EVIDENCE_BLOCK_SIZE,
 ):
-    """Build M0 on the fixed stage-A-centered grid with SIE+shear fixed."""
+    """Build M0 on the dynamic seed-ray grid with SIE+shear fixed."""
     sie, shear = _sie_mass_from_stage_a(stage_a)
-    source_bbox = _stage_a_source_bbox(stage_a)
 
     log_lam = ParamU(
         "log_lambda_reg",
@@ -1188,7 +1203,6 @@ def build_stage_m0_likelihood(
         evidence_logdet=evidence_logdet,
         evidence_block_size=evidence_block_size,
         source_bbox_padding=SOURCE_BBOX_PADDING,
-        fixed_source_bbox=source_bbox,
     )
 
 
@@ -1278,7 +1292,7 @@ def run_stage_m0(
     _dump_stage(
         "m0", None, None, ["log_lambda_reg"], log_ev_best,
         extra=dict(
-            source_bbox=_stage_a_source_bbox(stage_a),
+            source_bbox=likelihood.infer_source_bbox(),
             log_lambda_best=log_lam_best,
             evidence_lambda_best=float(jnp.exp(log_lam_best)),
             evidence_log_lambda_best=log_lam_best,
@@ -1316,7 +1330,6 @@ def build_stage_m1_likelihood(
 ):
     """Build M1: SIE+shear free, source lambda constrained around M0."""
     sie, shear = _sie_mass_from_stage(stage_a)
-    source_bbox = _stage_a_source_bbox(stage_a)
     log_lam = ParamU(
         "log_lambda_reg",
         float(log_lambda_fixed),
@@ -1352,7 +1365,6 @@ def build_stage_m1_likelihood(
         evidence_logdet=evidence_logdet,
         evidence_block_size=evidence_block_size,
         source_bbox_padding=SOURCE_BBOX_PADDING,
-        fixed_source_bbox=source_bbox,
         **evidence_kwargs,
     )
 
@@ -1632,7 +1644,7 @@ def build_stage_m2_likelihood(
         evidence_logdet=evidence_logdet,
         evidence_block_size=evidence_block_size,
         source_bbox_padding=SOURCE_BBOX_PADDING,
-        **_fixed_source_kwargs(s1_package),
+        **_adapt_source_kwargs(s1_package),
     )
 
 
@@ -1751,7 +1763,7 @@ def build_stage_m3_likelihood(
         evidence_logdet=evidence_logdet,
         evidence_block_size=evidence_block_size,
         source_bbox_padding=SOURCE_BBOX_PADDING,
-        **_fixed_source_kwargs(s1_package),
+        **_adapt_source_kwargs(s1_package),
     )
 
 
@@ -1865,6 +1877,9 @@ def build_comparison_likelihood(
     combined_mask = feature_mask
     if circular_mask is not None:
         combined_mask = combined_mask | circular_mask
+    comparison_bbox = _comparison_source_bbox(
+        lens_subtracted_image.shape, psf_kernel, combined_mask, stage_m3,
+    )
     return PixelizedImageProbModelOperator(
         image_data=lens_subtracted_image,
         noise_map=noise_map,
@@ -1879,8 +1894,10 @@ def build_comparison_likelihood(
         solver_type=SOLVER_TYPE,
         evidence_logdet=evidence_logdet,
         evidence_block_size=evidence_block_size,
-        source_bbox_padding=SOURCE_BBOX_PADDING,
-        **_fixed_source_kwargs(s1_package),
+        # Keep M4/M5 on one shared padded fixed source grid anchored to M3's
+        # smooth EPL+shear median pending dynamic-bbox subhalo validation.
+        fixed_source_bbox=comparison_bbox,
+        **_adapt_source_kwargs(s1_package),
     )
 
 
@@ -2267,8 +2284,6 @@ def main(
     feature_mask = run_stage_b(image_data, noise_map, lens_light_model, circular_mask=circular_mask)
 
     position_likelihood = _position_likelihood_from_stage_a(medians_a)
-    source_bbox = _stage_a_source_bbox(stage_a)
-    print(f"[stage-A] pixelized stages will use fixed source bbox {source_bbox}")
 
     def checkpoint(tag):
         return load_pixelized_checkpoint(_load_stage, OUT_DIR, tag, resume=skip_done)
