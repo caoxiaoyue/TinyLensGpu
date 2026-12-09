@@ -1,4 +1,4 @@
-"""Generate the Gaussian-source mock with an added compact Sersic core.
+"""Generate a mock with a single Sersic source.
 
 The saved source-seed mask uses the simulated, PSF-convolved ideal arc.
 It is therefore an idealized input intended for the single-stage mock fit.
@@ -27,10 +27,9 @@ SOURCE_CENTER = dict(center_x=0.1, center_y=0.1)
 TRUTH = {
     "mass": dict(theta_E=1.0, gamma=2.3, e1=0.1, e2=0.0, center_x=0.0, center_y=0.0),
     "shear": dict(gamma1=0.05, gamma2=0.05),
-    "source": dict(flux=1.0, sigma=0.15, e1=0.0, e2=0.0, **SOURCE_CENTER),
-    # Equal magnitude and zero point give the added core unit intrinsic flux.
-    "compact_source": dict(
-        R_sersic=0.1, n_sersic=3.5, e1=0.0, e2=0.0,
+    # Equal magnitude and zero point give the source unit intrinsic flux.
+    "source": dict(
+        R_sersic=0.2, n_sersic=3.0, e1=0.0, e2=0.0,
         magnitude=22.0, mag_zero_point=22.0, **SOURCE_CENTER,
     ),
     "lens_light": dict(
@@ -52,10 +51,7 @@ def main(data_dir=ROOT / "data"):
 
     phys = PhysicalModel(
         lens_mass=[EPL(**TRUTH["mass"]), Shear(**TRUTH["shear"])],
-        source_light=[
-            GaussianEllipse(**TRUTH["source"]),
-            SersicEllipse(**TRUTH["compact_source"]),
-        ],
+        source_light=[SersicEllipse(**TRUTH["source"])],
         lens_light=[SersicEllipse(**TRUTH["lens_light"])],
     )
     x_psf, y_psf = make_grid_2d(21, DPIX)

@@ -26,6 +26,8 @@ simulated arc divided by the total noise, its position likelihood uses mock
 truth, and its mass priors inherit the original truth-centered settings
 (except the broad uniform EPL slope). The Sersic shape is sampled and its
 unit-Ie amplitude is solved jointly with the pixelized source using PCG.
+The pixelized fits use the `block` evidence approximation with a 10 x 10
+source block size; PCG retains its default GMG-based preconditioner.
 
 The two-stage fit uses a joint SIE + shear, MGE source and Sersic lens-light
 model in Stage A, with NNLS for all source and lens-light amplitudes. Stage B

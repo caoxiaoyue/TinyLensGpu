@@ -98,6 +98,9 @@ def test_stage_b_transfers_sersic_and_mass_but_not_linear_amplitudes(modules, st
     )
     specs = {spec.name: spec for spec in extract_prior_specs(model)}
     assert model.solver_type == "pcg"
+    assert model.preconditioner_type == "gmg"
+    assert model.evidence_logdet == "block"
+    assert model.block_size == 10
     assert source.n == 40
     assert specs["gamma"].prior_type == "uniform"
     assert specs["gamma"].settings == (1.2, 2.8)

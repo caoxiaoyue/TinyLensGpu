@@ -38,7 +38,7 @@ def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800):
     positions = truth_positions(truth)
     print(f"[single-adpt] Truth-predicted image positions:\n{positions}")
 
-    rho = uniform_param("adaptive_reg_rho", 0.0, 8.0)
+    rho = uniform_param("adaptive_reg_rho", 0.0, 20.0)
     model, source, pos_config = build_joint(
         image, noise, psf, data_mask, seed_mask, positions,
         truth=truth, adaptive_reg_rho=rho, adapt_image=adapt_image,

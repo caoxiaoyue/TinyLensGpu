@@ -1,11 +1,9 @@
-# EPL + Shear with an Extended Source and a Compact Sersic Core
+# EPL + Shear with a Sersic Source
 
-The mock uses the unit-flux Gaussian from `../pix_src_epl_sh_lens_light`
-(`sigma=0.15` arcsec) and adds a concentric circular Sersic with unit intrinsic
-flux, `R_sersic=0.1` arcsec and `n_sersic=3.5`. It uses the control's foreground
-mass, lens light, PSF, and noise model. `truth.json` records both source
-profiles. The extended arc supplies leverage on the EPL density slope
-(`gamma=2.3` in the mock), and the core provides a source-reconstruction test.
+The mock uses a single circular Sersic source with unit intrinsic flux,
+`R_sersic=0.2` arcsec and `n_sersic=3`. It uses the foreground mass, lens light,
+PSF, and noise model from `../pix_src_epl_sh_lens_light`. `truth.json` records
+the source profile. The EPL density slope is `gamma=2.3` in the mock.
 
 Run from this directory in the `tinylens_gpu` environment:
 
@@ -25,7 +23,7 @@ directory under `output_single/`, `output_single_adpt_reg/`, or
 default to 200 and 800. Set `TINYLENS_SOURCE_INTERPOLATION=cubic_hermite` for
 Hermite interpolation. The default is bilinear.
 
-Both single-stage fits use the Gaussian control's 40 × 40 source grid, common
+Both single-stage fits use a 100 × 100 source grid, common
 data and priors, and an annular seed and support mask derived from the ideal
 arc. The annulus sets the source-plane bounding box and limits the pre-PSF
 source mapping. The circular data mask includes the lens galaxy center in the
@@ -35,19 +33,23 @@ These fits are idealized controls with truth-based positions and truth-centered
 priors for the other mass parameters. The adaptive fit samples
 `adaptive_reg_rho` uniformly over `[0, 20]` and uses the noiseless simulated arc
 as its brightness reference. Both fits solve jointly for the pixelized source and
-the lens-light amplitude using PCG. `diagnostics.json` reports the posterior
+the lens-light amplitude using PCG. All pixelized fits use the `block` evidence
+approximation with a 10 x 10 source block size and the default GMG-based PCG
+preconditioner. `diagnostics.json` reports the posterior
 slope interval and compares the reconstructed and injected **total source**
-flux in source-plane apertures of radius 0.05 and 0.10 arcsec at the injected
-core center. The flux diagnostics use the reconstruction at the posterior
+flux in source-plane apertures of radius 0.10 and 0.20 arcsec at the injected
+source center. The flux diagnostics use the reconstruction at the posterior
 medians and also report the injected Sersic contribution.
 
 The two-stage fit uses a joint SIE + shear, MGE source and Sersic lens-light
 model in Stage A, with NNLS for all source and lens-light amplitudes. Stage B
 derives the seed from observed data minus the Stage A lens-light model, and
-predicts the image positions from Stage A mass and source-center medians.
+uses it both to infer the source-plane bounding box and to limit the pre-PSF
+source mapping. It predicts the image positions from Stage A mass and
+source-center medians.
 It transfers broadened Stage A marginal posteriors for the mass and Sersic
 shape parameters using truncated Gaussian priors for the Sersic shape. Stage B
-uses an 80 × 80 source grid and solves the linear amplitudes jointly with PCG.
+uses a 100 × 100 source grid and solves the linear amplitudes jointly with PCG.
 
 The pipeline defaults to constant source regularization. With `--adaptive-reg`,
 Stage B uses the observed image minus the Stage A lens-light model as its
@@ -56,8 +58,7 @@ The reference is saved in `stage_b_adapt_image.fits` with its original signed va
 adaptive operator clips negative values to zero when constructing the weights.
 Stage B still fits the observed image jointly with lens light. The
 `stage_b_diagnostics.json` file records the regularization mode and slope
-interval, and includes the source-plane aperture flux comparison for the
-composite mock.
+interval, and includes the source-plane aperture flux comparison.
 
 Both stages use the same image for the fit, the transferred priors, and the
 model-derived position constraint. PCG solves for unconstrained linear

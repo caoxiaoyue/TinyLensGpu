@@ -40,8 +40,8 @@ from TinyLensGpu.visualizer import overlay_critical_and_caustics
 ROOT = Path(__file__).resolve().parent
 DPIX = 0.05
 NSUB = 4
-SINGLE_STAGE_SOURCE_N = 40
-PIPELINE_SOURCE_N = 80
+SINGLE_STAGE_SOURCE_N = 100
+PIPELINE_SOURCE_N = 100
 
 # Shared supports for the Stage A and Stage B Sersic shape parameters.
 SERSIC_PARAMS = (
@@ -226,9 +226,10 @@ def build_joint(
     model = PixelizedImageProbModelOperator(
         image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
         dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, source_seed_mask=seed_mask,
-        source_support_mask=seed_mask if truth is not None else None,
+        source_support_mask=seed_mask,
         adapt_image=adapt_image,
         position_likelihood=pos_config, solver_type="pcg",
+        evidence_logdet="block", block_size=10,
     )
     return model, source, pos_config
 
@@ -315,8 +316,8 @@ def save_seed(path, seed_mask):
 
 
 def _core_aperture_fluxes(source, result, truth):
-    """Compare source-plane flux in fixed apertures centered on the injected core."""
-    core = truth["compact_source"]
+    """Compare source-plane flux in apertures centered on the injected Sersic."""
+    core = truth.get("compact_source", truth["source"])
     radius = core["R_sersic"]
     n = 128
     step = 2 * radius / n
@@ -328,7 +329,9 @@ def _core_aperture_fluxes(source, result, truth):
     )
     fitted = jnp.sum(weights * result.source_pixels[indices], axis=1).reshape(x.shape)
     sersic = SersicEllipse(**core).light(x=x, y=y)
-    injected = GaussianEllipse(**truth["source"]).light(x=x, y=y) + sersic
+    injected = sersic
+    if "compact_source" in truth:
+        injected = injected + GaussianEllipse(**truth["source"]).light(x=x, y=y)
     radius_squared = dx**2 + dy**2
 
     fluxes = []
@@ -399,6 +402,8 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path, *, truth
         "position_max_separation": None if diag.position is None else diag.position.max_separation,
         "position_penalty": None if diag.position is None else diag.position.penalty,
     }
-    if truth is not None and "compact_source" in truth:
+    if truth is not None and (
+        "compact_source" in truth or "R_sersic" in truth.get("source", {})
+    ):
         metrics["core_apertures"] = _core_aperture_fluxes(source, result, truth)
     return metrics

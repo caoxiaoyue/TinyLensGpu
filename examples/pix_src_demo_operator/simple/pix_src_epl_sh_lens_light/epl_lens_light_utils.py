@@ -225,6 +225,7 @@ def build_joint(
         dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, source_seed_mask=seed_mask,
         source_support_mask=seed_mask, adapt_image=adapt_image,
         position_likelihood=pos_config, solver_type="pcg",
+        evidence_logdet="block", block_size=10,
     )
     return model, source, pos_config
 
