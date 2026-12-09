@@ -18,6 +18,7 @@ import numpy as np
 from astropy.io import fits
 from scipy.ndimage import binary_dilation, label
 
+from TinyLensGpu.ForwardSimulation.LensImage.config import make_grid_2d
 from TinyLensGpu.Inference import ParamU
 from TinyLensGpu.ObservationModel import ImageProbModel, PointSourceProbModel
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
@@ -32,13 +33,15 @@ from TinyLensGpu.example_support import (
     source_interpolation_metadata,
 )
 from TinyLensGpu.utils import generate_radial_basis_knots, load_lens_data
+from TinyLensGpu.utils.lensing.mapping import lens_mapping_operator_from
 from TinyLensGpu.visualizer import overlay_critical_and_caustics
 
 
 ROOT = Path(__file__).resolve().parent
 DPIX = 0.05
 NSUB = 4
-SOURCE_N = 80
+SINGLE_STAGE_SOURCE_N = 40
+PIPELINE_SOURCE_N = 80
 
 # Shared supports for the Stage A and Stage B Sersic shape parameters.
 SERSIC_PARAMS = (
@@ -188,16 +191,29 @@ def _mass_from_truth(truth):
     )
 
 
-def build_joint(image_data, noise_map, psf_kernel, data_mask, seed_mask, positions, *, stage=None, truth=None):
+def build_joint(
+    image_data,
+    noise_map,
+    psf_kernel,
+    data_mask,
+    seed_mask,
+    positions,
+    *,
+    stage=None,
+    truth=None,
+    adaptive_reg_rho=0.0,
+    adapt_image=None,
+):
     """Build a PCG joint inversion, using either Stage A or mock truth priors."""
     if (stage is None) == (truth is None):
         raise ValueError("Provide exactly one of stage or truth")
     epl, shear = _mass_from_stage(stage) if stage is not None else _mass_from_truth(truth)
     source = PixelizedSourceModel(
-        n=SOURCE_N,
+        n=SINGLE_STAGE_SOURCE_N if truth is not None else PIPELINE_SOURCE_N,
         interpolation=os.environ.get("TINYLENS_SOURCE_INTERPOLATION", "bilinear"),
         regularization_type="first-order",
         log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e4))),
+        adaptive_reg_rho=adaptive_reg_rho,
     )
     phys = PhysicalModel(
         lens_mass=[epl, shear], source_light=[source], lens_light=[sersic_lens(stage)],
@@ -210,6 +226,8 @@ def build_joint(image_data, noise_map, psf_kernel, data_mask, seed_mask, positio
     model = PixelizedImageProbModelOperator(
         image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
         dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, source_seed_mask=seed_mask,
+        source_support_mask=seed_mask if truth is not None else None,
+        adapt_image=adapt_image,
         position_likelihood=pos_config, solver_type="pcg",
     )
     return model, source, pos_config
@@ -296,7 +314,39 @@ def save_seed(path, seed_mask):
     fits.writeto(path, np.asarray(seed_mask, dtype=np.uint8), overwrite=False)
 
 
-def plot_joint(model, source, stage, image_data, noise_map, mask, path):
+def _core_aperture_fluxes(source, result, truth):
+    """Compare source-plane flux in fixed apertures centered on the injected core."""
+    core = truth["compact_source"]
+    radius = core["R_sersic"]
+    n = 128
+    step = 2 * radius / n
+    dx, dy = make_grid_2d(n, step)
+    x, y = dx + core["center_x"], dy + core["center_y"]
+    coords = jnp.stack((x.ravel(), y.ravel()), axis=1)
+    weights, indices, _ = lens_mapping_operator_from(
+        coords, *result.source_bbox, source.n, interpolation=source.interpolation,
+    )
+    fitted = jnp.sum(weights * result.source_pixels[indices], axis=1).reshape(x.shape)
+    sersic = SersicEllipse(**core).light(x=x, y=y)
+    injected = GaussianEllipse(**truth["source"]).light(x=x, y=y) + sersic
+    radius_squared = dx**2 + dy**2
+
+    fluxes = []
+    for aperture_radius in (radius / 2, radius):
+        aperture = radius_squared <= aperture_radius**2
+        truth_flux = float(jnp.sum(jnp.where(aperture, injected, 0))) * step**2
+        fitted_flux = float(jnp.sum(jnp.where(aperture, fitted, 0))) * step**2
+        fluxes.append({
+            "radius_arcsec": aperture_radius,
+            "truth_flux": truth_flux,
+            "sersic_truth_flux": float(jnp.sum(jnp.where(aperture, sersic, 0))) * step**2,
+            "fitted_flux": fitted_flux,
+            "fractional_flux_error": (fitted_flux - truth_flux) / truth_flux,
+        })
+    return fluxes
+
+
+def plot_joint(model, source, stage, image_data, noise_map, mask, path, *, truth=None):
     """Plot the median reconstruction and separate image-plane components."""
     med = stage.medians()
     params = jnp.asarray([med[name] for name in stage.param_names])
@@ -310,6 +360,7 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
                     -image_data.shape[0] * DPIX / 2, image_data.shape[0] * DPIX / 2]
     source_extent = [float(x) for x in result.source_bbox]
     vmax = np.nanpercentile(image_data[~mask], 99.5)
+    source_title = f"Source (lambda={diag.lambda_reg:.2e}, rho={diag.adaptive_reg_rho:.2f})"
     fig, axes = plt.subplots(2, 3, figsize=(15, 9))
     panels = (
         (image_data, "Data", image_extent, "viridis", 0, vmax),
@@ -319,7 +370,7 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
         (np.asarray(diag.lens_light_image), "Lens light", image_extent, "viridis", 0, vmax),
         (np.asarray(diag.source_image), "Lensed source", image_extent, "viridis", 0, vmax),
         (np.asarray(result.source_pixels).reshape(source.n, source.n),
-         f"Source (lambda={diag.lambda_reg:.2e})", source_extent, "viridis", None, None),
+         source_title, source_extent, "viridis", None, None),
     )
     for ax, (image, title, extent, cmap, vmin, vmax_panel) in zip(axes.flat, panels):
         draw_image_panel(ax, image, title=title, xlabel="arcsec", extent=extent,
@@ -336,14 +387,18 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
     fig.tight_layout()
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    return {
+    metrics = {
         "chi2": float(diag.chi2),
         "n_data": n_data,
         "chi2_per_data": chi2_per_data,
         "lens_light_intensity": np.asarray(result.lens_amplitudes).tolist(),
+        "adaptive_reg_rho": float(diag.adaptive_reg_rho),
         "solver_converged": bool(result.solver_info.converged),
         "solver_iterations": int(result.solver_info.n_iter),
         "source_interpolation": source_interpolation_metadata(source.interpolation),
         "position_max_separation": None if diag.position is None else diag.position.max_separation,
         "position_penalty": None if diag.position is None else diag.position.penalty,
     }
+    if truth is not None and "compact_source" in truth:
+        metrics["core_apertures"] = _core_aperture_fluxes(source, result, truth)
+    return metrics

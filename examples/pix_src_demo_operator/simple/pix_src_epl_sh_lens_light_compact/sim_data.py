@@ -1,4 +1,4 @@
-"""Generate an EPL+shear mock with a compact Sersic source and Sersic lens light.
+"""Generate the Gaussian-source mock with an added compact Sersic core.
 
 The saved source-seed mask uses the simulated, PSF-convolved ideal arc.
 It is therefore an idealized input intended for the single-stage mock fit.
@@ -23,13 +23,15 @@ from TinyLensGpu.PhysicalModel import EPL, GaussianEllipse, PhysicalModel, Sersi
 from epl_lens_light_utils import DPIX, ROOT, annular_source_seed
 
 
+SOURCE_CENTER = dict(center_x=0.1, center_y=0.1)
 TRUTH = {
     "mass": dict(theta_E=1.0, gamma=2.3, e1=0.1, e2=0.0, center_x=0.0, center_y=0.0),
     "shear": dict(gamma1=0.05, gamma2=0.05),
-    # Equal magnitude and zero point give the Gaussian control's unit total flux.
-    "source": dict(
-        R_sersic=0.1, n_sersic=3.5, e1=0.0, e2=0.0, center_x=0.1, center_y=0.1,
-        magnitude=22.0, mag_zero_point=22.0,
+    "source": dict(flux=1.0, sigma=0.15, e1=0.0, e2=0.0, **SOURCE_CENTER),
+    # Equal magnitude and zero point give the added core unit intrinsic flux.
+    "compact_source": dict(
+        R_sersic=0.1, n_sersic=3.5, e1=0.0, e2=0.0,
+        magnitude=22.0, mag_zero_point=22.0, **SOURCE_CENTER,
     ),
     "lens_light": dict(
         R_sersic=1.0, n_sersic=4.0, Ie=1.0,
@@ -50,7 +52,10 @@ def main(data_dir=ROOT / "data"):
 
     phys = PhysicalModel(
         lens_mass=[EPL(**TRUTH["mass"]), Shear(**TRUTH["shear"])],
-        source_light=[SersicEllipse(**TRUTH["source"])],
+        source_light=[
+            GaussianEllipse(**TRUTH["source"]),
+            SersicEllipse(**TRUTH["compact_source"]),
+        ],
         lens_light=[SersicEllipse(**TRUTH["lens_light"])],
     )
     x_psf, y_psf = make_grid_2d(21, DPIX)

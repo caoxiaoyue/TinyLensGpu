@@ -1,11 +1,13 @@
-"""Single-stage joint mock fit using ideal arc seed and truth-based positions.
+"""Single-stage joint mock fit with constant or adaptive source regularization.
 
-This is an idealized control: its image positions, seed mask and mass-prior
-centers use simulated truth. Linear lens/source intensities use joint PCG.
+This idealized control uses truth-based image positions, an ideal arc seed,
+and truth-centered mass priors. The adaptive fit projects the ideal arc onto
+the source grid to determine the relative regularization weights.
 """
 
 import argparse
 import json
+import multiprocessing
 import os
 import time
 from pathlib import Path
@@ -20,34 +22,50 @@ from nautilus import Sampler
 
 from TinyLensGpu.example_support import SamplingConfig, run_sampling, source_interpolation_metadata
 
-from epl_lens_light_utils import (
-    ROOT, build_joint, new_output_dir, plot_joint, read_data, save_stage, truth_positions,
-)
+ROOT = Path(__file__).resolve().parent
 
 
-def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800):
+def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800, adaptive_reg=False):
+    # These imports initialize JAX and belong in the fitting process.
+    from epl_lens_light_utils import (
+        build_joint, new_output_dir, plot_joint, read_data, save_stage, truth_positions,
+        uniform_param,
+    )
+
     data_dir = Path(data_dir)
     image, noise, psf, data_mask = read_data(data_dir)
     seed_mask = np.asarray(fits.getdata(data_dir / "source_seed_mask.fits"), dtype=bool)
     with (data_dir / "truth.json").open() as stream:
         truth = json.load(stream)
     positions = truth_positions(truth)
-    print(f"[single] Truth-predicted image positions:\n{positions}")
+    tag = "single-adpt" if adaptive_reg else "single"
+    print(f"[{tag}] Truth-predicted image positions:\n{positions}")
+    rho, adapt_image = 0.0, None
+    regularization_metadata = {"regularization": "adaptive" if adaptive_reg else "constant"}
+    if adaptive_reg:
+        rho = uniform_param("adaptive_reg_rho", 0.0, 20.0)
+        adapt_image = np.asarray(fits.getdata(data_dir / "arc_ideal.fits"), dtype=np.float32)
     model, source, pos_config = build_joint(
         image, noise, psf, data_mask, seed_mask, positions, truth=truth,
+        adaptive_reg_rho=rho, adapt_image=adapt_image,
     )
-    out = new_output_dir("output_single")
-    print(f"[single] Results: {out}")
+    if adaptive_reg:
+        regularization_metadata.update(
+            adapt_image_origin="ideal_mock_arc", adaptive_reg_envelope=source.adaptive_reg_envelope,
+        )
+    out = new_output_dir("output_single_adpt_reg" if adaptive_reg else "output_single")
+    print(f"[{tag}] Results: {out}")
     start = time.time()
     stage = run_sampling(
         model,
         SamplingConfig(
             n_live=n_live, n_eff=n_eff, vectorized=True, n_batch=100,
             stabilize_weights=True,
+            sampler_kwargs={"pool": (None, 4)},
         ),
-        tag="single", sampler_factory=Sampler,
+        tag=tag, sampler_factory=Sampler,
     )
-    print(f"[single] Sampling done in {time.time() - start:.1f} s")
+    print(f"[{tag}] Sampling done in {time.time() - start:.1f} s")
     quantiles = save_stage(
         stage, out / "posterior.pkl.gz",
         extra={
@@ -56,21 +74,30 @@ def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800):
             "source_seed_origin": "ideal_mock_arc_snr",
             "source_grid_n": source.n,
             "data_dir": str(data_dir.resolve()),
+            **regularization_metadata,
             **source_interpolation_metadata(source.interpolation),
         },
     )
-    metrics = plot_joint(model, source, stage, image, noise, data_mask, out / "fit_model.png")
+    metrics = plot_joint(model, source, stage, image, noise, data_mask, out / "fit_model.png", truth=truth)
+    lower, median, upper = quantiles["gamma"]
+    metrics.update(
+        regularization=regularization_metadata["regularization"],
+        gamma={"truth": truth["mass"]["gamma"], "lower": lower, "median": median, "upper": upper},
+        log_z=float(stage.log_z),
+    )
     with (out / "diagnostics.json").open("x") as stream:
         json.dump(metrics, stream, indent=2)
-    lower, median, upper = quantiles["gamma"]
-    print(f"[single] gamma = {median:.4f} [{lower:.4f}, {upper:.4f}]")
-    print(f"[single] chi2/Ndata = {metrics['chi2_per_data']:.4f}; results: {out}")
+    print(f"[{tag}] gamma = {median:.4f} [{lower:.4f}, {upper:.4f}] (truth {truth['mass']['gamma']:.4f})")
+    print(f"[{tag}] chi2/Ndata = {metrics['chi2_per_data']:.4f}; results: {out}")
     return out
 
 
 if __name__ == "__main__":
+    # Nautilus starts its CPU workers after JAX has initialized.
+    multiprocessing.set_start_method("spawn")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--n-live", type=int, default=200)
     parser.add_argument("--n-eff", type=int, default=800)
+    parser.add_argument("--adaptive-reg", action="store_true", help="Fit luminosity-weighted regularization.")
     main(**vars(parser.parse_args()))

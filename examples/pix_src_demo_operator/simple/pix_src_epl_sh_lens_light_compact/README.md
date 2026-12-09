@@ -1,46 +1,64 @@
-# EPL + Shear with a Compact Sersic Source
+# EPL + Shear with an Extended Source and a Compact Sersic Core
 
-The mock replaces the Gaussian source in `../pix_src_epl_sh_lens_light`
-with a circular Sersic profile (`R_sersic=0.1` arcsec, `n_sersic=3.5`),
-keeping the same source center and unit intrinsic total flux. The foreground
-mass and light are unchanged. The single-stage fit and Stage B still
-reconstruct the source on a pixel grid, without assuming a Sersic source.
+The mock uses the unit-flux Gaussian from `../pix_src_epl_sh_lens_light`
+(`sigma=0.15` arcsec) and adds a concentric circular Sersic with unit intrinsic
+flux, `R_sersic=0.1` arcsec and `n_sersic=3.5`. It uses the control's foreground
+mass, lens light, PSF, and noise model. `truth.json` records both source
+profiles. The extended arc supplies leverage on the EPL density slope
+(`gamma=2.3` in the mock), and the core provides a source-reconstruction test.
 
 Run from this directory in the `tinylens_gpu` environment:
 
 ```bash
 python sim_data.py
 python fit_lens_src_pos_like.py
+python fit_lens_src_pos_like.py --adaptive-reg
 python fit_lens_src_pos_like_pipe.py
+python fit_lens_src_pos_like_pipe.py --adaptive-reg
 ```
 
 `sim_data.py` writes the mock to `data/` and refuses to overwrite a nonempty
-data directory. Each fit writes to a fresh run directory under `output_single/`
-or `output_pipeline/`. `--data-dir` selects another mock directory. Both fit
-scripts accept `--n-live` and `--n-eff`; the defaults are 200 and 800.
-The source grid defaults to 80 x 80 and bilinear interpolation; set
-`TINYLENS_SOURCE_INTERPOLATION=cubic_hermite` to use Hermite interpolation.
+data directory. If it already contains the earlier mock, pass the same fresh
+`--data-dir` to the simulator and each fit. Each fit writes a fresh run
+directory under `output_single/`, `output_single_adpt_reg/`, or
+`output_pipeline/`. The fit scripts accept `--n-live` and `--n-eff`, which
+default to 200 and 800. Set `TINYLENS_SOURCE_INTERPOLATION=cubic_hermite` for
+Hermite interpolation. The default is bilinear.
 
-The circular data mask includes the lens galaxy center. A separate annular
-source-seed mask controls the source-plane bounding box, not which image
-pixels participate in the joint fit.
+Both single-stage fits use the Gaussian control's 40 × 40 source grid, common
+data and priors, and an annular seed and support mask derived from the ideal
+arc. The annulus sets the source-plane bounding box and limits the pre-PSF
+source mapping. The circular data mask includes the lens galaxy center in the
+joint fit. The EPL slope is sampled with a uniform prior over `[1.2, 2.8]`.
 
-The single-stage fit is an idealized control: its seed uses the noiseless
-simulated arc divided by the total noise, its position likelihood uses mock
-truth, and its mass priors inherit the original truth-centered settings
-(except the broad uniform EPL slope). The Sersic shape is sampled and its
-unit-Ie amplitude is solved jointly with the pixelized source using PCG.
+These fits are idealized controls with truth-based positions and truth-centered
+priors for the other mass parameters. The adaptive fit samples
+`adaptive_reg_rho` uniformly over `[0, 20]` and uses the noiseless simulated arc
+as its brightness reference. Both fits solve jointly for the pixelized source and
+the lens-light amplitude using PCG. `diagnostics.json` reports the posterior
+slope interval and compares the reconstructed and injected **total source**
+flux in source-plane apertures of radius 0.05 and 0.10 arcsec at the injected
+core center. The flux diagnostics use the reconstruction at the posterior
+medians and also report the injected Sersic contribution.
 
 The two-stage fit uses a joint SIE + shear, MGE source and Sersic lens-light
 model in Stage A, with NNLS for all source and lens-light amplitudes. Stage B
 derives the seed from observed data minus the Stage A lens-light model, and
 predicts the image positions from Stage A mass and source-center medians.
 It transfers broadened Stage A marginal posteriors for the mass and Sersic
-shape parameters; the Sersic priors are truncated Gaussians, with no uniform
-mixture. The Stage B linear amplitudes are solved jointly with PCG.
+shape parameters using truncated Gaussian priors for the Sersic shape. Stage B
+uses an 80 × 80 source grid and solves the linear amplitudes jointly with PCG.
 
-Both stages use the same image, so Stage B's data-informed priors and
-model-derived position constraint do not constitute independent data.
-Neither PCG joint fit enforces non-negative linear amplitudes. Joint operator
-effective degrees of freedom are not implemented, so the diagnostic plots
-report chi-square per fitted datum rather than reduced chi-square.
+The pipeline defaults to constant source regularization. With `--adaptive-reg`,
+Stage B uses the observed image minus the Stage A lens-light model as its
+brightness reference and samples `adaptive_reg_rho` uniformly over `[0, 20]`.
+The reference is saved in `stage_b_adapt_image.fits` with its original signed values. The
+adaptive operator clips negative values to zero when constructing the weights.
+Stage B still fits the observed image jointly with lens light. The
+`stage_b_diagnostics.json` file records the regularization mode and slope
+interval, and includes the source-plane aperture flux comparison for the
+composite mock.
+
+Both stages use the same image for the fit, the transferred priors, and the
+model-derived position constraint. PCG solves for unconstrained linear
+amplitudes. The diagnostic plots report chi-square per fitted datum.
