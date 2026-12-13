@@ -41,12 +41,18 @@ class PrecisionBands(NamedTuple):
     horizontal: tuple[jax.Array, ...]
     vertical: tuple[jax.Array, ...]
 
-    def principal_blocks(self, n, block_size):
-        """Partition the precision into principal blocks, including ragged edges."""
+    def flat_bands(self, n):
+        """Return padded upper bands indexed by the lower flat node."""
         bands = []
         for step, (h, v) in enumerate(zip(self.horizontal, self.vertical), 1):
             bands.append((step, jnp.pad(h, ((0, 0), (0, step))).ravel()))
             bands.append((step * n, jnp.pad(v, ((0, step), (0, 0))).ravel()))
+
+        return tuple(bands)
+
+    def principal_blocks(self, n, block_size):
+        """Partition the precision into principal blocks, including ragged edges."""
+        bands = self.flat_bands(n)
 
         def select(x, xe, y, ye, pixels):
             return precision_block(self.diagonal, bands, pixels)

@@ -103,6 +103,33 @@ def _materialize_cotangent(cotangent):
     return cotangent
 
 
+def _second_order_lower_bound(n, bbox, reg_data, geometry, weighting):
+    """Conservative lower eigenvalue bound for the unit scaled precision.
+
+    On each horizontal line, subtract the linear interpolant of the two
+    endpoint values. The remainder is a sum of slope jumps times Dirichlet
+    Green functions bounded by the line length L. Cauchy-Schwarz against
+    the curvature weights A*b_y/b_x and the two unit endpoint anchors
+    bounds each squared value by (1 + L³/(A*min b_y)) times line energy.
+    Summing over nodes costs a factor n. Vertical and slope anchors can
+    only increase the energy.
+    """
+    if geometry == "pixel":
+        _, bound = unit_uniform_prior_stats(n, "second-order")
+    else:
+        length = bbox[1] - bbox[0]
+        height = bbox[3] - bbox[2]
+        grid = getattr(bbox, "grid", None)
+        dy = height / (n - 1) if grid is None else jnp.min(jnp.diff(grid.y_axis))
+        bound = 1 / (n * (1 + 2 * length**2 / (height * dy)))
+    if weighting == "derivative" and reg_data.scale is not None:
+        # The smallest row weight is at least min(d)^2, while changing
+        # from s to z = D s costs at most max(d)^2 in squared norm.
+        d = reg_data.scale
+        bound *= (jnp.min(d) / jnp.max(d)) ** 2
+    return bound
+
+
 def compute_coarse_evidence_bound(
     source_n: int,
     lambda_reg: Array,
@@ -112,13 +139,15 @@ def compute_coarse_evidence_bound(
     noise_1d: Array,
     logdet_C: Array,
     floor: Array,
+    unit_min_eig=None,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Compute the pre-solve coarse Gaussian evidence upper bound in ``z``-space.
 
     Returns ``(coarse_low, valid, prior, normalizer, roundoff, slack)``.
     Does not require building a preconditioner or solving the linear system.
     """
-    _, unit_min_eig = unit_uniform_prior_stats(int(source_n), "second-order")
+    if unit_min_eig is None:
+        _, unit_min_eig = unit_uniform_prior_stats(int(source_n), "second-order")
     prior = lambda_reg * unit_min_eig
     inv_scale, scale_valid = safe_inv_scale(reg_data.scale)
     d_lfull_z = (
@@ -211,6 +240,8 @@ def solve_and_certify_evidence_floor(
     forward_model,
     reg_matvec,
     apply_source_data_adjoint,
+    geometry,
+    weighting,
 ):
     """Check coarse floor before solving, then solve and certify with gated VJP.
 
@@ -248,7 +279,7 @@ def solve_and_certify_evidence_floor(
         )
 
     def compute_coarse(diff_l, nondiff_l, ad_l, an_l):
-        _, lam, r_data, _, _ = unpack_solve(diff_l, nondiff_l)
+        box, lam, r_data, _, _ = unpack_solve(diff_l, nondiff_l)
         d_lf, floor_val, _ = unpack_aux(ad_l, an_l)
         lam_sg, r_data_sg, d_lf_sg, floor_sg = stop_gradient_inexact(
             (lam, r_data, d_lf, floor_val)
@@ -262,6 +293,9 @@ def solve_and_certify_evidence_floor(
             noise_1d,
             logdet_C,
             floor_sg,
+            _second_order_lower_bound(
+                source_n, stop_gradient_inexact(box), r_data_sg, geometry, weighting,
+            ),
         )
 
     def run_solve_and_fit(diff_l, nondiff_l, ad_l, an_l):
@@ -539,6 +573,7 @@ def score_with_evidence_floor(
     build_source_operator,
     slq_logdet,
     get_prior_state,
+    source_slq_terms,
 ) -> tuple[Array, Array]:
     """Evaluate single-dispatch SLQ evidence or floor penalty with AD contracts.
 
@@ -559,17 +594,20 @@ def score_with_evidence_floor(
         inputs, base_fit, pos_penalty = packed
         op_d, b_box, r_data, lam, d_lf, log_lam = inputs
         src_op = build_source_operator(b_box, lam, r_data, op_d)
-        prior_dtype = jnp.result_type(d_lf, lam, b_box[0])
-        ratio = slq_logdet(
-            src_op,
-            op_d,
-            b_box,
-            r_data,
-            lam,
-            d_lf,
-            prior_diagonal=get_prior_state(prior_dtype),
-            log_lambda=log_lam,
-        )
+        if r_data.scaled_bands is not None:
+            ratio = source_slq_terms(src_op, op_d, b_box, d_lf).ratio
+        else:
+            prior_dtype = jnp.result_type(d_lf, lam, b_box[0])
+            ratio = slq_logdet(
+                src_op,
+                op_d,
+                b_box,
+                r_data,
+                lam,
+                d_lf,
+                prior_diagonal=get_prior_state(prior_dtype),
+                log_lambda=log_lam,
+            )
         score = (
             base_fit
             - 0.5 * ratio
