@@ -147,6 +147,9 @@ def build_dirichlet_masked_gmg(
             diag0_2d = diag0_2d * (w_2d * w_2d)
         D_cur = jnp.where(f2d > 0.5, gmg.Ds[0], gmg.Ds[0] + pen * diag0_2d)
 
+        if gmg.scaled_bands is not None:
+            return gmg.with_damped_data(D_cur)
+
         Ds_new = []
         inv_diags_new = []
         for idx in range(n_levels):
