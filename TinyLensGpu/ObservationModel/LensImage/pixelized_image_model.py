@@ -90,7 +90,9 @@ class PixelizedImageProbModel(ck.Module):
     solver_type : str, optional
         Linear solver for MAP source/lens-light amplitudes. ``"cholesky"``
         (default) uses unconstrained normal equations; ``"nnls"`` enforces
-        non-negativity via FNNLS.
+        non-negativity on both blocks via NNLS. The NNLS score uses the
+        constrained solution with the same full Gaussian determinants as
+        Cholesky. It does not integrate a truncated Gaussian.
     fixed_source_grid : MixtureCDFGrid, optional
         Pass a reference inversion's ``result.source_grid`` to freeze both
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
@@ -512,10 +514,11 @@ class PixelizedImageProbModel(ck.Module):
             e_s = 0.5 * jnp.dot(z_pixels, scaled_precision.astype(z_pixels.dtype) @ z_pixels)
             logdet_a = 2.0 * jnp.sum(jnp.log(jnp.diag(chol)))
             prior_logdet = logdet_h + n_source * log_lambda_reg
-            penalty_energy = lambda_reg * e_s
+            lens_energy = 0.0
             if lens_amplitudes is not None:
                 prior_logdet += self.n_lens_light * jnp.log(self.eps_reg)
-                penalty_energy += 0.5 * self.eps_reg * jnp.sum(lens_amplitudes ** 2)
+                lens_energy = self.eps_reg * jnp.sum(lens_amplitudes ** 2)
+            penalty_energy = lambda_reg * e_s + 0.5 * lens_energy
             log_evidence = (
                 -e_d - penalty_energy - 0.5 * logdet_a + 0.5 * prior_logdet
                 - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
@@ -544,7 +547,7 @@ class PixelizedImageProbModel(ck.Module):
         if return_details:
             return result, (
                 design_matrix, scaled_precision, lambda_reg, chol, curvature, scale,
-                evidence_valid, 2 * lambda_reg * e_s, prior_logdet, logdet_a,
+                evidence_valid, 2 * lambda_reg * e_s, lens_energy, prior_logdet, logdet_a,
             )
         return result
 
@@ -648,7 +651,7 @@ class PixelizedImageProbModel(ck.Module):
             compute_evidence=True, include_position=True, return_details=True,
         )
         (design_matrix, scaled_precision, lambda_reg, chol, curvature, scale,
-         evidence_valid, energy, prior_logdet, curvature_logdet) = details
+         evidence_valid, energy, lens_energy, prior_logdet, curvature_logdet) = details
         diagnostics = evidence_diagnostics(
             reconstruction_diagnostics(self, result, scale), "exact", evidence_valid,
         )
@@ -656,6 +659,7 @@ class PixelizedImageProbModel(ck.Module):
         diagnostics = replace(
             diagnostics,
             source_regularization_energy=float(energy),
+            lens_light_regularization_energy=float(lens_energy),
             scaled_prior_logdet=float(prior_logdet),
             scaled_curvature_logdet=float(curvature_logdet),
         )
