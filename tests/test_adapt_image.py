@@ -109,10 +109,12 @@ def _fixture():
     return image, noise, reference, mask, psf
 
 
-def _model(model_type, image, noise, psf, rho, shift, *, interpolation="bilinear", **kwargs):
+def _model(model_type, image, noise, psf, rho, shift, *, interpolation="bilinear",
+           projection_n=None, envelope="asinh", **kwargs):
     rho_is_pointer = isinstance(rho, ck.Param) and rho.pointer
     source = PixelizedSourceModel(
         n=5, log_lambda_reg=float(np.log(0.7)), regularization_type="zero-order",
+        adaptive_reg_projection_n=projection_n, adaptive_reg_envelope=envelope,
         adaptive_reg_rho=0.0 if rho_is_pointer else rho, interpolation=interpolation,
     )
     if rho_is_pointer:
@@ -1273,3 +1275,44 @@ def test_operator_overflowed_adaptive_scale_rejects_with_penalty_and_nan_grad(
         np.testing.assert_array_equal(np.asarray(diag.source_image), 0.0)
         assert float(score) == -1.0e10
         assert bool(jnp.all(jnp.isnan(grad)))
+
+
+@pytest.mark.boundary
+def test_projection_resolution_is_a_static_node_count():
+    assert PixelizedSourceModel(n=5).adaptive_reg_projection_n == 5
+    for invalid in (True, 0, 1, 2.5, "4"):
+        with pytest.raises(ValueError, match="adaptive_reg_projection_n"):
+            PixelizedSourceModel(n=5, adaptive_reg_projection_n=invalid)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("projection_n, interpolation, envelope", [
+    (2, "bilinear", "asinh"),
+    (5, "bilinear", "pow1"),
+    (8, "cubic_hermite", "pow1"),
+])
+def test_projection_resolution_before_envelope(projection_n, interpolation, envelope):
+    from scipy.interpolate import RegularGridInterpolator
+
+    image, noise, reference, mask, psf = _fixture()
+    bbox = (-np.float64(0.49), np.float64(0.49)) * 2
+    shift = (0.055, -0.065)
+    projected, _, _ = _reference_projection(
+        image, mask, reference, psf, 0.2, 2, bbox, projection_n, shift, interpolation,
+    )
+    axis = np.linspace(0, 1, projection_n)
+    interpolate = RegularGridInterpolator((axis, axis), projected.reshape((projection_n,) * 2))
+    brightness = interpolate(tuple(np.mgrid[0:1:5j, 0:1:5j]))
+    expected = _expected_scale(brightness, 1.4, envelope)
+    with jax.experimental.enable_x64():
+        for backend in _MODEL_TYPES:
+            model = _model(
+                backend, image, noise, psf, 1.4, shift, mask=mask, nsub=2,
+                fixed_source_bbox=bbox, adapt_image=reference, interpolation=interpolation,
+                projection_n=projection_n, envelope=envelope,
+            )
+            result, diagnostics = model.evaluate_with_diagnostics()
+            assert result.source_pixels.size == 25
+            np.testing.assert_allclose(
+                diagnostics.regularization_scale.reshape(5, 5), expected, rtol=1e-9,
+            )

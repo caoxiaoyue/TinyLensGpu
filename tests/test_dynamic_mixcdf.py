@@ -63,7 +63,8 @@ def test_sparse_marginals_are_normalized_and_invertible(mix, weight):
             )
 
 
-def _model(reference, interpolation="bilinear", backend=None, rho=0.0, **kwargs):
+def _model(reference, interpolation="bilinear", backend=None, *,
+           projection_n=None, rho=0.0, n=7, **kwargs):
     from TinyLensGpu.Inference import ParamU
     from TinyLensGpu.ObservationModel import PixelizedImageProbModel
     from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
@@ -71,9 +72,10 @@ def _model(reference, interpolation="bilinear", backend=None, rho=0.0, **kwargs)
     gamma = ParamU("gamma1", 0.13)
     gamma.to_dynamic()
     source = PixelizedSourceModel(
-        n=7,
-        log_lambda_reg=0.0,
+        n=n,
+        adaptive_reg_projection_n=projection_n,
         adaptive_reg_rho=rho,
+        log_lambda_reg=0.0,
         source_grid_type="mixture_cdf",
         interpolation=interpolation,
     )
@@ -333,3 +335,57 @@ def test_fixed_mixcdf_mass_gradient_matches_centered_difference(interpolation):
         finite = (evaluate(gamma + step) - evaluate(gamma - step)) / (2 * step)
         assert abs(derivative) > 1e-3
         np.testing.assert_allclose(derivative, finite, atol=2e-6, rtol=2e-5)
+
+
+@pytest.mark.integration
+def test_projection_preserves_mixcdf_imaging_and_zero_strength():
+    import caskade as ck
+
+    with jax.experimental.enable_x64():
+        reference = np.arange(49.0).reshape(7, 7) / 6
+        theta = jnp.array([0.137])
+
+        def observe(size):
+            model = _model(reference, projection_n=size, solver_type="cholesky")
+            result, diagnostics = model.evaluate_with_diagnostics(theta)
+            np.testing.assert_array_equal(diagnostics.regularization_scale, 1)
+            with ck.ActiveContext(model):
+                model.fill_params(theta)
+                matrix, _ = model.sim_obj.design_matrix(source_bbox=result.source_bbox)
+            assert matrix.shape == (42, 49)
+            return matrix, result.source_grid.coordinates, result.source_pixels
+
+        for direct, coarse in zip(observe(None), observe(4)):
+            np.testing.assert_array_equal(direct, coarse)
+
+
+@pytest.mark.integration
+def test_mixcdf_projection_uses_unit_coordinates_and_tracks_shear():
+    from scipy.interpolate import RegularGridInterpolator
+
+    with jax.experimental.enable_x64():
+        reference = np.arange(49.0).reshape(7, 7) / 6
+        theta = jnp.array([0.137])
+        model = _model(reference, projection_n=4, rho=2.0, solver_type="cholesky")
+        direct = _model(reference, n=4, rho=2.0, solver_type="cholesky")
+        _, coarse = direct.evaluate_with_diagnostics(theta)
+        _, fine = model.evaluate_with_diagnostics(theta)
+        # Invert the asinh envelope of the direct 4x4 reconstruction.
+        norm = np.arcsinh(1 / 0.08)
+        brightness = 0.08 * np.sinh(norm * (1 - np.log(coarse.regularization_scale)))
+        axis = np.linspace(0, 1, 4)
+        sampled = RegularGridInterpolator((axis, axis), brightness)(
+            tuple(np.mgrid[0:1:7j, 0:1:7j])
+        )
+        expected = np.exp(1 - np.arcsinh(sampled / 0.08) / norm)
+        np.testing.assert_allclose(fine.regularization_scale, expected, atol=1e-10)
+
+        def score(g):
+            return model.evaluate(jnp.array([g])).log_evidence
+
+        g = theta[0]
+        slope = jax.jit(jax.grad(score))(g)
+        step = 1e-5
+        evaluate = jax.jit(score)
+        difference = (evaluate(g + step) - evaluate(g - step)) / (2 * step)
+        np.testing.assert_allclose(slope, difference, rtol=2e-5, atol=2e-6)

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from numbers import Integral
+
 import caskade as ck
 import jax
 import jax.numpy as jnp
@@ -56,6 +58,10 @@ class PixelizedSourceModel(ck.Module):
         disables adaptation and recovers uniform regularization. Larger
         values strengthen regularization in regions with faint projected
         reference brightness.
+    adaptive_reg_projection_n : int, optional
+        Reference projection nodes per axis (at least two, defaults to n).
+        Brightness is bilinearly sampled at the source nodes in computational
+        coordinates before applying the regularization envelope.
     source_grid_type : str, optional
         "uniform" (default) or "mixture_cdf". Dynamic MixCDF uses the observed
         adapt_image and noise_map even with adaptive_reg_rho set to zero.
@@ -141,6 +147,7 @@ class PixelizedSourceModel(ck.Module):
         regularization_geometry: str = "pixel",
         adaptive_reg_weighting: str = "node",
         adaptive_reg_rho: float | ParamU = 0.0,
+        adaptive_reg_projection_n: int | None = None,
         adaptive_reg_envelope: str = "asinh",
         adaptive_reg_alpha: float | ParamU | None = None,
         adaptive_reg_floor: float | ParamU | None = None,
@@ -166,6 +173,12 @@ class PixelizedSourceModel(ck.Module):
             raise ValueError(
                 f"PixelizedSourceModel requires n >= 2; got n={n_int}."
             )
+
+        if adaptive_reg_projection_n is None:
+            adaptive_reg_projection_n = n_int
+        if not isinstance(adaptive_reg_projection_n, Integral) or adaptive_reg_projection_n < 2:
+            raise ValueError("adaptive_reg_projection_n must be an integer >= 2")
+        object.__setattr__(self, "adaptive_reg_projection_n", int(adaptive_reg_projection_n))
 
         self._validate_adaptive_reg_rho(adaptive_reg_rho)
         if source_grid_type not in ("uniform", "mixture_cdf"):

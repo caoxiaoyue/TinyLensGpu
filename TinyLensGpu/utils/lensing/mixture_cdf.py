@@ -153,7 +153,7 @@ class MixtureCDFGrid(NamedTuple):
     def coordinates(self):
         return UniformSourceGrid(self.x_axis, self.y_axis).coordinates
 
-    def stencil(self, beta_x, beta_y, *, interpolation="bilinear"):
+    def stencil(self, beta_x, beta_y, *, interpolation="bilinear", n=None):
         """Apply the existing interpolation family in computational space."""
         rays = jnp.stack(
             (
@@ -168,7 +168,7 @@ class MixtureCDFGrid(NamedTuple):
             1.0,
             0.0,
             1.0,
-            self.x_axis.size,
+            self.x_axis.size if n is None else n,
             interpolation=interpolation,
         )
 
