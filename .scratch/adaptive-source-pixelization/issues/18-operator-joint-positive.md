@@ -74,3 +74,11 @@ pytest -q --tb=short --disable-warnings -s \
   test_overlap_evidence.py::test_joint_operator_default_matches_explicit_slq \
   test_dynamic_slq.py::test_tiny_score
 ```
+
+Merged integration tip `e1fda82` (ticket 17) in `ed623de` and reran the
+first pytest command above. All 19 cases passed. An additional float64
+check repeated the dynamic joint PNPG score fixture with block_size=2
+and evidence_logdet set to overlap and block in turn. Both reported valid
+fits and scores and matched dense NNLS source pixels within atol 1e-5.
+Operator minus dense log evidence was +1.53e-9 for Overlap and +4.31348
+for block. The latter uses the approximate preconditioner determinant.
