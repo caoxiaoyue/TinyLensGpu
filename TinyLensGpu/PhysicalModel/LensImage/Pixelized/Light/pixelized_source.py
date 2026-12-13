@@ -11,8 +11,8 @@ from jax import Array
 
 from TinyLensGpu.Inference.param_u import ParamU
 from TinyLensGpu.utils.inversion.metric_energy import (
-    UniformSourceRegularization,
-    validate_uniform_prior,
+    SourceRegularization,
+    validate_source_prior,
 )
 from TinyLensGpu.utils.inversion.regularization import (
     _source_template_scale_from_normalized,
@@ -73,15 +73,38 @@ class PixelizedSourceModel(ck.Module):
 
     @ck.forward
     def regularization(
-        self, *, source_bbox=None, projected_brightness=None
-    ) -> UniformSourceRegularization:
-        """Bind the uniform source precision, including global strength.
+        self,
+        *,
+        source_bbox=None,
+        source_grid=None,
+        source_axes=None,
+        projected_brightness=None,
+    ) -> SourceRegularization:
+        """Bind the source precision, including global strength.
 
-        Metric energy requires (xmin, xmax, ymin, ymax) in source_bbox.
+        Uniform metric energy takes (xmin, xmax, ymin, ymax) in source_bbox.
+        MixCDF metric energy requires source_axes=(x_axis, y_axis) in
+        increasing physical coordinates, or the reconstruction's source_grid
+        or map-bearing source_bbox. Pixel units ignore spacings.
         For nonzero or sampled rho, supply normalized projected_brightness
         in row-major order. The returned prior exposes matrix(), matvec_free(s),
         quadratic_form_free(s) and separate interior and anchor energy_terms(s).
         """
+        if self.regularization_geometry == "metric_energy":
+            geometry = (source_bbox, source_grid, source_axes)
+            if sum(value is not None for value in geometry) > 1:
+                raise ValueError("Supply only one of source_bbox, source_grid or source_axes.")
+            if isinstance(source_bbox, MixtureCDFBounds):
+                source_grid = source_bbox.grid
+            if source_grid is not None:
+                if not isinstance(source_grid, MixtureCDFGrid):
+                    raise ValueError("Supply a MixtureCDFGrid or source_axes.")
+                source_axes = (source_grid.x_axis, source_grid.y_axis)
+            if self.source_grid_type == "mixture_cdf":
+                if source_axes is None:
+                    raise ValueError("MixCDF metric energy requires physical source_axes.")
+            elif source_axes is not None:
+                raise ValueError("Uniform metric energy requires source_bbox.")
         rho = self.adaptive_reg_rho
         rho_value = getattr(rho, "value", rho)
         scale = None
@@ -99,11 +122,12 @@ class PixelizedSourceModel(ck.Module):
                 u.astype(jnp.result_type(u, 1.0)), rho_value,
                 self.adaptive_reg_envelope,
             )
-        return UniformSourceRegularization(
+        return SourceRegularization(
             self.n, self.regularization_type,
             regularization_geometry=self.regularization_geometry,
             adaptive_reg_weighting=self.adaptive_reg_weighting,
             source_bbox=source_bbox,
+            source_axes=source_axes,
             scale=scale,
             strength=jnp.exp(self.log_lambda_reg.value),
         )
@@ -132,7 +156,7 @@ class PixelizedSourceModel(ck.Module):
                 "Use adaptive_reg_rho for image-driven adaptive regularization."
             )
 
-        validate_uniform_prior(regularization_geometry, adaptive_reg_weighting)
+        validate_source_prior(regularization_geometry, adaptive_reg_weighting)
         if regularization_type not in VALID_REGULARIZATION_TYPES:
             raise ValueError(f"Unsupported regularization_type: {regularization_type}")
         adaptive_reg_envelope = validate_adaptive_reg_envelope(adaptive_reg_envelope)

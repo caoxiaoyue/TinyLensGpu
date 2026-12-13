@@ -1,4 +1,4 @@
-"""Pixel-unit and source-scale normalized finite differences on a uniform source grid."""
+"""Pixel-unit and source-scale normalized finite differences on rectilinear source grids."""
 
 import jax
 import jax.numpy as jnp
@@ -8,7 +8,7 @@ from ._reg_stencils import difference_rows_2d
 from .regularization import VALID_REGULARIZATION_TYPES
 
 
-def validate_uniform_prior(regularization_geometry, adaptive_reg_weighting):
+def validate_source_prior(regularization_geometry, adaptive_reg_weighting):
     if regularization_geometry not in ("pixel", "metric_energy"):
         raise ValueError(
             f"Unsupported regularization_geometry: {regularization_geometry!r}"
@@ -19,8 +19,21 @@ def validate_uniform_prior(regularization_geometry, adaptive_reg_weighting):
         )
 
 
-class UniformSourceRegularization:
-    """Uniform-grid precision on physical brightness including global strength.
+def _control_widths(h):
+    padded = jnp.pad(h, (1, 1))
+    return (padded[:-1] + padded[1:]) / 2
+
+
+def _curvature_rows(u, h, widths, transverse, area):
+    slopes = jnp.diff(u, axis=1) / h
+    # One control width cancels against the integration measure.
+    return jnp.diff(slopes, axis=1) * jnp.sqrt(
+        area * transverse[:, None] / widths[1:-1]
+    )
+
+
+class SourceRegularization:
+    """Rectilinear precision on physical brightness including global strength.
 
     Source brightness is row-major with x varying fastest. Endpoint anchors
     use index units for both geometries.
@@ -34,10 +47,11 @@ class UniformSourceRegularization:
         regularization_geometry,
         adaptive_reg_weighting,
         source_bbox,
+        source_axes=None,
         scale,
         strength,
     ):
-        validate_uniform_prior(regularization_geometry, adaptive_reg_weighting)
+        validate_source_prior(regularization_geometry, adaptive_reg_weighting)
         if n < 2:
             raise ValueError("n must be at least 2.")
         if regularization_type not in VALID_REGULARIZATION_TYPES:
@@ -49,9 +63,24 @@ class UniformSourceRegularization:
         self.strength = strength
         self.scale = scale
         self.weighting = adaptive_reg_weighting
-        self.source_bbox = None
+        self.intervals = None
         if regularization_geometry == "metric_energy":
-            self.source_bbox = self._validate_box(source_bbox)
+            if source_axes is None:
+                box = self._validate_box(source_bbox)
+                spacing = (box[1::2] - box[::2]) / (n - 1)
+                self.intervals = jnp.broadcast_to(spacing[:, None], (2, n - 1))
+            else:
+                axes = jnp.asarray(source_axes)
+                if axes.shape != (2, n) or jnp.iscomplexobj(axes):
+                    raise ValueError(
+                        "source_axes must contain two real axes of length n."
+                    )
+                self.intervals = jnp.diff(axes)
+                valid = jnp.all(jnp.isfinite(axes)) & jnp.all(self.intervals > 0)
+                if not isinstance(valid, jax.core.Tracer) and not bool(valid):
+                    raise ValueError(
+                        "source_axes must be finite and strictly increasing."
+                    )
 
     @staticmethod
     def _validate_box(source_bbox):
@@ -74,15 +103,30 @@ class UniformSourceRegularization:
             if self.weighting == "node" or order == "zero-order":
                 u = u * d
 
+        if self.intervals is not None:
+            hx, hy = self.intervals.astype(u.dtype)
+            bx, by = _control_widths(hx), _control_widths(hy)
+            area = hx.sum() * hy.sum()
+
         if order == "zero-order":
-            if self.source_bbox is None:
-                return (u,), ()
-            widths = self._control_widths(u.dtype)
-            # Physical spacings cancel against the extent area.
-            area = widths[:, None] * widths[None, :] / (self.n - 1) ** 2
-            return (u * jnp.sqrt(area),), ()
+            if self.intervals is not None:
+                u = u * jnp.sqrt(by[:, None] * bx[None, :] / area)
+            return (u,), ()
 
         rows = difference_rows_2d(u, order)
+        if self.intervals is not None:
+            # Integrate only the interior rows. Anchors retain index units.
+            if order == "first-order":
+                left, dx, right, top, dy, bottom = rows
+                dx = dx * jnp.sqrt(by[:, None] / hx)
+                dy = dy * jnp.sqrt(bx / hy[:, None])
+                rows = left, dx, right, top, dy, bottom
+            else:
+                left, dl, _, dr, right, top, dt, _, db, bottom = rows
+                dx = _curvature_rows(u, hx, bx, by, area)
+                dy = _curvature_rows(u.T, hy, by, bx, area).T
+                rows = left, dl, dx, dr, right, top, dt, dy, db, bottom
+
         if d is not None and self.weighting == "derivative":
             weights = derivative_strengths(d, order)
             rows = tuple(r * jnp.sqrt(w) for r, w in zip(rows, weights))
@@ -93,28 +137,7 @@ class UniformSourceRegularization:
         else:
             left, dl, dx, dr, right, top, dt, dy, db, bottom = rows
             anchors = left, dl, dr, right, top, dt, db, bottom
-        if self.source_bbox is None:
-            return (dx, dy), anchors
-
-        widths = self._control_widths(u.dtype)
-        xmin, xmax, ymin, ymax = self.source_bbox.astype(u.dtype)
-        ratio = (ymax - ymin) / (xmax - xmin)
-        if order == "first-order":
-            return (
-                dx * jnp.sqrt(widths[:, None] * ratio),
-                dy * jnp.sqrt(widths[None, :] / ratio),
-            ), anchors
-
-        # Lx Ly hx hy / hx^4 = intervals^2 (hy/hx)^2, before
-        # transverse endpoint corrections. Anchors stay in index units.
-        intervals = self.n - 1
-        return (
-            dx * (intervals * ratio * jnp.sqrt(widths[:, None])),
-            dy * (intervals / ratio * jnp.sqrt(widths[None, :])),
-        ), anchors
-
-    def _control_widths(self, dtype):
-        return jnp.ones(self.n, dtype=dtype).at[0].set(0.5).at[-1].set(0.5)
+        return (dx, dy), anchors
 
     def energy_terms(self, s):
         """Return the integrated interior and symmetric anchor energies separately."""
@@ -139,7 +162,7 @@ class UniformSourceRegularization:
         return sum(self.energy_terms(s))
 
 
-class UniformMetricRegularization(UniformSourceRegularization):
+class UniformMetricRegularization(SourceRegularization):
     """Geometry-only precision on (xmin, xmax, ymin, ymax), at unit strength."""
 
     def __init__(self, n, regularization_type, source_bbox):
