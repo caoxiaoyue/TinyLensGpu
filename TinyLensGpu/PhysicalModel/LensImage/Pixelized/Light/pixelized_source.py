@@ -32,6 +32,17 @@ from TinyLensGpu.utils.lensing.mapping import (
 )
 
 
+# Linear strength bounds from docs/validation/source-strength-calibration.md.
+_CALIBRATED_STRENGTH = {
+    "pixel": {order: (1e-4, 1e5) for order in VALID_REGULARIZATION_TYPES},
+    "metric_energy": {
+        "zero-order": (1e-2, 1e8),
+        "first-order": (1e-3, 1e5),
+        "second-order": (1e-5, 1e2),
+    },
+}
+
+
 class PixelizedSourceModel(ck.Module):
     """Pixelized source light profile with external pixel amplitudes.
 
@@ -43,7 +54,11 @@ class PixelizedSourceModel(ck.Module):
         Natural-log of the regularization strength. Stored in
         log-space so that the optimiser works with O(1) values. Wrapped as a
         ``ParamU`` with a uniform prior over ``[log(1e-3), log(1e4)]`` when
-        provided as a scalar.
+        provided as a scalar under the historical prior.
+    strength_prior : str, optional
+        "historical" (default) or "calibrated" for geometry- and order-specific
+        bounds on the uniform natural-log prior. A supplied ParamU takes
+        precedence. Fixed values are never clipped.
     regularization_type : str, optional
         Regularization family. Supported values are ``"zero-order"``,
         ``"first-order"``, and ``"second-order"``. Defaults to second order.
@@ -143,6 +158,7 @@ class PixelizedSourceModel(ck.Module):
         n: int,
         *,
         log_lambda_reg: float | ParamU | None = None,
+        strength_prior: str = "historical",
         regularization_type: str = "second-order",
         regularization_geometry: str = "pixel",
         adaptive_reg_weighting: str = "node",
@@ -202,13 +218,19 @@ class PixelizedSourceModel(ck.Module):
             self, "_interpolation", validate_source_interpolation(interpolation)
         )
 
-        self.log_lambda_reg = (
-            log_lambda_reg if isinstance(log_lambda_reg, ParamU)
-            else ParamU("log_lambda_reg", log_lambda_reg,
-                        prior_type="uniform",
-                        prior_settings=[jnp.log(1e-3), jnp.log(1e4)],
-                        limits=[jnp.log(1e-3), jnp.log(1e4)])
-        )
+        if strength_prior not in ("historical", "calibrated"):
+            raise ValueError("strength_prior must be historical or calibrated")
+        if isinstance(log_lambda_reg, ParamU):
+            self.log_lambda_reg = log_lambda_reg
+        else:
+            bounds = (1e-3, 1e4)
+            if strength_prior == "calibrated":
+                bounds = _CALIBRATED_STRENGTH[regularization_geometry][regularization_type]
+            limits = [jnp.log(value) for value in bounds]
+            self.log_lambda_reg = ParamU(
+                "log_lambda_reg", log_lambda_reg, prior_type="uniform",
+                prior_settings=limits, limits=list(limits),
+            )
         self.adaptive_reg_rho = (
             adaptive_reg_rho if isinstance(adaptive_reg_rho, ParamU)
             else float(adaptive_reg_rho)
