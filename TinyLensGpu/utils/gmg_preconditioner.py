@@ -203,6 +203,7 @@ class GMGPreconditioner:
         diag_flat: Array,
         hierarchy: StaticGMGHierarchy,
         nu: int,
+        scaled_bands=None,
     ) -> None:
         self.Ds = Ds
         self.inv_diags = inv_diags
@@ -212,6 +213,23 @@ class GMGPreconditioner:
         self.diag_flat = diag_flat
         self.hierarchy = hierarchy
         self.nu = int(nu)
+        self.scaled_bands = scaled_bands
+
+    def level_action(self, level, values):
+        """Apply the Galerkin operator before factorization jitter on a moving-prior level."""
+        if self.scaled_bands is None:
+            raise ValueError("level_action requires a bound scaled precision.")
+        return _galerkin_action(
+            self.hierarchy, self.Ds[0], self.lam_sfs[0], self.scaled_bands,
+            level, values,
+        )
+
+    def with_damped_data(self, data):
+        """Rebuild moving-prior smoothers while retaining the model diagonal."""
+        return _moving_gmg(
+            self.hierarchy, data, self.lam_sfs[0], self.scaled_bands,
+            self.diag_flat, self.nu,
+        )
 
     def tree_flatten(self):
         children = (
@@ -221,6 +239,7 @@ class GMGPreconditioner:
             self.coarse_linv,
             self.inv_node_scale,
             self.diag_flat,
+            self.scaled_bands,
         )
         aux = (self.hierarchy, self.nu)
         return children, aux
@@ -228,8 +247,50 @@ class GMGPreconditioner:
     @classmethod
     def tree_unflatten(cls, aux, children):
         hierarchy, nu = aux
-        Ds, inv_diags, lam_sfs, coarse_linv, inv_node_scale, diag_flat = children
-        return cls(Ds, inv_diags, lam_sfs, coarse_linv, inv_node_scale, diag_flat, hierarchy, nu)
+        *state, bands = children
+        return cls(*state, hierarchy, nu, scaled_bands=bands)
+
+
+def _galerkin_action(hierarchy, data, lam, bands, level, values):
+    # Lift to the fine grid, apply the non-separable stencil, then restrict.
+    transfers = hierarchy.arrays_for_dtype(data.dtype)["P1ds"][:level]
+    u = values.reshape((hierarchy.sizes[level],) * 2)
+    with jax.default_matmul_precision("highest"):
+        for p in reversed(transfers):
+            u = p @ u @ p.T
+        u = data * u + lam * bands.matvec(u.ravel()).reshape(data.shape)
+        for p in transfers:
+            u = p.T @ u @ p
+    return u.ravel()
+
+
+def _moving_gmg(hierarchy, data, lam, bands, diag_flat, nu):
+    mats = hierarchy.arrays_for_dtype(data.dtype)
+    prior_diag = lam * bands.diagonal.reshape(data.shape)
+    # Each difference row touches at most k nodes, so R <= k diag(R)
+    # by Cauchy-Schwarz. Q propagates this bound through signed transfers.
+    bound = data + (1 + len(bands.horizontal)) * prior_diag
+    inverse = [1 / bound]
+    for q in mats["Q1ds"]:
+        with jax.default_matmul_precision("highest"):
+            bound = q.T @ bound @ q
+        inverse.append(1 / bound)
+
+    eye = mats["eye_c"]
+    linv = None
+    if eye is not None:
+        # Map one coarse basis vector at a time to bound fine-grid storage.
+        coarse = jax.lax.map(
+            lambda v: _galerkin_action(hierarchy, data, lam, bands, len(inverse) - 1, v),
+            eye,
+        )
+        jitter = 8 * jnp.finfo(data.dtype).eps * jnp.max(jnp.diag(coarse))
+        chol = jnp.linalg.cholesky((coarse + coarse.T) / 2 + jitter * eye)
+        linv = jsl.solve_triangular(chol, eye, lower=True)
+    return GMGPreconditioner(
+        (data,), tuple(inverse), (lam,), linv, None, diag_flat,
+        hierarchy, nu, scaled_bands=bands,
+    )
 
 
 def build_gmg_preconditioner(
@@ -240,10 +301,14 @@ def build_gmg_preconditioner(
     *,
     nu: int | None = None,
     diag_data_2d: Array | None = None,
+    scaled_bands=None,
 ) -> GMGPreconditioner:
-    """Build a uniform symmetric Galerkin :class:`GMGPreconditioner`.
+    """Build a symmetric Galerkin :class:`GMGPreconditioner`.
 
-    When ``scale_2d`` is omitted, builds directly in ``z = D s`` coordinates
+    Supply unit-strength ``scaled_bands`` for non-separable priors in solver
+    coordinates. Only the final coarse matrix is materialized.
+
+    Without bands or ``scale_2d``, builds directly in ``z = D s`` coordinates
     against unit-spacing ``Q0_sym``. When standalone physical ``scale_2d``
     (``d_i``) is passed, runs the same uniform V-cycle on ``d_lfull * w^2``
     wrapped symmetrically by ``inv_node_scale = w = 1 / d`` and reports
@@ -254,6 +319,17 @@ def build_gmg_preconditioner(
     reg_type = hierarchy.reg_type
     lam = jnp.asarray(lambda_reg, dtype=dtype)
     eq_data_2d = d_lfull_2d if diag_data_2d is None else diag_data_2d.astype(dtype)
+
+    if nu is None:
+        nu = 2 if reg_type == "second-order" else 1
+    if scaled_bands is not None:
+        if scale_2d is not None:
+            raise ValueError("scaled_bands already uses solver coordinates.")
+        return _moving_gmg(
+            hierarchy, d_lfull_2d, lam, scaled_bands,
+            eq_data_2d.ravel() + lam * scaled_bands.diagonal,
+            max(1, nu),
+        )
 
     if reg_type == "zero-order":
         if scale_2d is None:
@@ -273,9 +349,6 @@ def build_gmg_preconditioner(
             hierarchy=hierarchy,
             nu=0,
         )
-
-    if nu is None:
-        nu = 1 if reg_type == "first-order" else 2
 
     mats = hierarchy.arrays_for_dtype(dtype)
     Q1ds = mats["Q1ds"]
@@ -356,18 +429,24 @@ def apply_gmg(gmg: GMGPreconditioner, r_flat: Array) -> Array:
             w = gmg.coarse_linv @ rhs.ravel()
             return (gmg.coarse_linv.T @ w).reshape(nl, nl)
 
-        lmax = hier.lmaxs[idx]
-        taus = _chebyshev_smooth_weights(gmg.nu, 0.2 * lmax, lmax)
-        D = gmg.Ds[idx]
+        if gmg.scaled_bands is not None:
+            taus = (1.0,) * gmg.nu
+
+            def mv(u):
+                return gmg.level_action(idx, u.ravel()).reshape(nl, nl)
+        else:
+            lmax = hier.lmaxs[idx]
+            taus = _chebyshev_smooth_weights(gmg.nu, 0.2 * lmax, lmax)
+            D = gmg.Ds[idx]
+            lam_sf = gmg.lam_sfs[idx]
+
+            def mv(u: Array) -> Array:
+                if idx == 0:
+                    return D * u + lam_sf * _reg_matvec_2d(u, reg_type, None)
+                T, M = Ts[idx], Ms[idx]
+                return D * u + lam_sf * (M @ u @ T + T @ u @ M)
+
         inv_d = gmg.inv_diags[idx]
-        lam_sf = gmg.lam_sfs[idx]
-
-        def mv(u: Array) -> Array:
-            if idx == 0:
-                return D * u + lam_sf * _reg_matvec_2d(u, reg_type, None)
-            T, M = Ts[idx], Ms[idx]
-            return D * u + lam_sf * (M @ u @ T + T @ u @ M)
-
         u = taus[0] * inv_d * rhs
         for tau in taus[1:]:
             u = u + tau * inv_d * (rhs - mv(u))
