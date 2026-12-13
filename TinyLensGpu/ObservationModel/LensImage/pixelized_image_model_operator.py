@@ -583,7 +583,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     if self._adapt_brightness is not None:
                         projected_brightness = self._project_reference(op_data, bbox)
             fixed_geometry = (bbox, mapping[0]) if mapping is not None else None
-            if not self._use_jacobi and evidence_logdet == "overlap":
+            if evidence_logdet == "overlap":
                 self._overlap_logdet = OverlapLogdet(
                     self.sim_obj, self.reg_builder, self.noise_1d,
                     self.evidence_block_size,
@@ -1350,7 +1350,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         return_details: bool = False, evidence_floor: Array | float | None = None,
     ) -> InversionResult | tuple[InversionResult, _EvaluationDetails]:
         """Prepare, solve and reconstruct once; optionally compute evidence."""
-        if self._use_jacobi and compute_evidence:
+        if self._use_jacobi and compute_evidence and self.evidence_logdet != "overlap":
             raise ValueError("Jacobi supports reconstruction only. Use reconstruct() without evidence.")
         log_lambda = jnp.asarray(self.source_model.log_lambda_reg.value)
         lambda_reg = jnp.exp(log_lambda)
