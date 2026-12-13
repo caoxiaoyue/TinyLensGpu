@@ -1,5 +1,7 @@
 # Pixel-Unit Source Regularization & Always-Differentiated Dynamic Source Bbox
 
+> **Planned partial supersession.** The [adaptive source pixelization spec](../adaptive-source-pixelization/spec.md) replaces the pixel-only geometry requirement with a metric energy default and explicit pixel-unit compatibility. The removal of angular regularization and full differentiation of dynamic boxes remain in force. The implementation status below refers to this historical scope.
+
 **Status:** implemented
 **Baseline commit:** `499c6814cf691e6dc56ceac54a4e47261f2aad6c`
 **Supporting evidence:** [research/README.md](research/README.md) · [research/reg_unit_diagnostics.png](research/reg_unit_diagnostics.png)

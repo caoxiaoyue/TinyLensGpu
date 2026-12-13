@@ -31,3 +31,55 @@ _Avoid_: Dynamically normalized lens-light component, doubly scaled lens-light c
 **Robust mixture prior**:
 A Bayesian inference prior that combines a bounded informative core with a broad component on the same physical support, preserving nonzero prior mass away from the core estimate. It changes the posterior and evidence measure rather than acting only as a sampling proposal.
 _Avoid_: Search hint, proposal distribution, physical-model improvement
+
+### Source pixelization
+
+**Source grid**:
+The set of locations in the physical source plane at which the surface brightness of a pixelized source is represented.
+_Avoid_: Image grid, detector grid
+
+**Uniform source pixelization**:
+A source representation whose **Source grid** has constant physical spacing along each coordinate axis.
+_Avoid_: Fixed source pixelization
+
+**Adaptive source pixelization**:
+A source representation whose **Source grid** has spatially varying physical resolution according to the distribution of observational constraints on the source.
+_Avoid_: Adaptive regularization, adaptive image sampling
+
+**MixCDF source pixelization**:
+An **Adaptive source pixelization** with a rectilinear **Source grid** whose physical sampling density is determined by the marginal distributions of weighted, back-projected image positions along the two source-plane axes.
+_Avoid_: Irregular triangulation, Voronoi pixelization
+
+**Dynamic source grid**:
+A **Source grid** whose physical node positions depend on the lens mass model being evaluated.
+_Avoid_: Adaptive source grid when referring only to mass-model dependence
+
+**Fixed source grid**:
+A **Source grid** whose physical node positions remain unchanged as the lens mass model varies.
+_Avoid_: Uniform source grid, fixed grid resolution
+
+### Source regularization
+
+**Pixel-unit regularization**:
+A source prior whose smoothness measure is defined in grid-index coordinates, with neighboring source nodes treated as separated by one grid interval.
+_Avoid_: Angular regularization, physical energy regularization
+
+**Metric energy regularization**:
+A source prior defined by an area-integrated measure of source brightness or its spatial derivatives in physical source-plane coordinates, normalized by the source-grid extent.
+_Avoid_: Angular regularization, pixel-unit regularization
+
+**Source-scale normalization**:
+The normalization of a source regularization energy that preserves its value under a uniform rescaling of the source-plane coordinates and the corresponding brightness distribution.
+_Avoid_: Flux normalization, grid-resolution normalization
+
+**Luminosity-weighted regularization**:
+A source prior whose local regularization strength depends on a reference brightness distribution, allowing greater brightness variation in brighter regions and favoring stronger smoothing in fainter regions.
+_Avoid_: Adaptive source pixelization, brightness-weighted likelihood
+
+**Node weighting**:
+A form of **Luminosity-weighted regularization** that imposes smoothness on the source brightness after local amplitude scaling.
+_Avoid_: Derivative weighting, edge weighting
+
+**Derivative weighting**:
+A form of **Luminosity-weighted regularization** that weights the penalty on source brightness or its spatial derivatives by the local regularization strength associated with the participating source nodes.
+_Avoid_: Node weighting, edge weighting when referring to all derivative orders

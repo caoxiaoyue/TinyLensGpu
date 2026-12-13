@@ -1,5 +1,7 @@
 # Congruence Luminosity-Weighted Source Regularization (`D Q_{0,sym} D` + `z = D s`)
 
+> **Planned partial supersession.** The [adaptive source pixelization spec](../adaptive-source-pixelization/spec.md) retains congruence as explicit node weighting and introduces first order and geometric-mean derivative weighting as defaults. Static prior reuse in scaled coordinates requires fixed underlying geometry and precision. The resolved status below covers the original implementation.
+
 **Status:** ready-for-agent
 **State:** resolved
 
