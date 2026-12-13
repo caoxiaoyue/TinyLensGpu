@@ -31,6 +31,7 @@ from .inversion_result import InversionDiagnostics, InversionResult
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
 from ._inversion_score import penalize_invalid_evidence
 from ._pixelized_regularization import (
+    require_historical_prior,
     is_concrete_finite_bbox,
     is_fixed as _is_fixed,
     adaptive_reg_scale,
@@ -192,6 +193,7 @@ class PixelizedImageProbModel(ck.Module):
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
         )
         object.__setattr__(self, "_prepared", _DensePrepared())
+        require_historical_prior(self.source_model)
         self.reg_type = self.source_model.regularization_type
         self.reg_builder = FiniteDifferenceRegularization(
             source_n,
