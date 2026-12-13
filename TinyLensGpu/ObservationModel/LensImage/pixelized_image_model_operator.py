@@ -63,6 +63,7 @@ from ._inversion_score import penalize_invalid_evidence
 from ._overlap_logdet import OverlapLogdet
 from ._slq_logdet import ProbingSLQLogdet
 from ._pixelized_regularization import (
+    require_historical_prior,
     is_concrete_finite_bbox,
     is_fixed as _is_fixed,
     adaptive_reg_scale,
@@ -417,6 +418,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
 
         source_n = int(self.source_model.n)
+        require_historical_prior(self.source_model)
         self.reg_type = self.source_model.regularization_type
         default_stride, default_steps = _DEFAULT_SLQ_BUDGETS.get(self.reg_type, (4, 12))
         if slq_probing_stride is None:
