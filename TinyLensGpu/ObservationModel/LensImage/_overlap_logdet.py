@@ -454,6 +454,21 @@ class OverlapLogdet:
         dtype,
     ) -> tuple[tuple[Array, ...], Array]:
         """Build colored forward map and assemble window Grams for all window groups."""
+        if self._unmasked:
+            # One color per pixel would materialize the entire image design.
+            # Render only a window at a time, also during reverse mode.
+            def render(pixel):
+                basis = jax.nn.one_hot(pixel, self._n_source, dtype=dtype)
+                return self._simulator.forward_model(basis, *bbox, op_data=mapping)
+
+            @jax.checkpoint
+            def window_gram(pixels):
+                panel = jax.vmap(render)(pixels) / self._noise.astype(dtype)
+                return jnp.matmul(panel, panel.T, precision=lax.Precision.HIGHEST)
+
+            grams = tuple(lax.map(window_gram, group.pixels) for group in self._windows)
+            return grams, jnp.asarray(False)
+
         Y = self._build_color_map_and_forward(mapping, dtype)
         ux_c, uy_c = self._fit_grid_coords(mapping, bbox)
         grams_list = []

@@ -199,10 +199,10 @@ class PixelizedImageProbModelOperator(ck.Module):
     Dynamic parameter values and solver controls are not cached. ``evaluate``
     returns evidence and reconstruction from the same solve.
 
-    PCG and PNPG support first-order reverse-mode derivatives of
+    PCG, PNPG and Schur APG support first-order reverse-mode derivatives of
     reconstructions and evidence via implicit differentiation for both
     ``fixed_source_bbox`` and inferred dynamic source bboxes.
-    PNPG requires a locally stable active set. Failed solves or invalid
+    Constrained solves require a locally stable active set. Failed solves or invalid
     active sets yield NaN gradients. A failed primary solve returns zero
     reconstruction arrays, and an evidence failure retains any valid primary
     reconstruction. Both failures yield a finite sampling penalty.
@@ -1439,6 +1439,14 @@ class PixelizedImageProbModelOperator(ck.Module):
         certified_low = None
 
         if compute_evidence and evidence_floor is not None:
+            # Block assembly traces native rays using the current lens. Pass
+            # those blocks explicitly through the floor's custom vmap/VJP
+            # so its solve branch never closes over a batched mass parameter.
+            if self._needs_blocks and data_blocks is None:
+                data_blocks = self.sim_obj.build_data_blocks(
+                    self.noise_1d, *bbox, self.block_size, self._prepared.noise_weights,
+                )
+
             def _build_precond(b_box, lam, r_data, op_d, d_lf, p_aux):
                 d_dg, d_blks, r_blks = p_aux
                 return self._build_source_preconditioner(
@@ -1562,11 +1570,19 @@ class PixelizedImageProbModelOperator(ck.Module):
             model_lens = lens_matrix @ lens if lens is not None else None
             model = model_source + model_lens if model_lens is not None else model_source
 
-        primary_converged = solver_info.converged & scale_valid
+        # The envelope guards its arithmetic by mapping negative or NaN rho
+        # to zero. Reject the proposal even when that fallback solve succeeds.
+        rho_param = self.source_model.adaptive_reg_rho
+        rho = jnp.asarray(getattr(rho_param, "value", rho_param))
+        prior_valid = (
+            scale_valid & jnp.isfinite(rho) & (rho >= 0)
+            & jnp.isfinite(lambda_reg) & (lambda_reg > 0)
+        )
+        primary_converged = solver_info.converged & prior_valid
         if hasattr(solver_info, "_replace"):
             solver_info = solver_info._replace(
                 converged=primary_converged,
-                failed=solver_info.failed | ~scale_valid,
+                failed=solver_info.failed | ~prior_valid,
             )
         source_logdets = None
         log_evidence = evidence_valid = schur_solved = overlap_overflow = None
@@ -1583,7 +1599,7 @@ class PixelizedImageProbModelOperator(ck.Module):
 
             if evidence_floor is not None:
                 log_evidence, evidence_valid = score_with_evidence_floor(
-                    certified_low=certified_low,
+                    certified_low=certified_low & prior_valid,
                     solver_converged=primary_converged,
                     fit_score=fit_score,
                     position_penalty=position_penalty,
@@ -1763,6 +1779,16 @@ class PixelizedImageProbModelOperator(ck.Module):
             compute_evidence=True, include_position=True, return_details=True,
         )
         diagnostics = reconstruction_diagnostics(self, result, details.scale)
+        if not 0 <= diagnostics.adaptive_reg_rho < np.inf:
+            diagnostics = replace(
+                diagnostics, valid=False,
+                invalid_reason="adaptive_reg_rho must be finite and non-negative.",
+            )
+        elif not 0 < diagnostics.lambda_reg < np.inf:
+            diagnostics = replace(
+                diagnostics, valid=False,
+                invalid_reason="lambda_reg must be finite and positive.",
+            )
         diagnostics = evidence_diagnostics(
             diagnostics, self.evidence_logdet, details.evidence_valid,
             schur_solved=details.schur_solved,
