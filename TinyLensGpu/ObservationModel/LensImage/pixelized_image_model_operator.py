@@ -253,8 +253,13 @@ class PixelizedImageProbModelOperator(ck.Module):
         ``max(1e-12, 4 * sqrt(2) * eps)``, where ``eps`` is the working dtype's
         machine epsilon. This accounts for both Golub-Kahan breakdown scales.
         ``"overlap"`` uses ChromaticOverlap periodic batched FFT principal-window
-        determinant ratios with exact small-grid and full-color fallbacks.
-        ``"block"`` uses the historical block-diagonal preconditioner calculation.
+        determinant ratios. A single window is exact. Multiple windows
+        use inclusion-exclusion, with a smooth halo in computational grid
+        coordinates when colors repeat. Full coloring removes aliasing only.
+        ``"block"`` uses disjoint principal prior blocks and native-ray
+        data blocks with diagonal PSF precision and factorization jitter.
+        It does not approximate the source solve itself. Both estimators
+        use the current scaled prior, including its boundary anchors.
     evidence_block_size : int, optional
         Source tile width for Overlap (default: 10), independent of
         the solver preconditioner block size.
@@ -494,8 +499,8 @@ class PixelizedImageProbModelOperator(ck.Module):
             self.preconditioner_type == "gmg"
             and source_n > min(self.block_size, _SMALL_GRID_BLOCK_MAX_N)
         )
-        self._needs_blocks = not self._use_jacobi and (
-            not self._use_gmg or (not self._bind_prior and evidence_logdet == "block")
+        self._needs_blocks = evidence_logdet == "block" or preconditioner_type == "block" or (
+            preconditioner_type == "gmg" and not self._use_gmg
         )
         self._use_zero_slq = self.reg_type == "zero-order" and source_n > EXACT_SMALL_GRID_MAX_N
         use_factored_slq = evidence_logdet == "slq" and (
@@ -601,7 +606,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     if self._adapt_brightness is not None:
                         projected_brightness = self._project_reference(op_data, bbox)
             fixed_geometry = (bbox, mapping[0]) if mapping is not None else None
-            if not self._bind_prior and evidence_logdet == "overlap":
+            if evidence_logdet == "overlap":
                 self._overlap_logdet = OverlapLogdet(
                     self.sim_obj, self.reg_builder, self.noise_1d,
                     self.evidence_block_size,
@@ -1299,7 +1304,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             return self.reg_builder.logdet_free(
                 scale=scale, block_size=self.block_size, dtype=self._reg_dtype(scale, bbox=bbox),
             )
-        return self.reg_builder.logdet_blocks(blocks)
+        return FiniteDifferenceRegularization.logdet_blocks(blocks)
 
     def _uniform_reg_matvec(self, z: Array, reg_data: RegData) -> Array:
         """Apply the unit-strength precision in scaled coordinates."""
@@ -1340,9 +1345,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         reg_blocks,
     ):
         """Build the ``z``-space source preconditioner and optional block Cholesky factors."""
-        if self._use_jacobi:
-            diagonal = self._source_diagonal(op_data, reg_data, lambda_reg, True)
-            return JacobiPreconditioner(diagonal), None, None
         inv_scale = reg_data.inv_scale
         if inv_scale is None and reg_data.scale is not None:
             inv_scale, _ = safe_inv_scale(reg_data.scale)
@@ -1360,6 +1362,9 @@ class PixelizedImageProbModelOperator(ck.Module):
                 reg_blocks=reg_blocks,
                 inv_node_scale=inv_scale,
             )
+        if self._use_jacobi:
+            diagonal = self._source_diagonal(op_data, reg_data, lambda_reg, True)
+            return JacobiPreconditioner(diagonal), block_chols, block_masks
         if self._use_gmg:
             n_grid = self.sim_obj.source_n
             if d_diag is None:
@@ -1392,10 +1397,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         return_details: bool = False, evidence_floor: Array | float | None = None,
     ) -> InversionResult | tuple[InversionResult, _EvaluationDetails]:
         """Prepare, solve and reconstruct once; optionally compute evidence."""
-        if compute_evidence and self._bind_prior and (
-            self.evidence_logdet != "slq" or evidence_floor is not None
-        ):
-            raise ValueError("Bound source priors require SLQ without an evidence floor.")
         log_lambda = jnp.asarray(self.source_model.log_lambda_reg.value)
         lambda_reg = jnp.exp(log_lambda)
         bbox, op_data, source_rhs, data_blocks, d_lfull, d_diag = self._mapping_terms()
@@ -1417,10 +1418,11 @@ class PixelizedImageProbModelOperator(ck.Module):
             _, reg_blocks = self._build_regularization(None, bbox=bbox)
             reg_data = RegData(scale, inv_scale)
 
-        if self._needs_lumped_diag and d_lfull is None:
-            d_lfull = self.sim_obj.compute_lumped_data_diagonal(
-                op_data, self._prepared.lumped_noise_weights,
-            )
+        if (self._needs_lumped_diag or evidence_floor is not None) and d_lfull is None:
+            weights = self._prepared.lumped_noise_weights
+            if weights is None:
+                weights = self.sim_obj.prepare_lumped_weights(self.noise_1d)
+            d_lfull = self.sim_obj.compute_lumped_data_diagonal(op_data, weights)
 
         n_source = self.sim_obj.n_source_pixels
         block_chols = block_masks = None
@@ -1482,6 +1484,8 @@ class PixelizedImageProbModelOperator(ck.Module):
                 ),
                 reg_matvec=self._uniform_reg_matvec,
                 apply_source_data_adjoint=self.sim_obj.apply_source_data_adjoint,
+                geometry=self.source_model.regularization_geometry,
+                weighting=self.source_model.adaptive_reg_weighting,
             )
             source = linear_params[:n_source]
             lens = None
@@ -1587,6 +1591,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     build_source_operator=_build_src_op,
                     slq_logdet=self._slq_logdet,
                     get_prior_state=self._get_slq_prior_state,
+                    source_slq_terms=self._source_slq_terms,
                 )
             else:
                 log_evidence = fit_score
@@ -1605,8 +1610,13 @@ class PixelizedImageProbModelOperator(ck.Module):
                             logdet_p = self._logdet_block_schur(blk_schur)
                     else:
                         logdet_p = self.sim_obj.logdet_block_diag(block_chols)
-                    if logdet_h is None:
+                    if self._bind_prior and self.reg_type == "zero-order":
+                        logdet_h = jnp.sum(jnp.log(reg_data.scaled_bands.diagonal))
+                    elif logdet_h is None:
                         logdet_h = self._regularization_logdet(None, reg_blocks, bbox=bbox)
+                    if self._bind_prior and not self.has_lens_light:
+                        prior_ld = n_source * log_lambda + logdet_h
+                        source_logdets = SourceLogdets(prior_ld, logdet_p, logdet_p - prior_ld)
                     log_evidence = (
                         log_evidence - 0.5 * logdet_p
                         + 0.5 * n_source * log_lambda + 0.5 * logdet_h

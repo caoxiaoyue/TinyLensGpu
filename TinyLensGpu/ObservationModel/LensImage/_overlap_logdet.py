@@ -145,6 +145,13 @@ def _concrete_bbox(bbox) -> tuple[float, float, float, float] | None:
 
 def _clamp_grid_coords(bx: Array, by: Array, bbox, n: int) -> tuple[Array, Array]:
     """Convert source-plane coordinates to clamped continuous source-grid indices."""
+    grid = getattr(bbox, "grid", None)
+    if grid is not None:
+        # Periodic colors and tile edges live in computational coordinates.
+        return (
+            (n - 1) * jnp.clip(grid.x_map.forward(bx), 0, 1),
+            (n - 1) * jnp.clip(grid.y_map.forward(by), 0, 1),
+        )
     xmin, xmax, ymin, ymax = bbox
     scale = float(max(n - 1, 1))
     dx = (xmax - xmin) / scale
@@ -565,11 +572,17 @@ class OverlapLogdet:
             self._simulator.psf_kernel,
             *((inv_scale,) if inv_scale is not None else ()),
         )
-        diag_r = self._builder.diag_R(scale=None, dtype=dtype)
         strength_d = jnp.asarray(strength, dtype=dtype)
-        diagonal = strength_d * diag_r
-        uniform_reg = RegData()
-        raw_bands = self._builder.scaled_off_diagonal_bands(uniform_reg, strength_d)
+        precision = reg_data.scaled_bands
+        if precision is None:
+            diagonal = strength_d * self._builder.diag_R(scale=None, dtype=dtype)
+            raw_bands = self._builder.scaled_off_diagonal_bands(RegData(), strength_d)
+        else:
+            diagonal = strength_d * precision.diagonal.astype(dtype)
+            raw_bands = tuple(
+                (offset, strength_d * band)
+                for offset, band in precision.flat_bands(self._n)
+            )
         bands = tuple((offset, band.astype(dtype)) for offset, band in raw_bands)
         w = None if inv_scale is None else inv_scale.astype(dtype)
 
