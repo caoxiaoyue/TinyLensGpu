@@ -1,0 +1,234 @@
+"""Dynamic MixCDF source geometry and reconstruction."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceModel
+from TinyLensGpu.utils.lensing import MixtureCDFConfig
+
+
+@pytest.mark.unit
+def test_native_seed_weight_is_shared_in_subgrid_raster_order():
+    source = PixelizedSourceModel(n=5, source_grid_type="mixture_cdf")
+    config = source.mixture_cdf_config
+    assert config == MixtureCDFConfig(
+        mixing_fraction=0.85,
+        kernels_per_axis=24,
+        bandwidth_multiplier=1.2,
+        seed_snr_threshold=2,
+        seed_power=2,
+    )
+    reference = np.array([[8, 5], [100, 1]])
+    noise = np.array([[2, 1], [1, 1]])
+    mask = np.array([[False, False], [True, False]])
+    for nsub in (1, 2, 4):
+        weights = config.seed_weights(reference, noise, mask, nsub)
+        np.testing.assert_allclose(
+            weights[: 2 * nsub**2].reshape(nsub, 2, nsub).sum((0, 2)), [4, 9]
+        )
+        np.testing.assert_array_equal(weights[2 * nsub**2 :], 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mix, weight", [(0.85, 1.0), (0.0, 1.0), (0.85, 0.0)])
+def test_sparse_marginals_are_normalized_and_invertible(mix, weight):
+    config = MixtureCDFConfig(mixing_fraction=mix)
+    grid = config.grid(
+        65,
+        (-2.0, 2.0, 1.0, 5.0),
+        jnp.array([1.0]),
+        jnp.array([2.0]),
+        jnp.array([weight]),
+    )
+    for axis, marginal, start, peak in (
+        (grid.x_axis, grid.x_map, -2, 1),
+        (grid.y_axis, grid.y_map, 1, 2),
+    ):
+        np.testing.assert_array_equal(axis[[0, -1],], [start, start + 4])
+        assert np.all(np.diff(axis) > 0)
+        np.testing.assert_allclose(
+            marginal.forward(axis), np.linspace(0, 1, 65), atol=2e-6
+        )
+        physical = jnp.linspace(start, start + 4, 37)
+        np.testing.assert_allclose(
+            marginal.inverse(marginal.forward(physical)), physical, atol=5e-6
+        )
+        if mix * weight:
+            assert np.count_nonzero(abs(axis - peak) < 0.5) > 32
+        else:
+            np.testing.assert_allclose(
+                axis, np.linspace(start, start + 4, 65), atol=1e-6
+            )
+
+
+def _model(reference, interpolation="bilinear", backend=None, **kwargs):
+    from TinyLensGpu.Inference import ParamU
+    from TinyLensGpu.ObservationModel import PixelizedImageProbModel
+    from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
+
+    gamma = ParamU("gamma1", 0.13)
+    gamma.to_dynamic()
+    source = PixelizedSourceModel(
+        n=7,
+        log_lambda_reg=0.0,
+        source_grid_type="mixture_cdf",
+        interpolation=interpolation,
+    )
+    phys = PhysicalModel(lens_mass=[Shear(gamma, 0.03)], source_light=[source])
+    detector = np.zeros((7, 7), bool)
+    detector[0] = True
+    seed = np.ones_like(detector)
+    seed[1:6, 1:6] = False
+    support = np.zeros_like(detector)
+    support[3, 4] = True
+    return (backend or PixelizedImageProbModel)(
+        image_data=np.arange(49.0).reshape(7, 7) / 10,
+        noise_map=np.ones((7, 7)),
+        dpix=1.0,
+        nsub=2,
+        psf_kernel=np.ones((1, 1)),
+        phys_model=phys,
+        adapt_image=reference,
+        mask=detector,
+        source_seed_mask=seed,
+        source_support_mask=support,
+        source_bbox_padding=0.08,
+        **kwargs,
+    )
+
+
+@pytest.mark.integration
+def test_dynamic_grid_requires_reference_and_rejects_fixed_box():
+    with pytest.raises(ValueError, match="adapt_image"):
+        _model(None)
+    with pytest.raises(ValueError, match="fixed_source_bbox"):
+        _model(np.ones((7, 7)), fixed_source_bbox=(-1.0, 1.0, -1.0, 1.0))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+def test_dynamic_reconstruction_and_grid_differentiate_at_fixed_shape(interpolation):
+    with jax.experimental.enable_x64():
+        reference = np.zeros((7, 7))
+        reference[3, 4] = 10.0  # Excluded from rendering, included in placement.
+        reference[3, 0] = 1e4  # Outside the seed mask.
+        model = _model(reference, interpolation, solver_type="cholesky")
+
+        def predict(g):
+            result = model.evaluate(jnp.array([g]))
+            return result.source_grid.x_axis, result.model_image
+
+        g = jnp.array(0.137)
+        (axis, image), slopes = jax.jit(
+            lambda t: jax.jvp(predict, (t,), (jnp.ones_like(t),))
+        )(g)
+        assert axis.shape == (7,) and image.shape == (7, 7)
+        assert axis[3] > 0.5
+        np.testing.assert_allclose(image[3, 4], 0, atol=1e-12)
+        np.testing.assert_array_equal(image[0], 0)
+        assert np.linalg.norm(image) > 0
+        step = 1e-5
+        plus, minus = jax.jit(
+            jax.vmap(lambda t: jnp.concatenate([v.ravel() for v in predict(t)]))
+        )(jnp.array([g + step, g - step]))
+        assert abs(slopes[0][3]) > 0.1
+        np.testing.assert_allclose(
+            np.concatenate([v.ravel() for v in slopes]),
+            (plus - minus) / (2 * step),
+            atol=2e-6,
+            rtol=2e-5,
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+def test_operator_and_source_light_use_reconstructed_coordinate_map(interpolation):
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
+    )
+
+    with jax.experimental.enable_x64():
+        reference = np.zeros((7, 7))
+        reference[2, 4] = 9.0
+        model = _model(reference, interpolation, solver_type="cholesky")
+        operator = _model(reference, interpolation, PixelizedImageProbModelOperator)
+        theta = jnp.array([0.137])
+        dense = jax.jit(model.evaluate)(theta)
+        result = jax.jit(operator.evaluate)(theta)
+        np.testing.assert_allclose(
+            result.source_grid.coordinates, dense.source_grid.coordinates
+        )
+        np.testing.assert_allclose(result.model_image, dense.model_image, atol=1e-4)
+        x, y = result.source_grid.coordinates.T
+        brightness = model.source_model.light(
+            x, y, result.source_pixels, result.source_grid
+        )
+        np.testing.assert_allclose(brightness, result.source_pixels, atol=1e-10)
+
+
+@pytest.mark.boundary
+def test_one_offset_seed_still_gives_distinct_float32_nodes():
+    from TinyLensGpu.ForwardSimulation import SimulatorConfig
+    from TinyLensGpu.ForwardSimulation.LensImage.pixelized import PixelizedLensSimulator
+    from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
+
+    source = PixelizedSourceModel(n=64, source_grid_type="mixture_cdf")
+    seed = np.ones((5, 5), bool)
+    seed[3, 4] = False
+    with jax.experimental.disable_x64():
+        simulator = PixelizedLensSimulator(
+            PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[source]),
+            SimulatorConfig(
+                dpix=1.0,
+                npix=5,
+                source_seed_mask=seed,
+                adapt_image=np.full((5, 5), 5.0),
+                noise_map=np.ones((5, 5)),
+            ),
+        )
+        bbox = simulator.infer_source_bbox(*simulator.ray_trace_seed())
+        grid = source.mixture_cdf_config.grid(
+            source.n,
+            bbox,
+            *simulator.ray_trace_seed(),
+            jnp.ones(1),
+        )
+        for axis in (grid.x_axis, grid.y_axis):
+            assert np.all(np.diff(axis) > 0)
+
+
+@pytest.mark.integration
+def test_mixcdf_keeps_six_field_inversion_and_four_bound_unpacking():
+    result = jax.jit(_model(np.full((7, 7), 5.0)).evaluate)(jnp.array([0.12]))
+    _, _, _, _, bounds, _ = result
+    xmin, xmax, ymin, ymax = bounds
+    grid = result.source_grid
+    np.testing.assert_array_equal(
+        [xmin, xmax, ymin, ymax],
+        [grid.x_axis[0], grid.x_axis[-1], grid.y_axis[0], grid.y_axis[-1]],
+    )
+
+
+@pytest.mark.unit
+def test_empty_seed_region_has_no_extent():
+    with pytest.raises(ValueError, match="source_seed_mask"):
+        MixtureCDFConfig().seed_weights(
+            np.ones((2, 2)), np.ones((2, 2)), np.ones((2, 2), bool)
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+def test_stencil_reproduces_affine_unit_brightness_inside_grid(interpolation):
+    config = MixtureCDFConfig(kernels_per_axis=12, bandwidth_multiplier=1.5)
+    grid = config.grid(
+        17, (0.0, 1.0, 0.0, 1.0), jnp.array([0.7]), jnp.array([0.3]), jnp.ones(1)
+    )
+    x = grid.x_map.inverse(jnp.array([0.43]))
+    y = grid.y_map.inverse(jnp.array([0.62]))
+    weights, indices, _ = grid.stencil(x, y, interpolation=interpolation)
+    unit = jnp.linspace(0.0, 1.0, 17)
+    brightness = (unit[None, :] + 2 * unit[:, None]).ravel()
+    np.testing.assert_allclose(jnp.sum(weights * brightness[indices]), 1.67, atol=2e-6)

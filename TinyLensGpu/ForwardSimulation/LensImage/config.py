@@ -139,6 +139,8 @@ class SimulatorConfig:
         source_bbox_padding: float = 0.0,
         source_bbox_outlier_frac: float = 0.0,
         source_support_mask: Optional[Array] = None,
+        adapt_image: Optional[Array] = None,
+        noise_map: Optional[Array] = None,
     ) -> None:
         """
         Initialize a `SimulatorConfig` instance with validated configuration.
@@ -172,7 +174,12 @@ class SimulatorConfig:
             pre-PSF pixelized source brightness. ``True`` pixels are explicitly
             zeroed in the pre-PSF lens mapping before PSF convolution; ``None``
             (default) imposes no explicit image-plane support restriction.
+        adapt_image, noise_map : array_like, optional
+            Native brightness reference and noise required for MixCDF placement,
+            even when luminosity-weighted regularization is disabled.
         """
+        self.adapt_image = adapt_image
+        self.noise_map = noise_map
         self.dpix = dpix
         self.npix = npix
 

@@ -10,6 +10,7 @@ from jax import Array
 
 from TinyLensGpu.utils.cg_solver import PCGInfo
 from TinyLensGpu.utils.lensing.mapping import UniformSourceGrid
+from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFBounds, MixtureCDFGrid
 from TinyLensGpu.utils.pnpg_solver import PNPGInfo
 from TinyLensGpu.utils.schur_apg_solver import SchurAPGInfo
 
@@ -36,8 +37,10 @@ class InversionResult(NamedTuple):
     solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None
 
     @property
-    def source_grid(self) -> UniformSourceGrid:
+    def source_grid(self) -> UniformSourceGrid | MixtureCDFGrid:
         """Physical axes and coordinates corresponding to the reconstructed pixels."""
+        if isinstance(self.source_bbox, MixtureCDFBounds):
+            return self.source_bbox.grid
         return UniformSourceGrid.from_bbox(isqrt(self.source_pixels.shape[-1]), self.source_bbox)
 
 

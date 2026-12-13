@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import jax.scipy.signal as jsp_signal
 from jax import Array
 
+from TinyLensGpu.ForwardSimulation.LensImage._source_grid import SourceGridBuilder
 from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import (
     PSFData,
     PixelizedPSFResponse,
@@ -47,10 +48,6 @@ from TinyLensGpu.utils.inversion.regularization import (
     map_source_blocks,
 )
 from TinyLensGpu.utils.curvature_operator import CurvatureOperator
-from TinyLensGpu.utils.lensing.mapping import (
-    UniformSourceGrid,
-    infer_source_bbox,
-)
 
 # ==================================================================
 # Operator data — precomputed once per bbox, reused across matvecs
@@ -362,6 +359,7 @@ class PixelizedLensOperator:
                 f"got {_reg_type!r}."
             )
         self.reg_type = _reg_type
+        self.grid_builder = SourceGridBuilder(source, sim_config)
         self.source_n = int(source.n)
         self.n_source_pixels = self.source_n * self.source_n
 
@@ -471,7 +469,7 @@ class PixelizedLensOperator:
         return beta_x_sub, beta_y_sub, beta_x_seed, beta_y_seed
 
     def _infer_and_fix_bbox(self, beta_x_seed, beta_y_seed):
-        xmin, xmax, ymin, ymax = infer_source_bbox(
+        xmin, xmax, ymin, ymax = self.grid_builder.infer_bbox(
             beta_x_seed, beta_y_seed,
             padding=self.sim_config.source_bbox_padding,
             outlier_frac=self.sim_config.source_bbox_outlier_frac,
@@ -496,6 +494,7 @@ class PixelizedLensOperator:
     def precompute_operator_data(
         self, xmin, xmax, ymin, ymax, *,
         _betas_sub: tuple | None = None,
+        _grid=None,
     ) -> LensOperatorData:
         """Ray-trace and compute weights and indices for source interpolation.
 
@@ -511,7 +510,7 @@ class PixelizedLensOperator:
         else:
             x, y = self._render_coords
             beta_x_sub, beta_y_sub = self.phys_model.deflection(x=x, y=y)
-        grid = UniformSourceGrid.from_bbox(self.source_n, (xmin, xmax, ymin, ymax))
+        grid = _grid if _grid is not None else self.grid_builder((xmin, xmax, ymin, ymax), self.ray_trace_seed)
         weights, indices, support = grid.stencil(
             beta_x_sub, beta_y_sub,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
@@ -954,7 +953,7 @@ class PixelizedLensOperator:
             noise_weights = jnp.asarray(noise_weights)
         x, y = self._render_native_coords
         beta_x, beta_y = self.phys_model.deflection(x=x, y=y)
-        grid = UniformSourceGrid.from_bbox(self.source_n, (xmin, xmax, ymin, ymax))
+        grid = self.grid_builder((xmin, xmax, ymin, ymax), self.ray_trace_seed)
         weights, indices, support = grid.stencil(
             beta_x, beta_y,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),

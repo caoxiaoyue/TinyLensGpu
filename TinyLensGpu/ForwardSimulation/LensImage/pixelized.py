@@ -13,10 +13,9 @@ from jax import Array
 from ...PhysicalModel.LensImage.composite import PhysicalModel
 from ...PhysicalModel.LensImage.Pixelized.Light import is_pixelized_source_model
 from ...utils.lensing.mapping import (
-    build_lens_mapping_matrix,
-    UniformSourceGrid,
-    infer_source_bbox,
+    dense_mapping_from_weights_indices,
 )
+from ._source_grid import SourceGridBuilder
 from ._pixelized_psf import PixelizedPSFResponse, render_source
 from .config import SimulatorConfig
 from .parametric import bin_image_general
@@ -106,6 +105,7 @@ class PixelizedLensSimulator:
 
         source = phys_model.source_light[0]
         self.source_model = source
+        self.grid_builder = SourceGridBuilder(source, sim_config)
         self.source_n = int(source.n)
         self.n_source_pixels = self.source_n * self.source_n
 
@@ -234,7 +234,7 @@ class PixelizedLensSimulator:
             if outlier_frac is None
             else outlier_frac
         )
-        return infer_source_bbox(
+        return self.grid_builder.infer_bbox(
             beta_x, beta_y, padding=pad, outlier_frac=frac
         )
 
@@ -265,11 +265,12 @@ class PixelizedLensSimulator:
         if source_bbox is None:
             source_bbox = self.infer_source_bbox(*self.ray_trace_seed())
 
-        grid = UniformSourceGrid.from_bbox(self.source_n, source_bbox)
-        mapping = build_lens_mapping_matrix(
-            beta_x, beta_y, grid.x_axis, grid.y_axis,
+        grid = self.grid_builder(source_bbox, self.ray_trace_seed)
+        weights, indices, _ = grid.stencil(
+            beta_x, beta_y,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
+        mapping = dense_mapping_from_weights_indices(weights, indices, self.n_source_pixels)
         if self.source_support_active_mask is not None:
             if use_subgrid and self.nsub > 1:
                 allowed = self._source_support_active_sub.ravel()[self.flat_indices_sub]
@@ -355,7 +356,7 @@ class PixelizedLensSimulator:
         if source_bbox is None:
             source_bbox = self.infer_source_bbox(*self.ray_trace_seed())
 
-        grid = UniformSourceGrid.from_bbox(self.source_n, source_bbox)
+        grid = self.grid_builder(source_bbox, self.ray_trace_seed)
         weights, indices, _ = grid.stencil(
             beta_x, beta_y,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),

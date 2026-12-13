@@ -14,9 +14,9 @@ from TinyLensGpu.utils.inversion.regularization import (
     VALID_REGULARIZATION_TYPES,
     validate_adaptive_reg_envelope,
 )
+from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig, MixtureCDFGrid
 from TinyLensGpu.utils.lensing.mapping import (
-    build_lens_mapping_matrix,
-    build_source_grid,
+    UniformSourceGrid,
     validate_source_interpolation,
 )
 
@@ -41,6 +41,11 @@ class PixelizedSourceModel(ck.Module):
         disables adaptation and recovers uniform regularization. Larger
         values strengthen regularization in regions with faint projected
         reference brightness.
+    source_grid_type : str, optional
+        "uniform" (default) or "mixture_cdf". The latter uses the observed
+        adapt_image and noise_map even with adaptive_reg_rho set to zero.
+    mixture_cdf_config : MixtureCDFConfig, optional
+        Static kernel and seed settings for a dynamic mixture_cdf grid.
     interpolation : str, optional
         Fixed interpolation mode. ``"bilinear"`` (default) has hard-box
         support. ``"cubic_hermite"`` extends two grid spacings past the fitted
@@ -58,6 +63,8 @@ class PixelizedSourceModel(ck.Module):
         adaptive_reg_alpha: float | ParamU | None = None,
         adaptive_reg_floor: float | ParamU | None = None,
         interpolation: str = "bilinear",
+        source_grid_type: str = "uniform",
+        mixture_cdf_config: MixtureCDFConfig | None = None,
     ) -> None:
         super().__init__()
 
@@ -78,6 +85,16 @@ class PixelizedSourceModel(ck.Module):
             )
 
         self._validate_adaptive_reg_rho(adaptive_reg_rho)
+        if source_grid_type not in ("uniform", "mixture_cdf"):
+            raise ValueError("source_grid_type must be uniform or mixture_cdf")
+        if mixture_cdf_config is not None and (
+            source_grid_type != "mixture_cdf" or not isinstance(mixture_cdf_config, MixtureCDFConfig)
+        ):
+            raise ValueError("mixture_cdf_config requires a MixtureCDFConfig and mixture_cdf grid")
+        if source_grid_type == "mixture_cdf" and mixture_cdf_config is None:
+            mixture_cdf_config = MixtureCDFConfig()
+        object.__setattr__(self, "source_grid_type", source_grid_type)
+        object.__setattr__(self, "mixture_cdf_config", mixture_cdf_config)
 
         object.__setattr__(self, "n", n_int)
         object.__setattr__(self, "regularization_type", regularization_type)
@@ -167,15 +184,16 @@ class PixelizedSourceModel(ck.Module):
             Source-plane coordinates.
         source_values : Array
             Source pixel intensities, shape (n * n,).
-        source_bbox : tuple
-            Bounds (xmin, xmax, ymin, ymax) of the fitted nodes.
+        source_bbox : tuple or MixtureCDFGrid
+            Bounds (xmin, xmax, ymin, ymax) for uniform sampling. For MixCDF
+            pass the reconstruction's source_grid including its continuous map.
         """
-        xmin, xmax, ymin, ymax = source_bbox
-        source_x_axis, source_y_axis, _, _ = build_source_grid(
-            self.n, xmin, xmax, ymin, ymax
-        )
-        mapping_matrix = build_lens_mapping_matrix(
-            x, y, source_x_axis, source_y_axis, interpolation=self.interpolation
-        )
-        brightness = mapping_matrix @ jnp.ravel(jnp.asarray(source_values))
+        if isinstance(source_bbox, MixtureCDFGrid):
+            grid = source_bbox
+        elif getattr(self, "source_grid_type", "uniform") == "mixture_cdf":
+            raise ValueError("mixture_cdf brightness requires a MixtureCDFGrid")
+        else:
+            grid = UniformSourceGrid.from_bbox(self.n, source_bbox)
+        weights, indices, _ = grid.stencil(x, y, interpolation=self.interpolation)
+        brightness = jnp.sum(weights * jnp.ravel(source_values)[indices], axis=1)
         return brightness.reshape(jnp.shape(x))

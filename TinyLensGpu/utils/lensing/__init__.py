@@ -1,5 +1,6 @@
 """Lensing operation utilities."""
 
+from .mixture_cdf import MixtureCDFConfig
 from .mapping import (
     dense_mapping_from_weights_indices,
     lens_mapping_operator_from,
@@ -36,6 +37,7 @@ __all__ = [
     'lens_mapping_operator_bilinear_from',
     'source_spatial_gradient',
     'UniformSourceGrid',
+    'MixtureCDFConfig',
     'build_source_grid',
     'build_lens_mapping_matrix',
     'make_square_bbox',

@@ -283,7 +283,11 @@ class PixelizedImageProbModelOperator(ck.Module):
         Fixed, PSF-convolved reference source arc on the native image grid.
         At each mass proposal the active subpixel rays project its brightness
         onto the current source nodes. Required for adaptive rho, including
-        dynamic rho initialized at zero.
+        dynamic rho initialized at zero. MixCDF always requires this reference.
+        Each seed pixel contributes its positive excess signal-to-noise raised
+        to the configured power, shared among its rays. A single bright pixel
+        is sufficient. With no excess the grid is uniform on the seed extent.
+        An empty seed mask cannot define an extent and is rejected.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
         ``fixed_source_bbox`` is not supplied (default: 0.0 — no extra padding).
@@ -405,6 +409,8 @@ class PixelizedImageProbModelOperator(ck.Module):
             source_bbox_padding=source_bbox_padding,
             source_bbox_outlier_frac=source_bbox_outlier_frac,
             source_support_mask=source_support_mask,
+            adapt_image=adapt_image,
+            noise_map=self.noise_map,
         )
         self.sim_obj = PixelizedLensOperator(
             self.phys_model, sim_config,
@@ -440,6 +446,8 @@ class PixelizedImageProbModelOperator(ck.Module):
             if initial.shape != (source_n**2,) or not jnp.all(jnp.isfinite(initial)):
                 raise ValueError("initial_source must contain n² finite node intensities.")
             self._initial_linear = jnp.pad(initial, (0, self.n_lens_light))
+        if self.sim_obj.grid_builder.config is not None and self._fixed_source_bbox is not None:
+            raise ValueError("fixed_source_bbox cannot specify a fixed mixture_cdf grid")
         self._adapt_brightness = prepare_adapt_image(
             adapt_image, self.image_data, self.noise_map, self.sim_obj,
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
@@ -511,16 +519,16 @@ class PixelizedImageProbModelOperator(ck.Module):
             bbox = self._fixed_source_bbox
             cached_betas_sub = None
             if bbox is None and mass_fixed:
-                xmin, xmax, ymin, ymax, bx_sub, by_sub, _, _ = self._get_bbox()
+                xmin, xmax, ymin, ymax, bx_sub, by_sub, sx, sy = self._get_bbox()
                 inferred = (xmin, xmax, ymin, ymax)
                 if is_concrete_finite_bbox(inferred):
-                    bbox = inferred
+                    bbox = self.sim_obj.grid_builder.with_geometry(inferred, sx, sy)
                     cached_betas_sub = (bx_sub, by_sub)
             object.__setattr__(self, "_cached_source_bbox", bbox)
             if bbox is not None:
                 if mass_fixed:
                     op_data = self.sim_obj.precompute_operator_data(
-                        *bbox, _betas_sub=cached_betas_sub,
+                        *bbox, _betas_sub=cached_betas_sub, _grid=getattr(bbox, "grid", None),
                     )
                     rhs = self.sim_obj.build_rhs(
                         self.data_1d,
@@ -752,9 +760,11 @@ class PixelizedImageProbModelOperator(ck.Module):
             return self._cached_source_bbox, *self._prepared.mapping
         bbox = self._fixed_source_bbox
         if bbox is None:
-            *bounds, bx, by, _, _ = self._get_bbox()
-            bbox = tuple(bounds)
-            op_data = self.sim_obj.precompute_operator_data(*bbox, _betas_sub=(bx, by))
+            *bounds, bx, by, sx, sy = self._get_bbox()
+            bbox = self.sim_obj.grid_builder.with_geometry(tuple(bounds), sx, sy)
+            op_data = self.sim_obj.precompute_operator_data(
+                *bbox, _betas_sub=(bx, by), _grid=getattr(bbox, "grid", None),
+            )
         else:
             op_data = self.sim_obj.precompute_operator_data(*bbox)
         return bbox, op_data, None, None, None, None
