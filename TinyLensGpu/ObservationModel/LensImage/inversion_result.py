@@ -94,6 +94,8 @@ class InversionDiagnostics:
     source_regularization_energy: float | None = None
     scaled_prior_logdet: float | None = None
     scaled_curvature_logdet: float | None = None
+    # Dense foreground energy ε aᵀa in physical amplitudes, zero without bases.
+    lens_light_regularization_energy: float | None = None
 
 
 __all__ = [

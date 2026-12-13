@@ -5,10 +5,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.optimize import nnls
 
 from TinyLensGpu.Inference import ParamU
 from TinyLensGpu.ObservationModel import PixelizedImageProbModel
-from TinyLensGpu.PhysicalModel import PhysicalModel, PixelizedSourceModel, Shear
+from TinyLensGpu.PhysicalModel import (
+    GaussianEllipse,
+    PhysicalModel,
+    PixelizedSourceModel,
+    Shear,
+)
 
 DATA = np.sin(np.arange(36).reshape(6, 6) / 5) + 0.6
 NOISE = np.linspace(0.1, 0.4, 36).reshape(6, 6)
@@ -28,7 +34,9 @@ def model(
     strength=3.7,
     projection=3,
     interpolation="bilinear",
-    **fixed
+    solver_type="cholesky",
+    lens_light=None,
+    **fixed,
 ):
     if gamma is None:
         gamma = ParamU("gamma1", 0.1)
@@ -53,8 +61,10 @@ def model(
         nsub=2,
         adapt_image=DATA + 0.5,
         psf_kernel=np.array([[0, 1, 0], [1, 6, 1], [0, 1, 0]]) / 10,
-        phys_model=PhysicalModel(lens_mass=[Shear(gamma, 0.03)], source_light=[source]),
-        solver_type="cholesky",
+        phys_model=PhysicalModel(
+            lens_mass=[Shear(gamma, 0.03)], source_light=[source], lens_light=lens_light
+        ),
+        solver_type=solver_type,
         **fixed,
     )
 
@@ -213,3 +223,91 @@ def test_trial_normalization_matches_fresh_fixed_mass_fit(vary):
             )
             determinants.append(diag.scaled_prior_logdet)
         assert not np.isclose(*determinants)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("solver", ["nnls", "cholesky"])
+@pytest.mark.parametrize("joint", [True, False])
+@pytest.mark.parametrize("weighting", ["derivative", "node"])
+def test_dense_joint_physical_fit(solver, joint, weighting):
+    """Compare with an augmented least-squares solve in physical units."""
+    with jax.experimental.enable_x64():
+        lights = [
+            GaussianEllipse(
+                flux=1.0, sigma=0.14, e1=0.0, e2=0.0, center_x=0.1, center_y=y
+            )
+            for y in ((-0.3, 0.3) if joint else ())
+        ]
+        epsilon = 4.0
+        fit = model(
+            "mixture_cdf",
+            "metric_energy",
+            1,
+            weighting,
+            gamma=0.13,
+            solver_type=solver,
+            lens_light=lights,
+            lens_light_regularization=epsilon,
+        )
+        result, diag = fit.evaluate_with_diagnostics(include_components=True)
+        design, _ = fit.sim_obj.design_matrix(source_bbox=result.source_bbox)
+        d = np.asarray(diag.regularization_scale).ravel()
+        assert np.ptp(d) > 0.1
+        r = precision(result.source_grid, d, "metric_energy", 1, weighting, 3.7)
+        n = 16 + len(lights)
+        prior = np.zeros((n, n))
+        prior[:16, :16] = r
+        prior[16:, 16:] = epsilon * np.eye(len(lights))
+        f = np.asarray(design) / NOISE[~MASK, None]
+        data = DATA[~MASK] / NOISE[~MASK]
+        augmented = np.vstack([f, np.linalg.cholesky(prior).T])
+        target = np.r_[data, np.zeros(n)]
+        if solver == "nnls":
+            expected, _ = nnls(augmented, target)
+            # Interior-point iterates approach active bounds from above.
+            tol = 1e-5
+            assert np.any(expected[:16] == 0) and np.any(expected[:16] > 0)
+            assert np.all(np.asarray(result.source_pixels) >= 0)
+            if joint:
+                assert np.any(expected[16:] == 0) and np.any(expected[16:] > 0)
+                assert np.all(np.asarray(result.lens_amplitudes) >= 0)
+        else:
+            expected = np.linalg.lstsq(augmented, target, rcond=None)[0]
+            tol = 1e-10
+        s, a = expected[:16], expected[16:]
+        assert diag.valid and diag.evidence_valid
+        np.testing.assert_allclose(result.source_pixels, s, atol=tol, rtol=tol)
+        if joint:
+            np.testing.assert_allclose(result.lens_amplitudes, a, atol=tol, rtol=tol)
+        else:
+            assert result.lens_amplitudes is None
+
+        image = np.asarray(design) @ expected
+        residual = data - f @ expected
+        for actual, reference in (
+            (result.model_image[~MASK], image),
+            (diag.source_image[~MASK], design[:, :16] @ s),
+            (diag.lens_light_image[~MASK], design[:, 16:] @ a),
+            (diag.normalized_residuals[~MASK], residual),
+            (diag.chi2, residual @ residual),
+            (diag.source_regularization_energy, s @ r @ s),
+            (diag.lens_light_regularization_energy, epsilon * (a @ a)),
+        ):
+            np.testing.assert_allclose(actual, reference, rtol=tol, atol=tol)
+
+        # Only source variables change units. Both full determinants acquire
+        # the same Jacobian, even with active non-negativity constraints.
+        jacobian = 2 * np.log(d).sum()
+        log_prior = np.linalg.slogdet(prior)[1]
+        log_curvature = np.linalg.slogdet(f.T @ f + prior)[1]
+        np.testing.assert_allclose(diag.scaled_prior_logdet, log_prior - jacobian)
+        np.testing.assert_allclose(
+            diag.scaled_curvature_logdet, log_curvature - jacobian
+        )
+        score = -0.5 * (
+            np.linalg.norm(augmented @ expected - target) ** 2
+            + log_curvature
+            - log_prior
+            + np.log(2 * np.pi * NOISE[~MASK] ** 2).sum()
+        )
+        np.testing.assert_allclose(result.log_evidence, score, atol=1e-7, rtol=1e-10)
