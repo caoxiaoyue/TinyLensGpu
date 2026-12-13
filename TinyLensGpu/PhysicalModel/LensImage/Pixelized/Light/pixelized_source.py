@@ -7,12 +7,17 @@ from __future__ import annotations
 from numbers import Integral
 
 import caskade as ck
+import jax
 import jax.numpy as jnp
 from jax import Array
 
 from TinyLensGpu.Inference.param_u import ParamU
+from TinyLensGpu.utils.inversion.metric_energy import (
+    UniformSourceRegularization,
+    validate_uniform_prior,
+)
 from TinyLensGpu.utils.inversion.regularization import (
-    VALID_ADAPTIVE_REG_ENVELOPES,
+    _source_template_scale_from_normalized,
     VALID_REGULARIZATION_TYPES,
     validate_adaptive_reg_envelope,
 )
@@ -35,13 +40,19 @@ class PixelizedSourceModel(ck.Module):
     n : int
         Number of source pixels per side. The source grid is ``n x n``.
     log_lambda_reg : float or ParamU or None, optional
-        Natural-log of the regularization strength (in pixel units). Stored in
+        Natural-log of the regularization strength. Stored in
         log-space so that the optimiser works with O(1) values. Wrapped as a
         ``ParamU`` with a uniform prior over ``[log(1e-3), log(1e4)]`` when
         provided as a scalar.
     regularization_type : str, optional
         Regularization family. Supported values are ``"zero-order"``,
-        ``"first-order"``, and ``"second-order"`` (unit pixel spacing).
+        ``"first-order"``, and ``"second-order"``. Defaults to second order.
+    regularization_geometry : str, optional
+        Index differences ("pixel", default) or source-scale normalized
+        physical energy ("metric_energy").
+    adaptive_reg_weighting : str, optional
+        Difference scaled brightness ("node", default) or weight physical
+        differences by geometric mean local strengths ("derivative").
     adaptive_reg_rho : float or ParamU, optional
         Galan-style adaptive regularization strength. ``0.0`` (default)
         disables adaptation and recovers uniform regularization. Larger
@@ -62,12 +73,55 @@ class PixelizedSourceModel(ck.Module):
         nodes, with zero exterior node values and signed interpolation weights.
     """
 
+    # Legacy instances may predate these explicit choices.
+    regularization_geometry = "pixel"
+    adaptive_reg_weighting = "node"
+
+    @ck.forward
+    def regularization(
+        self, *, source_bbox=None, projected_brightness=None
+    ) -> UniformSourceRegularization:
+        """Bind the uniform source precision, including global strength.
+
+        Metric energy requires (xmin, xmax, ymin, ymax) in source_bbox.
+        For nonzero or sampled rho, supply normalized projected_brightness
+        in row-major order. The returned prior exposes matrix(), matvec_free(s),
+        quadratic_form_free(s) and separate interior and anchor energy_terms(s).
+        """
+        rho = self.adaptive_reg_rho
+        rho_value = getattr(rho, "value", rho)
+        scale = None
+        if projected_brightness is None:
+            if (isinstance(rho, ParamU) and rho.dynamic) or rho_value != 0:
+                raise ValueError("Adaptive regularization requires projected_brightness.")
+        else:
+            u = jnp.asarray(projected_brightness)
+            if u.shape not in ((self.n**2,), (self.n, self.n)) or jnp.iscomplexobj(u):
+                raise ValueError("projected_brightness must contain one real value per node.")
+            valid = jnp.all((u >= 0) & (u <= 1))
+            if not isinstance(valid, jax.core.Tracer) and not bool(valid):
+                raise ValueError("projected_brightness must be finite and in [0, 1].")
+            scale = _source_template_scale_from_normalized(
+                u.astype(jnp.result_type(u, 1.0)), rho_value,
+                self.adaptive_reg_envelope,
+            )
+        return UniformSourceRegularization(
+            self.n, self.regularization_type,
+            regularization_geometry=self.regularization_geometry,
+            adaptive_reg_weighting=self.adaptive_reg_weighting,
+            source_bbox=source_bbox,
+            scale=scale,
+            strength=jnp.exp(self.log_lambda_reg.value),
+        )
+
     def __init__(
         self,
         n: int,
         *,
         log_lambda_reg: float | ParamU | None = None,
         regularization_type: str = "second-order",
+        regularization_geometry: str = "pixel",
+        adaptive_reg_weighting: str = "node",
         adaptive_reg_rho: float | ParamU = 0.0,
         adaptive_reg_projection_n: int | None = None,
         adaptive_reg_envelope: str = "asinh",
@@ -85,6 +139,7 @@ class PixelizedSourceModel(ck.Module):
                 "Use adaptive_reg_rho for image-driven adaptive regularization."
             )
 
+        validate_uniform_prior(regularization_geometry, adaptive_reg_weighting)
         if regularization_type not in VALID_REGULARIZATION_TYPES:
             raise ValueError(f"Unsupported regularization_type: {regularization_type}")
         adaptive_reg_envelope = validate_adaptive_reg_envelope(adaptive_reg_envelope)
@@ -113,6 +168,8 @@ class PixelizedSourceModel(ck.Module):
         object.__setattr__(self, "source_grid_type", source_grid_type)
         object.__setattr__(self, "mixture_cdf_config", mixture_cdf_config)
 
+        object.__setattr__(self, "regularization_geometry", regularization_geometry)
+        object.__setattr__(self, "adaptive_reg_weighting", adaptive_reg_weighting)
         object.__setattr__(self, "n", n_int)
         object.__setattr__(self, "regularization_type", regularization_type)
         object.__setattr__(self, "_adaptive_reg_envelope", adaptive_reg_envelope)
@@ -150,8 +207,8 @@ class PixelizedSourceModel(ck.Module):
             if isinstance(adaptive_reg_rho, ParamU)
             else adaptive_reg_rho
         )
-        if rho_value is not None and not 0.0 <= float(rho_value):
-            raise ValueError(f"adaptive_reg_rho must be >= 0, got {adaptive_reg_rho}")
+        if rho_value is not None and not 0.0 <= float(rho_value) < float("inf"):
+            raise ValueError(f"adaptive_reg_rho must be >= 0 and finite, got {adaptive_reg_rho}")
         if not isinstance(adaptive_reg_rho, ParamU):
             return
 

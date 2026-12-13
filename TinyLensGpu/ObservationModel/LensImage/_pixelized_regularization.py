@@ -174,3 +174,11 @@ def _project_rays(ray_brightness, weights, indices, n_source, nsub, *, interpola
         return signal / (coverage + HERMITE_COVERAGE_OFFSET)
     covered = coverage > BILINEAR_COVERAGE_THRESHOLD
     return jnp.where(covered, signal / jnp.where(covered, coverage, 1.0), 0.0)
+
+
+def require_historical_prior(source):
+    """Prevent image backends from silently ignoring source prior choices."""
+    if source.regularization_geometry != "pixel":
+        raise ValueError("This image model only supports regularization_geometry='pixel'.")
+    if source.adaptive_reg_weighting != "node":
+        raise ValueError("This image model only supports adaptive_reg_weighting='node'.")
