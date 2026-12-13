@@ -217,3 +217,41 @@ __all__ = [
     "reg_matvec_2d",
     "reg_diag_2d",
 ]
+
+
+def weighted_precision_bands(factor, weights):
+    """Accumulate diagonal and upper bands of L.T W L for both axes.
+
+    Only the nonzero row products of the static 1D factor are gathered.
+    The dynamic row weights and resulting bands require linear storage.
+    """
+    n = factor.shape[1]
+    half = len(weights) // 2
+    horizontal = jnp.concatenate(weights[:half], axis=1).T
+    vertical = jnp.concatenate(weights[half:], axis=0)
+    bands = []
+    for step in range(factor.shape[0] - n + 1):
+        products = factor[:, :n - step] * factor[:, step:]
+        rows, nodes = np.nonzero(products)
+        coefficients = jnp.asarray(products[rows, nodes], dtype=horizontal.dtype)
+
+        def accumulate(w):
+            result = jnp.zeros((n, n), dtype=w.dtype)
+            return result.at[nodes].add(coefficients[:, None] * w[rows])
+
+        x, y = accumulate(horizontal).T, accumulate(vertical)
+        if step == 0:
+            diagonal = (x + y).ravel()
+        else:
+            bands.extend(((step, x.ravel()), (step * n, y.ravel())))
+    return diagonal, tuple(bands)
+
+
+def precision_block(diagonal, bands, pixels):
+    """Select a principal submatrix, retaining rows crossing block boundaries."""
+    distance = pixels[None, :] - pixels[:, None]
+    block = jnp.diag(diagonal[pixels])
+    for offset, band in bands:
+        upper = jnp.where(distance == offset, band[pixels, None], 0)
+        block = block + (upper + upper.T)
+    return block
