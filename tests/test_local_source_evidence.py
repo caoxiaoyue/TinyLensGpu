@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.test_dense_source_evidence import MASK, NOISE, model, precision
+from tests.test_dense_source_evidence import DATA, MASK, NOISE, model, precision
 from tests.test_matrix_free_source import operator_model
 
 
@@ -51,27 +51,29 @@ def test_overlap_moving_windows():
         )
 
 
-def test_ragged_block_score():
+@pytest.mark.parametrize("order,preconditioner", [(2, "block"), (0, "gmg")])
+def test_ragged_block_score(order, preconditioner):
     from scipy.signal import convolve2d
     from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
         PixelizedImageProbModelOperator,
     )
 
     with jax.experimental.enable_x64():
+        args = "mixture_cdf", "metric_energy", order, "derivative"
         fit = model(
-            *ARGS,
+            *args,
             backend=PixelizedImageProbModelOperator,
             solver_type="pcg",
             evidence_logdet="block",
             block_size=3,
-            preconditioner_type="block",
+            preconditioner_type=preconditioner,
         )
         fit.pcg_rtol = 1e-11
         theta = jnp.array([0.13])
         actual = jax.jit(fit)(theta)
-        result, diag = model(*ARGS).evaluate_with_diagnostics(theta)
+        result, diag = model(*args).evaluate_with_diagnostics(theta)
         d = np.asarray(diag.regularization_scale).ravel()
-        q = precision(result.source_grid, d, *ARGS[1:], 1.0) / np.outer(d, d)
+        q = precision(result.source_grid, d, *args[1:], 1.0) / np.outer(d, d)
         # Native rays, diagonal of the PSF Gram, no subpixel averaging.
         sim = fit.sim_obj
         with ck.ActiveContext(fit):
@@ -99,7 +101,9 @@ def test_ragged_block_score():
                     jitter = 1e-6 * max(np.mean(a.diagonal()), floor)
                     return np.linalg.slogdet(a + jitter * np.eye(len(ids)))[1]
 
-                prior_ld += logdet(q[sel], 1)
+                prior_ld += (
+                    np.linalg.slogdet(q[sel])[1] if order == 0 else logdet(q[sel], 1)
+                )
                 post_ld += logdet(curvature[sel], 1e-8)
         error = 0.5 * (
             diag.scaled_curvature_logdet - diag.scaled_prior_logdet - post_ld + prior_ld
@@ -117,21 +121,52 @@ def test_ragged_block_score():
         )
 
 
-def test_colored_halo_uses_computational_coordinates():
+@pytest.mark.parametrize("fixed", [False, True])
+def test_colored_halo_uses_computational_coordinates(fixed):
+    from TinyLensGpu.ObservationModel import PixelizedImageProbModel
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
+    )
+
     with jax.experimental.enable_x64():
         n = 11
         args = "mixture_cdf", "metric_energy", 0, "node"
-        fit = operator_model(
-            *args, n=n, evidence_logdet="overlap", evidence_block_size=1
+        # The larger observation exercises compact fixed-geometry assembly.
+        size = 4 if fixed else 1
+        image = np.tile(DATA, (size, size))
+        noise = np.tile(NOISE, (size, size))
+        mask = np.zeros_like(image, dtype=bool) if fixed else MASK
+
+        def observation(backend, **kwargs):
+            def build(**params):
+                params.update(
+                    image_data=image,
+                    noise_map=noise,
+                    mask=mask,
+                    adapt_image=image + 0.5,
+                )
+                return backend(**params)
+
+            return model(
+                *args, n=n, gamma=0.13 if fixed else None, backend=build, **kwargs
+            )
+
+        fit = observation(
+            PixelizedImageProbModelOperator,
+            solver_type="pcg",
+            preconditioner_type="jacobi",
+            evidence_logdet="overlap",
+            evidence_block_size=1,
         )
         fit.pcg_rtol = 1e-11
-        theta = jnp.array([0.13])
-        actual = jax.jit(fit)(theta)
-        dense = model(*args, n=n)
-        result, diag = dense.evaluate_with_diagnostics(theta)
+        theta = () if fixed else (jnp.array([0.13]),)
+        actual = jax.jit(fit)(*theta)
+        dense = observation(PixelizedImageProbModel)
+        result, diag = dense.evaluate_with_diagnostics(*theta)
         grid = result.source_grid
         with ck.ActiveContext(dense):
-            dense.fill_params(theta)
+            if not fixed:
+                dense.fill_params(*theta)
             design, _ = dense.sim_obj.design_matrix(source_bbox=result.source_bbox)
             bx, by = dense.phys_model.deflection(
                 x=fit.sim_obj.image_x_active,
@@ -147,7 +182,7 @@ def test_colored_halo_uses_computational_coordinates():
         d = np.asarray(diag.regularization_scale).ravel()
         prior = 3.7 * d**2 * np.kron(widths(grid.y_axis), widths(grid.x_axis))
         # Radius 2, stride 8. Sum aliased columns before tapering each window.
-        f = np.asarray(design) / NOISE[~MASK, None]
+        f = np.asarray(design) / noise[~mask, None]
         colors = np.zeros((8, 8, len(f)))
         for i, column in enumerate(f.T):
             colors[(i // n) % 8, (i % n) % 8] += column
@@ -257,3 +292,16 @@ def test_fixed_single_window_reuses_geometry_across_brightness_changes():
             model(*ARGS, **options, rho=w).evaluate().log_evidence for w in weights
         ]
         np.testing.assert_allclose(actual, expected, atol=1e-8, rtol=0)
+
+
+def test_mixed_float32_floor_preserves_surviving_scores():
+    with jax.experimental.disable_x64():
+        fit = operator_model(*ARGS, evidence_logdet="slq", slq_seed=42)
+        theta = jnp.array([[0.13], [0.16], [0.10]])
+        floors = jnp.array([-1e4, 1e4, -1e4])
+        scores = jax.jit(jax.vmap(lambda t, f: fit(t, evidence_floor=f)))(theta, floors)
+        reference = jax.jit(jax.vmap(fit))(theta)
+        assert scores[1] == -1e10
+        assert jnp.all(reference > -1e9)
+        print("Mixed float32", scores, reference)
+        np.testing.assert_allclose(scores[::2], reference[::2], atol=2e-3, rtol=0)
