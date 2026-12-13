@@ -166,6 +166,10 @@ def test_operator_and_source_light_use_reconstructed_coordinate_map(interpolatio
             x, y, result.source_pixels, result.source_grid
         )
         np.testing.assert_allclose(brightness, result.source_pixels, atol=1e-10)
+        from_bounds = model.source_model.light(
+            x, y, result.source_pixels, result.source_bbox
+        )
+        np.testing.assert_allclose(from_bounds, brightness, atol=1e-10)
 
 
 @pytest.mark.boundary

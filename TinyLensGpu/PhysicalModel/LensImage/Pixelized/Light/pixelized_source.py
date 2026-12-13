@@ -14,7 +14,11 @@ from TinyLensGpu.utils.inversion.regularization import (
     VALID_REGULARIZATION_TYPES,
     validate_adaptive_reg_envelope,
 )
-from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig, MixtureCDFGrid
+from TinyLensGpu.utils.lensing.mixture_cdf import (
+    MixtureCDFBounds,
+    MixtureCDFConfig,
+    MixtureCDFGrid,
+)
 from TinyLensGpu.utils.lensing.mapping import (
     UniformSourceGrid,
     validate_source_interpolation,
@@ -186,9 +190,12 @@ class PixelizedSourceModel(ck.Module):
             Source pixel intensities, shape (n * n,).
         source_bbox : tuple or MixtureCDFGrid
             Bounds (xmin, xmax, ymin, ymax) for uniform sampling. For MixCDF
-            pass the reconstruction's source_grid including its continuous map.
+            pass the reconstruction's source_grid or its original source_bbox,
+            both of which carry the continuous map.
         """
-        if isinstance(source_bbox, MixtureCDFGrid):
+        if isinstance(source_bbox, MixtureCDFBounds):
+            grid = source_bbox.grid
+        elif isinstance(source_bbox, MixtureCDFGrid):
             grid = source_bbox
         elif getattr(self, "source_grid_type", "uniform") == "mixture_cdf":
             raise ValueError("mixture_cdf brightness requires a MixtureCDFGrid")
