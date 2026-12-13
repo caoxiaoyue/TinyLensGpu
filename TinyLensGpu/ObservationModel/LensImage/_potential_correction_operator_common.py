@@ -101,7 +101,6 @@ def _unit_prior_blocks(problem, basis, indices, valid):
             (
                 problem.source_regularizer.matvec_free(
                     values[: problem.n_source],
-                    scale=problem.source_scale,
                 ),
                 problem.potential_regularizer.matvec(values[problem.n_source :], 1, 0),
             )
