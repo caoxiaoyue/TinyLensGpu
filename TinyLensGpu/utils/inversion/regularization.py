@@ -12,7 +12,10 @@ from __future__ import annotations
 
 # pyright: reportMissingImports=false
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from .metric_energy import PrecisionBands
 
 import jax
 import jax.numpy as jnp
@@ -187,6 +190,22 @@ class RegData(NamedTuple):
 
     scale: "jax.Array | None" = None
     inv_scale: "jax.Array | None" = None
+    scaled_bands: PrecisionBands | None = None  # unit-strength D⁻¹ R D⁻¹
+
+    def prior_matvec(self, values, *, z_space=False):
+        """Apply the bound unit-strength precision in physical or scaled coordinates."""
+        if self.scaled_bands is None:
+            raise ValueError("The source precision bands have not been bound.")
+        if z_space or self.scale is None:
+            return self.scaled_bands.matvec(values)
+        return self.scale * self.scaled_bands.matvec(self.scale * values)
+
+    def prior_diagonal(self, *, z_space=False):
+        """Return the bound unit-strength precision diagonal."""
+        if self.scaled_bands is None:
+            raise ValueError("The source precision bands have not been bound.")
+        diagonal = self.scaled_bands.diagonal
+        return diagonal if z_space or self.scale is None else diagonal * self.scale**2
 
 
 def _resolve_dtype(scale: "jax.Array | None", dtype) -> jnp.dtype:
@@ -377,6 +396,8 @@ class FiniteDifferenceRegularization:
 
     def apply_factor_free(self, columns: "jax.Array", reg_data: RegData) -> "jax.Array":
         """Apply a rectangular square root ``F`` satisfying ``F^T F == R``."""
+        if reg_data.scaled_bands is not None:
+            raise ValueError("Pixel-only helper cannot replace a bound precision.")
         scale = reg_data.scale
         dtype = jnp.result_type(
             columns,
@@ -566,6 +587,8 @@ class FiniteDifferenceRegularization:
         self, reg_data: RegData, strength: "jax.Array",
     ) -> tuple[tuple[int, "jax.Array"], ...]:
         """Return precision bands indexed by their lower flat node."""
+        if reg_data.scaled_bands is not None:
+            raise ValueError("Pixel-only helper cannot replace a bound precision.")
         reg_type = self.regularization_type
         if reg_type == "zero-order":
             return ()
