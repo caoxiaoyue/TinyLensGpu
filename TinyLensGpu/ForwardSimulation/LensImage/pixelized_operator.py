@@ -226,6 +226,8 @@ def _weighted_second_order_matvec_jit(
 def _source_prior_matvec(s: Array, data: SourceCurvatureData, spec: SourceCurvatureSpec) -> Array:
     """Apply the source prior in the same coordinate space as ``spec.z_space``."""
     reg = data.regularization
+    if reg.scaled_bands is not None:
+        return data.lambda_reg * reg.prior_matvec(s, z_space=spec.z_space)
     scale = None if spec.z_space else reg.scale
     n, reg_type = spec.grid_size, spec.regularization_type
     if reg_type == "zero-order":
@@ -285,6 +287,38 @@ def _exact_grouped_data_diagonal(
     return jnp.zeros(n_source, dtype=dtype).at[i_sorted.ravel()].add(
         contrib, mode="drop",
     )
+
+
+@partial(jax.jit, static_argnames=("fft_shape", "n_source"))
+def _full_data_diagonal(w_perm, i_perm, noise_1d, slots, kernel, fft_shape, n_source):
+    height, width = fft_shape
+    lookup = jnp.full(height * width, slots.render_slots.size, dtype=jnp.int32)
+    lookup = lookup.at[slots.render_slots].set(
+        jnp.arange(slots.render_slots.size, dtype=jnp.int32)
+    )
+    ky, kx = jnp.indices(kernel.shape, dtype=jnp.int32).reshape(2, -1)
+    chunk = max(1, min(slots.fit_slots.size, 65536 // (kernel.size * w_perm.shape[1])))
+    pad = (-slots.fit_slots.size) % chunk
+
+    def accumulate(total, inputs):
+        fitted, ivar = inputs
+        y, x = jnp.divmod(fitted[:, None], width)
+        # Wrap padded canvas coordinates as in the FFT convolution.
+        render = lookup[((y - ky) % height) * width + (x - kx) % width]
+        weights = w_perm.at[render].get(mode="fill", fill_value=0)
+        indices = i_perm.at[render].get(mode="fill", fill_value=n_source)
+        weights = weights * kernel.reshape(1, -1, 1)
+        diagonal = _exact_grouped_data_diagonal(
+            weights.reshape(chunk, -1), indices.reshape(chunk, -1),
+            ivar, n_source,
+        )
+        return total + diagonal, None
+
+    inputs = tuple(jnp.pad(v, (0, pad)).reshape(-1, chunk)
+                   for v in (slots.fit_slots, 1 / noise_1d**2))
+    dtype = jnp.result_type(w_perm, kernel, noise_1d)
+    initial = jnp.zeros(n_source, dtype=dtype)
+    return jax.lax.scan(accumulate, initial, inputs)[0]
 
 
 def _lumped_grouped_data_diagonal(
@@ -755,6 +789,19 @@ class PixelizedLensOperator:
             contrib, mode="drop",
         )
 
+    def compute_full_data_diagonal(self, op_data, noise_1d):
+        """Exact diag(Fᵀ C⁻¹ F), including cross terms between PSF taps.
+
+        Gather the render stencils contributing to each fitted pixel on the
+        same padded canvas as the FFT. Bound temporary storage by processing
+        a chunk of fitted pixels at a time.
+        """
+        response = self.psf_response
+        return _full_data_diagonal(
+            op_data.w_perm, op_data.i_perm, noise_1d, response.data,
+            response.kernel, response.fft_shape, self.n_source_pixels,
+        )
+
     def compute_data_diagonal(
         self,
         op_data: LensOperatorData,
@@ -877,6 +924,11 @@ class PixelizedLensOperator:
         z_space: bool = False,
     ) -> CurvatureOperator:
         """Build source curvature as a typed JAX PyTree operator."""
+        if reg_data.scaled_bands is None and (
+            self.source_model.regularization_geometry != "pixel"
+            or self.source_model.adaptive_reg_weighting != "node"
+        ):
+            raise ValueError("Selected source prior requires scaled precision bands.")
         if op_data is None:
             op_data = self.precompute_operator_data(xmin, xmax, ymin, ymax)
 

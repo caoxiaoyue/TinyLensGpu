@@ -29,6 +29,8 @@ def model(
     weighting,
     *,
     gamma=None,
+    backend=PixelizedImageProbModel,
+    n=4,
     rho=2.3,
     envelope="asinh",
     strength=3.7,
@@ -42,7 +44,7 @@ def model(
         gamma = ParamU("gamma1", 0.1)
         gamma.to_dynamic()
     source = PixelizedSourceModel(
-        4,
+        n,
         log_lambda_reg=np.log(strength),
         source_grid_type=grid,
         regularization_geometry=geometry,
@@ -53,7 +55,7 @@ def model(
         adaptive_reg_projection_n=projection,
         interpolation=interpolation,
     )
-    return PixelizedImageProbModel(
+    return backend(
         image_data=DATA,
         noise_map=NOISE,
         mask=MASK,
