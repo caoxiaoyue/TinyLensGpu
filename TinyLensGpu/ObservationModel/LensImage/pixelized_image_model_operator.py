@@ -185,6 +185,12 @@ class PixelizedImageProbModelOperator(ck.Module):
     approximation. PNPG uses diagonal metric equilibration and is preferred for
     ill-conditioned joint source/MGE systems.
 
+    GMG and block preconditioning support all three solvers on fixed and
+    dynamic grids with either regularization geometry and weighting. Joint
+    solves scale only the source variables. Block-Schur damping affects the
+    preconditioner alone, preserving the full source–lens-light coupling
+    and the separate lens-light penalty in the fitted objective.
+
     Fixed inputs are prepared at construction. Configure parameter modes first;
     rebuild this model and its compiled likelihood after changing fixed physical
     parameters, parameter modes, observation data, or source-grid settings.
@@ -445,11 +451,8 @@ class PixelizedImageProbModelOperator(ck.Module):
             self.source_model.regularization_geometry != "pixel"
             or self.source_model.adaptive_reg_weighting != "node"
         )
-        if self._use_jacobi:
-            if self.has_lens_light or solver_type != "pcg":
-                raise ValueError("Jacobi requires source-only PCG.")
-        elif self.has_lens_light or solver_type != "pcg":
-            require_historical_prior(self.source_model)
+        if self._use_jacobi and (self.has_lens_light or solver_type != "pcg"):
+            raise ValueError("Jacobi requires source-only PCG.")
         self.reg_type = self.source_model.regularization_type
         default_stride, default_steps = _DEFAULT_SLQ_BUDGETS.get(self.reg_type, (4, 12))
         if slq_probing_stride is None:
