@@ -42,6 +42,15 @@ from ._pixelized_regularization import (
 from ._position_likelihood import resolve_position_likelihood_attrs, compute_position_penalty_jax
 
 
+class DenseEvidenceTerms(NamedTuple):
+    """Differentiable dense diagnostics in the same convention as InversionDiagnostics."""
+
+    evidence_valid: Array
+    source_regularization_energy: Array
+    scaled_prior_logdet: Array
+    scaled_curvature_logdet: Array
+
+
 class _DensePrepared(NamedTuple):
     """Invariant design, source geometry and prior terms for one dense fit.
 
@@ -521,10 +530,16 @@ class PixelizedImageProbModel(ck.Module):
                 - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
                 - 0.5 * self.logdet_C
             )
+            # The envelope guards its arithmetic by mapping invalid rho to
+            # zero. Reject those proposals even if the solve remained finite.
+            rho_param = self.source_model.adaptive_reg_rho
+            rho = jnp.asarray(getattr(rho_param, "value", rho_param))
             primary_valid = (
                 jnp.all(jnp.isfinite(linear_params))
                 & jnp.all(jnp.isfinite(model_1d))
                 & scale_valid
+                & jnp.isfinite(rho)
+                & (rho >= 0)
             )
             evidence_valid = primary_valid & jnp.isfinite(log_evidence)
             penalty = jnp.full_like(log_evidence, -1.0e10)
@@ -544,7 +559,7 @@ class PixelizedImageProbModel(ck.Module):
         if return_details:
             return result, (
                 design_matrix, scaled_precision, lambda_reg, chol, curvature, scale,
-                evidence_valid, 2 * lambda_reg * e_s, prior_logdet, logdet_a,
+                DenseEvidenceTerms(evidence_valid, 2 * lambda_reg * e_s, prior_logdet, logdet_a),
             )
         return result
 
@@ -629,6 +644,19 @@ class PixelizedImageProbModel(ck.Module):
         return self._evaluate(compute_evidence=True, include_position=True)
 
     @ck.forward
+    def evaluate_with_evidence_terms(self) -> tuple[InversionResult, DenseEvidenceTerms]:
+        """Return the fit and JAX arrays for differentiation through the dense solve.
+
+        The source energy is the full quadratic form. Both scaled log
+        determinants include strength. Reject trials with false evidence_valid
+        before using raw terms or gradients, which may be nonfinite.
+        """
+        result, details = self._evaluate(
+            compute_evidence=True, include_position=True, return_details=True,
+        )
+        return result, details[-1]
+
+    @ck.forward
     def evaluate_with_diagnostics(
         self,
         *,
@@ -648,10 +676,16 @@ class PixelizedImageProbModel(ck.Module):
             compute_evidence=True, include_position=True, return_details=True,
         )
         (design_matrix, scaled_precision, lambda_reg, chol, curvature, scale,
-         evidence_valid, energy, prior_logdet, curvature_logdet) = details
+         terms) = details
+        evidence_valid, energy, prior_logdet, curvature_logdet = terms
         diagnostics = evidence_diagnostics(
             reconstruction_diagnostics(self, result, scale), "exact", evidence_valid,
         )
+        if not 0 <= diagnostics.adaptive_reg_rho < np.inf:
+            diagnostics = replace(
+                diagnostics,
+                evidence_invalid_reason="adaptive_reg_rho must be finite and non-negative.",
+            )
         n_source = self.sim_obj.n_source_pixels
         diagnostics = replace(
             diagnostics,
@@ -764,4 +798,4 @@ class PixelizedImageProbModel(ck.Module):
         return float(np.asarray(self.__call__()))
 
 
-__all__ = ["PixelizedImageProbModel", "InversionResult"]
+__all__ = ["PixelizedImageProbModel", "InversionResult", "DenseEvidenceTerms"]
