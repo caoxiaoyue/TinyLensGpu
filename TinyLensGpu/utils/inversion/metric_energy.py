@@ -181,6 +181,12 @@ class SourceRegularization:
             anchors = left, dl, dr, right, top, dt, db, bottom
         return (dx, dy), anchors
 
+    def apply_factor_free(self, s):
+        """Return penalty rows whose squared norm is the physical energy."""
+        interior, anchors = self._rows(s)
+        rows = jnp.concatenate([row.ravel() for row in interior + anchors])
+        return jnp.sqrt(self.strength) * rows
+
     def energy_terms(self, s):
         """Return the integrated interior and symmetric anchor energies separately."""
         interior, boundary = self._rows(s)

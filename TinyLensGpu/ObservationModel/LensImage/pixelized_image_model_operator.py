@@ -68,7 +68,6 @@ from ._source_slq import SourceLogdets, source_slq
 from ._slq_exact_small import EXACT_SMALL_GRID_MAX_N
 from ._slq_logdet import ProbingSLQLogdet
 from ._pixelized_regularization import (
-    require_historical_prior,
     is_concrete_finite_bbox,
     is_fixed as _is_fixed,
     adaptive_reg_scale,
@@ -187,6 +186,12 @@ class PixelizedImageProbModelOperator(ck.Module):
     intensities while retaining the unconstrained-curvature operator logdet
     approximation. PNPG uses diagonal metric equilibration and is preferred for
     ill-conditioned joint source/MGE systems.
+
+    GMG and block preconditioning support all three solvers on fixed and
+    dynamic grids with either regularization geometry and weighting. Joint
+    solves scale only the source variables. Block-Schur damping affects the
+    preconditioner alone, preserving the full source–lens-light coupling
+    and the separate lens-light penalty in the fitted objective.
 
     Fixed inputs are prepared at construction. Configure parameter modes first;
     rebuild this model and its compiled likelihood after changing fixed physical
@@ -456,11 +461,8 @@ class PixelizedImageProbModelOperator(ck.Module):
             self.source_model.regularization_geometry != "pixel"
             or self.source_model.adaptive_reg_weighting != "node"
         )
-        if self._use_jacobi:
-            if self.has_lens_light or solver_type != "pcg":
-                raise ValueError("Jacobi requires source-only PCG.")
-        elif self.has_lens_light or solver_type != "pcg":
-            require_historical_prior(self.source_model)
+        if self._use_jacobi and (self.has_lens_light or solver_type != "pcg"):
+            raise ValueError("Jacobi requires source-only PCG.")
         self.reg_type = self.source_model.regularization_type
         default_stride, default_steps = _DEFAULT_SLQ_BUDGETS.get(self.reg_type, (4, 12))
         if slq_probing_stride is None:
@@ -814,20 +816,23 @@ class PixelizedImageProbModelOperator(ck.Module):
     # Regularization matrix
     # ------------------------------------------------------------------
 
-    def _source_prior_data(self, bbox, scale):
-        """Bind unit-strength scaled precision to this proposal's physical axes."""
+    def _unit_source_prior(self, bbox, scale):
         source = self.source_model
         grid = getattr(bbox, "grid", None)
-        inv_scale, _ = safe_inv_scale(scale)
-        weighted = source.adaptive_reg_weighting == "derivative" and self.reg_type != "zero-order"
-        prior = SourceRegularization(
+        return SourceRegularization(
             source.n, self.reg_type,
             regularization_geometry=source.regularization_geometry,
             adaptive_reg_weighting=source.adaptive_reg_weighting,
             source_bbox=bbox,
             source_axes=None if grid is None else (grid.x_axis, grid.y_axis),
-            scale=scale if weighted else None, strength=1.0,
+            scale=scale, strength=1.0,
         )
+
+    def _source_prior_data(self, bbox, scale):
+        """Bind unit-strength scaled precision to this proposal's physical axes."""
+        inv_scale, _ = safe_inv_scale(scale)
+        weighted = self.source_model.adaptive_reg_weighting == "derivative" and self.reg_type != "zero-order"
+        prior = self._unit_source_prior(bbox, scale if weighted else None)
         bands = prior.bands(
             dtype=self._reg_dtype(scale, bbox),
             inv_scale=inv_scale if weighted else None,
@@ -1064,10 +1069,12 @@ class PixelizedImageProbModelOperator(ck.Module):
             in_axes=1, out_axes=1,
         )(response_phys)
         residual = (lens_matrix - source_image) / self.noise_1d[:, None]
-        uniform_reg = RegData()
-        source_factor = jnp.sqrt(data.lambda_reg) * self.reg_builder.apply_factor_free(
-            response, uniform_reg,
-        )
+        if data.regularization.scaled_bands is None:
+            rows = self.reg_builder.apply_factor_free(response, RegData())
+        else:
+            prior = self._unit_source_prior(bbox, data.regularization.scale)
+            rows = jax.vmap(prior.apply_factor_free, in_axes=1, out_axes=1)(response_phys)
+        source_factor = jnp.sqrt(data.lambda_reg) * rows
         lens_strength = jnp.asarray(self.lens_light_regularization, dtype=residual.dtype)
         lens_factor = jnp.sqrt(lens_strength) * jnp.eye(self.n_lens_light, dtype=residual.dtype)
 
@@ -1625,11 +1632,6 @@ class PixelizedImageProbModelOperator(ck.Module):
                     ratio, overlap_overflow = self._overlap_logdet(
                         op_data, bbox, reg_data, lambda_reg, return_status=True,
                     )
-                    if lens is not None:
-                        schur_logdet, schur_solved = self._logdet_lens_schur(
-                            source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
-                        )
-                        ratio = ratio + schur_logdet
                     log_evidence = log_evidence - 0.5 * ratio
                 elif reg_data.scaled_bands is not None:
                     source_logdets = self._source_slq_terms(
@@ -1644,12 +1646,21 @@ class PixelizedImageProbModelOperator(ck.Module):
                         prior_diagonal=self._get_slq_prior_state(prior_dtype),
                         log_lambda=log_lambda,
                     )
-                    if lens is not None:
-                        schur_logdet, schur_solved = self._logdet_lens_schur(
-                            source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
-                        )
-                        ratio = ratio + schur_logdet
                     log_evidence = log_evidence - 0.5 * ratio
+                # Block evidence already includes the preconditioner Schur term.
+                # Source-only estimators need the undamped joint correction.
+                if lens is not None and self.evidence_logdet != "block":
+                    schur_logdet, schur_solved = self._logdet_lens_schur(
+                        source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
+                    )
+                    log_evidence = log_evidence - 0.5 * schur_logdet
+                    if source_logdets is not None:
+                        lens_prior = self.n_lens_light * jnp.log(self.lens_light_regularization)
+                        source_logdets = SourceLogdets(
+                            source_logdets.prior + lens_prior,
+                            source_logdets.curvature + schur_logdet,
+                            source_logdets.ratio + schur_logdet - lens_prior,
+                        )
                 log_evidence = (
                     log_evidence
                     - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
