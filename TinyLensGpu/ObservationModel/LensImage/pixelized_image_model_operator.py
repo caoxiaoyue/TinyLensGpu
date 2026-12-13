@@ -563,7 +563,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     )
                     mapping = (op_data, rhs, data_blocks, d_lfull, d_diag)
                     if self._adapt_brightness is not None:
-                        projected_brightness = self._project_reference(op_data)
+                        projected_brightness = self._project_reference(op_data, bbox)
             fixed_geometry = (bbox, mapping[0]) if mapping is not None else None
             if evidence_logdet == "overlap":
                 self._overlap_logdet = OverlapLogdet(
@@ -799,21 +799,18 @@ class PixelizedImageProbModelOperator(ck.Module):
     # Adaptive regularization scale map
     # ------------------------------------------------------------------
 
-    def _project_reference(self, op_data) -> Array:
-        weights, indices = self.sim_obj.psf_response.fit_stencil(op_data.weights, op_data.indices)
+    def _project_reference(self, op_data, bbox) -> Array:
         return project_adapt_image(
-            self._adapt_brightness, weights, indices,
-            op_data.n_source, op_data.nsub,
-            interpolation=getattr(self.source_model, "interpolation", "bilinear"),
+            self.sim_obj, self._adapt_brightness, bbox, op_data.weights, op_data.indices,
         )
 
-    def _get_reg_scale(self, op_data=None) -> Array | None:
+    def _get_reg_scale(self, op_data=None, bbox=None) -> Array | None:
         """Compute the scale from fixed brightness or this proposal's stencil."""
         projected_brightness = self._prepared.projected_brightness
         if self._adapt_brightness is not None and projected_brightness is None:
             if op_data is None:
-                _, op_data, _, _, _, _ = self._mapping_terms()
-            projected_brightness = self._project_reference(op_data)
+                bbox, op_data, _, _, _, _ = self._mapping_terms()
+            projected_brightness = self._project_reference(op_data, bbox)
         return adaptive_reg_scale(
             projected_brightness,
             self.source_model.adaptive_reg_rho,
@@ -1296,7 +1293,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         bbox, op_data, source_rhs, data_blocks, d_lfull, d_diag = self._mapping_terms()
 
         logdet_h = None
-        scale = self._get_reg_scale(op_data)
+        scale = self._get_reg_scale(op_data, bbox)
         inv_scale, scale_valid = safe_inv_scale(scale)
         if self._prepared.regularization is not None:
             _, reg_blocks, logdet_h = self._prepared.regularization

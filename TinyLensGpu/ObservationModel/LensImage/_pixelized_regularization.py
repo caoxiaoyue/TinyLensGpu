@@ -121,7 +121,42 @@ def prepare_adapt_image(adapt_image, image_data, noise_map, simulator, rho, fixe
     return simulator.psf_response.expand_fit_values(positive)
 
 
-def project_adapt_image(ray_brightness, weights, indices, n_source, nsub, *, interpolation):
+def project_adapt_image(simulator, ray_brightness, bbox, weights, indices):
+    """Project fitted rays, then sample brightness at the source nodes."""
+    source = simulator.source_model
+    n = source.n
+    size = getattr(source, "adaptive_reg_projection_n", n)
+    interpolation = getattr(source, "interpolation", "bilinear")
+    response = simulator.psf_response
+    if size == n:
+        weights, indices = response.fit_stencil(weights, indices)
+    else:
+        grid = simulator.grid_builder(bbox, simulator.ray_trace_seed)
+        beta_x, beta_y = simulator.phys_model.deflection(
+            x=simulator.image_x_active_sub, y=simulator.image_y_active_sub,
+        )
+        weights, indices, _ = grid.stencil(
+            beta_x, beta_y, interpolation=interpolation, n=size,
+        )
+        if simulator.source_support_active_mask is not None:
+            allowed = simulator.source_support_active_mask.ravel()[simulator.flat_indices]
+            weights = jnp.where(response.expand_fit_values(allowed)[:, None], weights, 0.0)
+
+    brightness = _project_rays(
+        ray_brightness, weights, indices, size**2, simulator.nsub, interpolation=interpolation,
+    )
+    if size == n:
+        return brightness
+
+    # Both grids include the endpoints of the same computational interval.
+    axis = jnp.linspace(0, size - 1, n, dtype=brightness.dtype)
+    return jax.scipy.ndimage.map_coordinates(
+        brightness.reshape(size, size), jnp.meshgrid(axis, axis, indexing="ij"),
+        order=1, mode="nearest",
+    ).ravel()
+
+
+def _project_rays(ray_brightness, weights, indices, n_source, nsub, *, interpolation):
     """Project the reference before the signed imaging stencil is integrated.
 
     Hermite projection squares each ray's weights and uses an offset to

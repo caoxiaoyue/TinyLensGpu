@@ -300,7 +300,7 @@ class PixelizedImageProbModel(ck.Module):
         with ck.ActiveContext(self):
             if mass_fixed and self._adapt_brightness is not None:
                 source_stencil = self.sim_obj.source_stencil(bbox)
-                projected_brightness = self._project_reference(source_stencil)
+                projected_brightness = self._project_reference(source_stencil, bbox)
             if mass_fixed and _modules_are_fixed(self.phys_model.lens_light):
                 matrix, _ = self.sim_obj.design_matrix(
                     source_bbox=bbox, _source_stencil=source_stencil,
@@ -333,14 +333,9 @@ class PixelizedImageProbModel(ck.Module):
             return None
         return self._prepared.regularization
 
-    def _project_reference(self, stencil) -> Array:
+    def _project_reference(self, stencil, bbox) -> Array:
         weights, indices, _ = stencil
-        weights, indices = self.sim_obj.psf_response.fit_stencil(weights, indices)
-        return project_adapt_image(
-            self._adapt_brightness, weights, indices,
-            self.sim_obj.n_source_pixels, self.sim_obj.nsub,
-            interpolation=getattr(self.source_model, "interpolation", "bilinear"),
-        )
+        return project_adapt_image(self.sim_obj, self._adapt_brightness, bbox, weights, indices)
 
     def _get_reg_scale(self, source_bbox=None, source_stencil=None) -> Array | None:
         """Compute the scale from fixed brightness or this proposal's stencil."""
@@ -351,7 +346,7 @@ class PixelizedImageProbModel(ck.Module):
             if projected_brightness is None or not self._bbox_matches_cached(source_bbox):
                 if source_stencil is None:
                     source_stencil = self.sim_obj.source_stencil(source_bbox)
-                projected_brightness = self._project_reference(source_stencil)
+                projected_brightness = self._project_reference(source_stencil, source_bbox)
         return adaptive_reg_scale(
             projected_brightness,
             self.source_model.adaptive_reg_rho,

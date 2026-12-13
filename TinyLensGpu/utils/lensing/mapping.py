@@ -273,14 +273,14 @@ class UniformSourceGrid(NamedTuple):
         x, y = jnp.broadcast_arrays(self.x_axis[..., None, :], self.y_axis[..., :, None])
         return jnp.stack((x, y), axis=-1).reshape(*x.shape[:-2], -1, 2)
 
-    def stencil(self, beta_x, beta_y, *, interpolation="bilinear"):
+    def stencil(self, beta_x, beta_y, *, interpolation="bilinear", n=None):
         """Return weights, node indices and geometric support for one grid's rays."""
         rays = jnp.stack(
             (jnp.ravel(jnp.asarray(beta_x)), jnp.ravel(jnp.asarray(beta_y))), axis=1
         )
         return lens_mapping_operator_from(
             rays, self.x_axis[0], self.x_axis[-1], self.y_axis[0], self.y_axis[-1],
-            self.x_axis.size, interpolation=interpolation,
+            self.x_axis.size if n is None else n, interpolation=interpolation,
         )
 
 
