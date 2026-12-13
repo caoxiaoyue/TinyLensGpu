@@ -1,6 +1,7 @@
 r"""Regularization builders and helpers for pixelized source inversion.
 
-Provides the unit-spacing symmetric-boundary finite-difference base precision
+Provides derivative weighting by geometric mean row strengths, the unit-spacing
+symmetric-boundary finite-difference base precision
 :math:`Q_{0,\mathrm{sym}}` and diagonal amplitude-factor congruence
 :math:`R = D\, Q_{0,\mathrm{sym}}\, D` across dense, matrix-free, block, band,
 and square-root factor APIs, plus normalized source-template envelope maps
@@ -17,11 +18,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from TinyLensGpu.utils.inversion._derivative_weighting import derivative_strengths
 from TinyLensGpu.utils.inversion._reg_stencils import (
     difference_rows_2d,
     make_1d_reg_factor_f64,
+    precision_block,
     reg_diag_2d,
     reg_matvec_2d,
+    weighted_precision_bands,
 )
 
 VALID_REGULARIZATION_TYPES: frozenset[str] = frozenset({
@@ -195,7 +199,7 @@ def _resolve_dtype(scale: "jax.Array | None", dtype) -> jnp.dtype:
 
 
 class FiniteDifferenceRegularization:
-    """Build unit-spacing symmetric-boundary finite-difference congruence regularizers.
+    """Build unit-spacing finite-difference priors with symmetric anchors.
 
     Parameters
     ----------
@@ -204,6 +208,11 @@ class FiniteDifferenceRegularization:
     regularization_type : str
         Regularization family: ``"zero-order"``, ``"first-order"``, or
         ``"second-order"``.
+    adaptive_reg_weighting : str
+        ``"node"`` (historical default) differences the scaled brightness.
+        ``"derivative"`` weights each squared physical difference or anchor
+        by the geometric mean of participating squared scale factors.
+        Both modes coincide for zero order or omitted scale.
     """
 
     _VALID_TYPES = VALID_REGULARIZATION_TYPES
@@ -212,7 +221,12 @@ class FiniteDifferenceRegularization:
         self,
         n: int,
         regularization_type: str,
+        *,
+        adaptive_reg_weighting: str = "node",
     ) -> None:
+        if adaptive_reg_weighting not in ("node", "derivative"):
+            raise ValueError(f"Unsupported adaptive_reg_weighting: {adaptive_reg_weighting!r}.")
+        self.adaptive_reg_weighting = adaptive_reg_weighting
         self.n = int(n)
         if self.n < 2:
             raise ValueError("n must be at least 2.")
@@ -291,10 +305,25 @@ class FiniteDifferenceRegularization:
             return None
         return scale.reshape(self.n, self.n)
 
+    def _weights_derivatives(self, scale):
+        return (
+            scale is not None
+            and self.adaptive_reg_weighting == "derivative"
+            and self.regularization_type != "zero-order"
+        )
+
+    def _row_strengths(self, scale, dtype):
+        return derivative_strengths(
+            self._scale_to_2d(scale).astype(dtype), self.regularization_type,
+        )
+
+    def _derivative_bands(self, scale, dtype):
+        return weighted_precision_bands(self._l1d_f64, self._row_strengths(scale, dtype))
+
     def matrix(
         self, *, scale: "jax.Array | None" = None, dtype=None,
     ) -> "jax.Array":
-        """Return the unit-spacing precision matrix ``D * Q0_sym * D``."""
+        """Return the unit-spacing precision in physical brightness coordinates."""
         scale = self._check_scale(scale)
         dtype = _resolve_dtype(scale, dtype)
         if self.regularization_type == "zero-order":
@@ -303,6 +332,11 @@ class FiniteDifferenceRegularization:
             d = scale.astype(dtype)
             return jnp.diag(d * d)
 
+        if self._weights_derivatives(scale):
+            d = scale.astype(dtype)
+            return jax.vmap(lambda s: self.matvec_free(s, scale=d))(
+                jnp.eye(self.n_pixels, dtype=dtype)
+            )
         q0 = jnp.asarray(self._unit_q0_np(), dtype=dtype)
         if scale is not None:
             d = scale.astype(dtype)
@@ -317,9 +351,18 @@ class FiniteDifferenceRegularization:
         self, s: "jax.Array",
         *, scale: "jax.Array | None" = None,
     ) -> "jax.Array":
-        """Matrix-free ``R @ s`` with ``R = D * Q0_sym * D``."""
+        """Apply the physical precision without assembling a dense matrix."""
         scale = self._check_scale(scale)
         scale_2d = self._scale_to_2d(scale)
+        if self._weights_derivatives(scale):
+            values = s.reshape(self.n, self.n).astype(jnp.result_type(s, scale, jnp.float32))
+            weights = self._row_strengths(scale, values.dtype)
+
+            def factor(u):
+                return difference_rows_2d(u, self.regularization_type)
+
+            weighted = tuple(w * row for w, row in zip(weights, factor(values)))
+            return jax.linear_transpose(factor, values)(weighted)[0].ravel()
         return reg_matvec_2d(
             s.reshape(self.n, self.n),
             self.regularization_type,
@@ -329,7 +372,7 @@ class FiniteDifferenceRegularization:
     def quadratic_form_free(
         self, s: "jax.Array", *, scale: "jax.Array | None" = None,
     ) -> "jax.Array":
-        """Return sᵀ D Q₀ D s before global strength and the Gaussian half factor."""
+        """Return sᵀ R s before global strength and the Gaussian half factor."""
         return jnp.dot(s.ravel(), self.matvec_free(s, scale=scale))
 
     def apply_factor_free(self, columns: "jax.Array", reg_data: RegData) -> "jax.Array":
@@ -340,7 +383,7 @@ class FiniteDifferenceRegularization:
             *((scale,) if scale is not None else ()),
         )
         cols = columns.astype(dtype)
-        if scale is not None:
+        if scale is not None and not self._weights_derivatives(scale):
             cols = scale[:, None].astype(dtype) * cols
         if self.regularization_type == "zero-order":
             return cols
@@ -348,11 +391,21 @@ class FiniteDifferenceRegularization:
         values = cols.reshape(self.n, self.n, -1)
         k = columns.shape[1]
         rows = difference_rows_2d(values, self.regularization_type)
+        if self._weights_derivatives(scale):
+            weights = self._row_strengths(scale, dtype)
+            rows = tuple(jnp.sqrt(w)[..., None] * row for w, row in zip(weights, rows))
         return jnp.concatenate([row.reshape(-1, k) for row in rows], axis=0)
 
     def block_matrices(self, *, scale=None, block_size=10, dtype=None):
         """Return regularization principal blocks without forming the full R."""
         scale = self._check_scale(scale)
+
+        if self._weights_derivatives(scale):
+            diagonal, bands = self._derivative_bands(scale, _resolve_dtype(scale, dtype))
+            return map_source_blocks(
+                self.n, block_size,
+                lambda x, xe, y, ye, pixels: precision_block(diagonal, bands, pixels),
+            )[0]
 
         def build(x, xe, y, ye, _):
             if self.n % block_size == 0:
@@ -407,6 +460,8 @@ class FiniteDifferenceRegularization:
             if scale is not None:
                 logdet_r = logdet_r + 2.0 * jnp.sum(jnp.log(scale.astype(resolved_dtype)))
             return logdet_r
+        if exact and self._weights_derivatives(scale):
+            return jnp.linalg.slogdet(self.matrix(scale=scale, dtype=resolved_dtype))[1]
         if exact:
             logdet_r = jnp.asarray(self._unit_logdet(), dtype=resolved_dtype)
             if scale is not None:
@@ -418,11 +473,11 @@ class FiniteDifferenceRegularization:
         self,
         *, scale: "jax.Array | None" = None, dtype=None,
     ) -> "jax.Array":
-        """Materialise the dense ``(N_s, N_s)`` congruence regularisation matrix."""
+        """Materialise the dense ``(N_s, N_s)`` regularisation matrix."""
         return self.matrix(scale=scale, dtype=dtype)
 
     # ------------------------------------------------------------------
-    # Block-diagonal R  (Kronecker-sliced from 1D T = L^T L)
+    # Block-diagonal R
     # ------------------------------------------------------------------
 
     def block_diag_R(
@@ -438,6 +493,9 @@ class FiniteDifferenceRegularization:
         scale_2d = self._scale_to_2d(scale)
         nx = x_end - x_start
         ny = y_end - y_start
+        if self._weights_derivatives(scale):
+            pixels = (y_start + jnp.arange(ny)[:, None]) * self.n + x_start + jnp.arange(nx)
+            return precision_block(*self._derivative_bands(scale, resolved_dtype), pixels.ravel())
 
         if self.regularization_type == "zero-order":
             if scale_2d is None:
@@ -465,6 +523,10 @@ class FiniteDifferenceRegularization:
         scale = self._check_scale(scale)
         resolved_dtype = _resolve_dtype(scale, dtype)
         scale_2d = self._scale_to_2d(scale)
+        if self._weights_derivatives(scale):
+            axis = jnp.arange(block_size)
+            pixels = (y_start + axis[:, None]) * self.n + x_start + axis
+            return precision_block(*self._derivative_bands(scale, resolved_dtype), pixels.ravel())
 
         if self.regularization_type == "zero-order":
             if scale_2d is None:
@@ -494,6 +556,8 @@ class FiniteDifferenceRegularization:
         scale = self._check_scale(scale)
         resolved_dtype = _resolve_dtype(scale, dtype)
         scale_2d = self._scale_to_2d(scale)
+        if self._weights_derivatives(scale):
+            return self._derivative_bands(scale, resolved_dtype)[0]
         return reg_diag_2d(
             self.n, self.regularization_type, scale_2d, dtype=resolved_dtype,
         ).ravel()
@@ -510,6 +574,10 @@ class FiniteDifferenceRegularization:
         scale_2d = self._scale_to_2d(reg_data.scale)
         factor = jnp.asarray(strength)
         dtype = factor.dtype
+        if self._weights_derivatives(reg_data.scale):
+            dtype = jnp.result_type(factor, reg_data.scale, jnp.float32)
+            _, bands = self._derivative_bands(reg_data.scale, dtype)
+            return tuple((offset, factor * band) for offset, band in bands)
         t1 = jnp.asarray(np.diag(self._t1d_f64, k=1), dtype=dtype)
         x1_mat = jnp.broadcast_to(t1[None, :], (n, n - 1))
         y1_mat = jnp.broadcast_to(t1[:, None], (n - 1, n))
