@@ -64,6 +64,8 @@ from ._evidence_floor import (
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
 from ._inversion_score import penalize_invalid_evidence
 from ._overlap_logdet import OverlapLogdet
+from ._source_slq import SourceLogdets, source_slq
+from ._slq_exact_small import EXACT_SMALL_GRID_MAX_N
 from ._slq_logdet import ProbingSLQLogdet
 from ._pixelized_regularization import (
     require_historical_prior,
@@ -172,6 +174,7 @@ class _EvaluationDetails(NamedTuple):
     schur_solved: Array | None
     bbox: tuple | None = None
     overlap_overflow: Array | None = None
+    source_logdets: SourceLogdets | None = None
 
 
 class PixelizedImageProbModelOperator(ck.Module):
@@ -228,7 +231,8 @@ class PixelizedImageProbModelOperator(ck.Module):
         PCG, flat adaptive projected Nesterov, and optional active-set polishing.
     evidence_logdet : {"slq", "overlap", "block"}, optional
         Log-determinant estimator for Bayesian evidence. The default ``"slq"``
-        uses matched-pivot Parallel Cyclic Reduction for first-order
+        for historical pixel/node block and GMG fits uses matched-pivot
+        Parallel Cyclic Reduction for first-order
         regularization, and row-paired Cholesky Parallel Cyclic Reduction with
         an a-posteriori conditioning guard (paired with exact uniform or
         square-root Block-QR prior determinant) for second-order regularization,
@@ -255,10 +259,12 @@ class PixelizedImageProbModelOperator(ck.Module):
         Source tile width for Overlap (default: 10), independent of
         the solver preconditioner block size.
     preconditioner_type : {"gmg", "block", "jacobi"}, optional
-        Select "jacobi" for source-only PCG reconstruction with any prior.
-        It uses the exact scaled curvature diagonal and excludes evidence.
-        GMG and block also support source-only PCG reconstruction with
-        metric energy or derivative weighting via ``reconstruct``.
+        Source-only PCG supports SLQ with all three preconditioners.
+        For Jacobi, metric energy or derivative weighting, SLQ whitens data
+        using the proposal's diagonal or cyclic reduction prior factor.
+        Second-order float32 uses paired SLQ on diagonally equilibrated prior
+        and posterior actions. Grids with n <= 6 use all sublattices and n²
+        steps for either approach.
         Source preconditioner for PCG, PNPG, and Schur-APG. The default
         ``"gmg"`` builds a Galerkin Geometric Multigrid V-cycle preconditioner
         with Cauchy-Schwarz lumped data bounds on larger grids, and
@@ -491,7 +497,11 @@ class PixelizedImageProbModelOperator(ck.Module):
         self._needs_blocks = not self._use_jacobi and (
             not self._use_gmg or (not self._bind_prior and evidence_logdet == "block")
         )
-        self._needs_lumped_diag = self._use_gmg or (not self._bind_prior and evidence_logdet == "slq")
+        self._use_zero_slq = self.reg_type == "zero-order" and source_n > EXACT_SMALL_GRID_MAX_N
+        use_factored_slq = evidence_logdet == "slq" and (
+            not self._bind_prior or self._use_zero_slq
+        )
+        self._needs_lumped_diag = self._use_gmg or use_factored_slq
 
         # PCG settings
         self.pcg_max_iter = 400
@@ -598,7 +608,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     fixed_geometry=fixed_geometry,
                     initial_bbox=bbox,
                 )
-            elif not self._bind_prior and evidence_logdet == "slq":
+            elif use_factored_slq:
                 self._slq_logdet = ProbingSLQLogdet(
                     self.sim_obj, self.reg_builder, self.noise_1d,
                     probing_stride=self.slq_probing_stride,
@@ -1261,6 +1271,29 @@ class PixelizedImageProbModelOperator(ck.Module):
         )
         return reg_data, reg_blocks
 
+    def _source_slq_terms(self, operator, op_data, bbox, d_lfull, diagonal=None):
+        data = operator.data
+        reg = data.regularization
+        if self._use_zero_slq:
+            # The existing diagonal GK and bounded-support routines accept
+            # physical amplitude scales. Include each cell's area in d².
+            physical = RegData(scale=jnp.sqrt(reg.prior_diagonal()))
+            ratio = self._slq_logdet(
+                operator, op_data, bbox, physical, data.lambda_reg, d_lfull,
+                log_lambda=self.source_model.log_lambda_reg.value,
+            )
+            prior = jnp.sum(jnp.log(data.lambda_reg * reg.prior_diagonal(z_space=True)))
+            return SourceLogdets(prior, prior + ratio, ratio)
+
+        if diagonal is None and self.reg_type == "second-order" and (
+            reg.scaled_bands.diagonal.dtype == jnp.float32
+        ):
+            diagonal = self._source_diagonal(op_data, reg, data.lambda_reg, True)
+        return source_slq(
+            operator, diagonal, self.sim_obj, stride=self.slq_probing_stride,
+            steps=self.slq_lanczos_steps, seed=self.slq_seed,
+        )
+
     def _regularization_logdet(self, scale, blocks, bbox=None):
         if self.reg_type == "zero-order":
             return self.reg_builder.logdet_free(
@@ -1359,10 +1392,10 @@ class PixelizedImageProbModelOperator(ck.Module):
         return_details: bool = False, evidence_floor: Array | float | None = None,
     ) -> InversionResult | tuple[InversionResult, _EvaluationDetails]:
         """Prepare, solve and reconstruct once; optionally compute evidence."""
-        if self._use_jacobi and compute_evidence:
-            raise ValueError("Jacobi supports reconstruction only. Use reconstruct() without evidence.")
-        if compute_evidence and self._bind_prior:
-            require_historical_prior(self.source_model)
+        if compute_evidence and self._bind_prior and (
+            self.evidence_logdet != "slq" or evidence_floor is not None
+        ):
+            raise ValueError("Bound source priors require SLQ without an evidence floor.")
         log_lambda = jnp.asarray(self.source_model.log_lambda_reg.value)
         lambda_reg = jnp.exp(log_lambda)
         bbox, op_data, source_rhs, data_blocks, d_lfull, d_diag = self._mapping_terms()
@@ -1467,7 +1500,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     reg_blocks,
                 )
             )
-            if self.has_lens_light or (compute_evidence and self._slq_logdet is not None):
+            if self.has_lens_light or (compute_evidence and self.evidence_logdet == "slq"):
                 source_operator = self.sim_obj.build_source_curvature_operator(
                     self.noise_1d,
                     *bbox,
@@ -1524,6 +1557,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 converged=primary_converged,
                 failed=solver_info.failed | ~scale_valid,
             )
+        source_logdets = None
         log_evidence = evidence_valid = schur_solved = overlap_overflow = None
         if compute_evidence:
             if evidence_floor is None:
@@ -1587,6 +1621,12 @@ class PixelizedImageProbModelOperator(ck.Module):
                         )
                         ratio = ratio + schur_logdet
                     log_evidence = log_evidence - 0.5 * ratio
+                elif reg_data.scaled_bands is not None:
+                    source_logdets = self._source_slq_terms(
+                        source_operator, op_data, bbox, d_lfull,
+                        source_preconditioner.diagonal if self._use_jacobi else None,
+                    )
+                    log_evidence = log_evidence - 0.5 * source_logdets.ratio
                 else:
                     prior_dtype = jnp.result_type(d_lfull, lambda_reg, bbox[0])
                     ratio = self._slq_logdet(
@@ -1649,7 +1689,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             return result
         return result, _EvaluationDetails(
             block_chols, reg_blocks, lambda_reg, model_source, model_lens,
-            scale, evidence_valid, schur_solved, bbox, overlap_overflow,
+            scale, evidence_valid, schur_solved, bbox, overlap_overflow, source_logdets,
         )
 
     def _log_evidence(self) -> Array:
@@ -1707,8 +1747,18 @@ class PixelizedImageProbModelOperator(ck.Module):
             schur_solved=details.schur_solved,
             overlap_overflow=details.overlap_overflow,
         )
+        if details.source_logdets is not None:
+            diagnostics = replace(
+                diagnostics,
+                scaled_prior_logdet=float(details.source_logdets.prior),
+                scaled_curvature_logdet=float(details.source_logdets.curvature),
+            )
         if include_effective_dof:
-            if self.has_lens_light:
+            if self._bind_prior and details.block_chols is None:
+                diagnostics = replace(
+                    diagnostics, effective_dof_reason="No source block factors available."
+                )
+            elif self.has_lens_light:
                 diagnostics = replace(
                     diagnostics,
                     effective_dof_method="operator_joint_unsupported",

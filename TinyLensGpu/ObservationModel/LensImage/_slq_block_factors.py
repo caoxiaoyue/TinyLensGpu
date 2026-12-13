@@ -146,11 +146,6 @@ def build_block_tridiag_2nd_order(
         if n > 1
         else jnp.asarray(lam, dtype=dtype)
     )
-    pad = n % 2
-    n_pad = n + pad
-    n_pairs = n_pad // 2
-    m = 2 * n
-
     L_sym = make_1d_reg_factor_f64(n, "second-order")
     T_sym = 0.5 * (L_sym.T @ L_sym + (L_sym.T @ L_sym).T)
     T_j = lam_sf * jnp.asarray(T_sym, dtype=dtype)
@@ -166,6 +161,17 @@ def build_block_tridiag_2nd_order(
     H = jnp.broadcast_to(T_j[None, :, :], (n, n, n))
     H = H.at[:, ixd, ixd].add(d_2d + v0)
 
+    return pair_second_order_rows(H, v1, v2)
+
+
+def pair_second_order_rows(H, v1, v2):
+    """Pack row blocks and both vertical bands for cyclic reduction."""
+    n = H.shape[0]
+    dtype = H.dtype
+    pad = n % 2
+    n_pairs = (n + pad) // 2
+    m = 2 * n
+    ixd = jnp.arange(n)
     if pad:
         H = jnp.concatenate([H, jnp.eye(n, dtype=dtype)[None, :, :]], axis=0)
         v1 = jnp.concatenate([v1, jnp.zeros((1, n), dtype=dtype)], axis=0)
