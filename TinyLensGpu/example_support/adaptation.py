@@ -2,42 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-
 import numpy as np
+
+from TinyLensGpu.utils.provenance import array_fingerprint, artifact_fingerprint, _json_value
 
 from .source import (
     normalize_source_bbox,
     resolve_source_interpolation,
     source_interpolation_metadata,
 )
-
-
-def array_fingerprint(value):
-    """Identify an array by its dtype, shape and contents."""
-    array = np.asarray(value)
-    digest = hashlib.sha256(f"{array.dtype.str}:{array.shape}:".encode())
-    digest.update(memoryview(np.ascontiguousarray(array)).cast("B"))
-    return digest.hexdigest()
-
-
-def _json_value(value):
-    if isinstance(value, dict):
-        return {key: _json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
-    if isinstance(value, np.generic):
-        return value.item()
-    if hasattr(value, "dtype") and hasattr(value, "shape"):
-        return {"array_sha256": array_fingerprint(value)}
-    return value
-
-
-def artifact_fingerprint(value):
-    """Identify a stage product or structured settings record."""
-    encoded = json.dumps(_json_value(value), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def pixelized_observation_provenance(likelihood):
@@ -134,6 +107,8 @@ def record_source_reference(likelihood, package, result, diagnostics, theta, par
 
 
 def _source_reconstruction_record(likelihood, package, theta, param_names, source_dtype):
+    from TinyLensGpu.ObservationModel.LensImage.source_record import source_stage_metadata
+
     intensities = package.get("lens_light_intensities")
     evidence = getattr(likelihood, "evidence_logdet", "exact")
     slq_settings = (
@@ -155,7 +130,12 @@ def _source_reconstruction_record(likelihood, package, theta, param_names, sourc
             if getattr(likelihood, "_fixed_source_bbox", None) is not None
             else ("subpixel" if int(likelihood.sim_obj.sim_config.nsub) > 1 else "native")
         ),
-        "producer_regularization_units": "pixel",
+        "source_record": package.get("source_record"),
+        "producer_source": source_stage_metadata(likelihood) if "source_record" in package else None,
+        "producer_regularization_units": (
+            package["source_record"]["source"]["regularization_geometry"]
+            if "source_record" in package else None
+        ),
         "producer_evidence_logdet": evidence,
         "producer_evidence_block_size": getattr(likelihood, "evidence_block_size", None),
         "producer_evidence_slq": slq_settings,
@@ -180,13 +160,17 @@ def source_reconstruction_provenance(likelihood, package, medians, param_names, 
 def _validate_reference(package, expected_n, source_interpolation=None):
     from .source import validate_source_package
 
+    record = package.get("reference_provenance")
+    if not isinstance(record, dict) or record.get("version") != 1:
+        raise ValueError("Source package is missing verifiable reference provenance.")
+    if not record.get("source_record"):
+        raise ValueError("Missing source record. Regenerate the producer stage.")
     validate_source_package(
         package, expected_n=expected_n, rho=0.0, check_axes=True,
         require_regularization=False, source_interpolation=source_interpolation,
     )
-    record = package.get("reference_provenance")
-    if not isinstance(record, dict) or record.get("version") != 1:
-        raise ValueError("Source package is missing verifiable reference provenance.")
+    if record.get("producer_regularization_units") != record["source_record"]["source"]["regularization_geometry"]:
+        raise ValueError("Source reference has incompatible regularization units.")
     if record.get("producer_evidence_logdet") not in ("block", "overlap", "slq", "exact"):
         raise ValueError("Source package lacks a recognized producer evidence method.")
     if record["grid"] != _grid_provenance(package):
@@ -212,7 +196,7 @@ def adapt_image_kwargs(
     By default (``use_reference_bbox=False``) only ``{"adapt_image": arc}`` is
     returned so downstream stages retain inferred dynamic source grids. Pass
     ``use_reference_bbox=True`` explicitly only when a stage intentionally locks
-    the source coordinate frame to the producer's bbox. The package must still
+    the source coordinate frame to the producer's bbox or full MixCDF map. The package must still
     match ``expected_n`` and any supplied ``source_interpolation``.
     """
     record = _validate_reference(package, expected_n, source_interpolation)
@@ -221,6 +205,9 @@ def adapt_image_kwargs(
         raise ValueError("adapt_image differs from its reference provenance.")
     if not use_reference_bbox:
         return {"adapt_image": arc}
+    fitted = record["source_record"]
+    if fitted["source"]["source_grid_type"] == "mixture_cdf":
+        return {"adapt_image": arc, "fixed_source_grid": fitted["grid"]}
     bbox_dtype = record.get("source_bbox_dtype", record["source_dtype"])
     bbox = np.asarray(record["grid"]["source_bbox"], dtype=np.dtype(bbox_dtype))
     return {"adapt_image": arc, "fixed_source_bbox": tuple(bbox)}
@@ -348,7 +335,11 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         }
 
     record = {
-        "version": 1,
+        "version": 2,
+        "source": source.source_settings,
+        "update": "fixed" if fixed_bbox is not None else "dynamic",
+        "fixed_source_grid": config.fixed_source_grid,
+        "adapt_image": config.adapt_image,
         "observation": pixelized_observation_provenance(likelihood),
         "grid": grid,
         "regularization_type": source.regularization_type,
@@ -368,7 +359,7 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         ),
         "block_size": getattr(likelihood, "block_size", None),
         "solver": solver,
-        "lens_light_regularization": getattr(likelihood, "lens_light_regularization", None),
+        "lens_light_regularization": getattr(likelihood, "lens_light_regularization", getattr(likelihood, "eps_reg", None)),
         "position_likelihood": position,
         "precision": {
             "enable_x64": jax.config.jax_enable_x64,
@@ -380,7 +371,7 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         "fixed_strengths": fixed_strengths,
         "sampling": sampling,
         "upstream": dict(upstream or {}),
-        "regularization_units": "pixel",
+        "regularization_units": source.regularization_geometry,
     }
     if evidence == "slq" and source.regularization_type == "second-order" and source.n > 6:
         record["evidence_slq"]["factorization"] = "cyclic_reduction_qr_fallback"
@@ -417,10 +408,11 @@ def recover_source_reference(likelihood, package, medians, param_names, *, histo
             raise ValueError(
                 "Source reference uses a different seed sampling rule. Refit the producer stage."
             )
-    if record.get("producer_regularization_units") != "pixel":
-        raise ValueError(
-            "Source reference uses non-pixel regularization units. Refit the producer stage."
-        )
+
+    from TinyLensGpu.ObservationModel.LensImage.source_record import source_stage_metadata
+
+    if record.get("producer_source") != source_stage_metadata(likelihood):
+        raise ValueError("Source reference has different source model settings.")
 
     if package.get("adapt_image") is not None:
         adapt_image_kwargs(package, expected_n=n, source_interpolation=interpolation)

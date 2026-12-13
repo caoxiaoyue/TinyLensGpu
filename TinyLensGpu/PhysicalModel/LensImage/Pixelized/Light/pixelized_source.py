@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from numbers import Integral
 
 import caskade as ck
@@ -218,6 +219,15 @@ class PixelizedSourceModel(ck.Module):
             self, "_interpolation", validate_source_interpolation(interpolation)
         )
 
+        for role, parameter in (("log_lambda_reg", log_lambda_reg),
+                                ("adaptive_reg_rho", adaptive_reg_rho)):
+            origin = getattr(parameter, "source_convention", None)
+            if origin is not None and origin != (role, self.source_settings):
+                raise ValueError(
+                    "Transferred strength has a different source convention. "
+                    "Specify a new strength or prior for the changed model."
+                )
+
         if strength_prior not in ("historical", "calibrated"):
             raise ValueError("strength_prior must be historical or calibrated")
         if isinstance(log_lambda_reg, ParamU):
@@ -234,6 +244,21 @@ class PixelizedSourceModel(ck.Module):
         self.adaptive_reg_rho = (
             adaptive_reg_rho if isinstance(adaptive_reg_rho, ParamU)
             else float(adaptive_reg_rho)
+        )
+
+    @property
+    def source_settings(self) -> dict:
+        """Resolved placement and prior choices, independent of sampled strengths."""
+        config = self.mixture_cdf_config
+        return dict(
+            n=self.n, source_grid_type=self.source_grid_type,
+            mixture_cdf_config=None if config is None else asdict(config),
+            interpolation=self.interpolation,
+            regularization_geometry=self.regularization_geometry,
+            regularization_type=self.regularization_type,
+            adaptive_reg_weighting=self.adaptive_reg_weighting,
+            adaptive_reg_envelope=self.adaptive_reg_envelope,
+            adaptive_reg_projection_n=self.adaptive_reg_projection_n,
         )
 
     @property

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
@@ -113,6 +114,7 @@ class StagePosterior:
         log_z: Optional[float] = None,
         factor_std: float = 5.0,
         likelihood=None,
+        source_metadata=None,
     ) -> None:
         samples = np.asarray(samples, dtype=np.float64)
         weights = np.asarray(weights, dtype=np.float64)
@@ -152,6 +154,12 @@ class StagePosterior:
         self.log_z = None if log_z is None else float(log_z)
         self.factor_std = float(factor_std)
         self.likelihood = likelihood
+        self.source_metadata = deepcopy(source_metadata)
+        source = getattr(likelihood, "source_model", None)
+        if getattr(source, "is_pixelized_source", False):
+            from TinyLensGpu.ObservationModel.LensImage.source_record import source_stage_metadata
+
+            self.source_metadata = source_stage_metadata(likelihood)
         self._name_to_col = {name: i for i, name in enumerate(self.param_names)}
 
     @classmethod
@@ -181,6 +189,7 @@ class StagePosterior:
         weights: np.ndarray,
         *,
         param_names: Optional[Sequence[str]] = None,
+        source_metadata=None,
         prior_specs: Optional[Sequence[PriorSpec | dict]] = None,
         log_z: Optional[float] = None,
         factor_std: float = 5.0,
@@ -190,6 +199,7 @@ class StagePosterior:
             samples,
             weights,
             param_names=param_names,
+            source_metadata=source_metadata,
             prior_specs=prior_specs,
             log_z=log_z,
             factor_std=factor_std,
@@ -198,6 +208,8 @@ class StagePosterior:
     def schema(self) -> dict:
         """Return lightweight schema metadata suitable for cache payloads."""
         payload = {"param_names": list(self.param_names)}
+        if self.source_metadata is not None:
+            payload["source_metadata"] = deepcopy(self.source_metadata)
         if self.prior_specs is not None:
             payload["prior_specs"] = [
                 {
@@ -268,11 +280,24 @@ class StagePosterior:
             )
         return med, max(sigma_I, sigma_II)
 
+    def _bind_strength(self, name, parameter):
+        metadata = self.source_metadata
+        role = (metadata or {}).get("roles", {}).get(name)
+        if role is not None:
+            if metadata.get("version") != 1 or not metadata.get("settings"):
+                raise ValueError("Incomplete source metadata for strength transfer.")
+            parameter.source_convention = (role, deepcopy(metadata["settings"]))
+            if parameter.dynamic and parameter.limits is None:
+                parameter.limits = deepcopy(metadata["strengths"][role]["limits"])
+        elif name in ("log_lambda_reg", "adaptive_reg_rho"):
+            raise ValueError("Missing source metadata for strength transfer. Refit the stage.")
+        return parameter
+
     def fixed(self, name: str, *, target: Optional[str] = None) -> ParamU:
         """Return a static ``ParamU`` fixed at the posterior median."""
         param = ParamU(target or name, self.median(name))
         param.to_static()
-        return param
+        return self._bind_strength(name, param)
 
     def gaussian(
         self,
@@ -283,7 +308,7 @@ class StagePosterior:
         target: Optional[str] = None,
         limits: Optional[Sequence[float]] = None,
     ) -> ParamU:
-        """Return a dynamic Gaussian-prior ``ParamU`` inherited from posterior."""
+        """Inherit a Gaussian prior, retaining recorded strength limits unless overridden."""
         med, sigma = self.conservative_sigma(name, model=model, attr=attr)
         param = ParamU(
             target or name,
@@ -293,4 +318,4 @@ class StagePosterior:
             limits=list(limits) if limits is not None else None,
         )
         param.to_dynamic()
-        return param
+        return self._bind_strength(name, param)

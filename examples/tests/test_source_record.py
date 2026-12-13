@@ -1,0 +1,148 @@
+"""Stage transfers and cache identity for adaptive source packages."""
+
+import numpy as np
+import pytest
+
+from TinyLensGpu.ObservationModel import PixelizedImageProbModel
+from TinyLensGpu.PhysicalModel import PixelizedSourceModel, PhysicalModel, Shear
+from TinyLensGpu.example_support import (
+    adapt_image_kwargs,
+    export_source_package,
+    pixelized_objective_provenance,
+    recover_source_reference,
+)
+from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig
+
+
+def fit(*, fraction=0.8, reference=1.0, **settings):
+    image = np.arange(36).reshape(6, 6) / 36
+    source = PixelizedSourceModel(
+        4,
+        **{
+            "source_grid_type": "mixture_cdf",
+            "mixture_cdf_config": MixtureCDFConfig(mixing_fraction=fraction),
+            "regularization_geometry": "metric_energy",
+            "regularization_type": "first-order",
+            "adaptive_reg_weighting": "derivative",
+            "log_lambda_reg": 0.5,
+            **settings,
+        }
+    )
+    source.log_lambda_reg.to_dynamic()
+    return PixelizedImageProbModel(
+        image,
+        np.full_like(image, 0.1),
+        np.ones((1, 1)),
+        0.2,
+        PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[source]),
+        adapt_image=image**2 * reference,
+    )
+
+
+def test_export_and_freeze_physical_maps():
+    model = fit()
+    point = {"log_lambda_reg": 0.3}
+    package = export_source_package(
+        model, point, list(point), n=4, record_adapt_image=True
+    )
+    assert not np.allclose(
+        np.diff(package["source_x_axis"]), np.diff(package["source_x_axis"])[0]
+    )
+    assert (
+        package["reference_provenance"]["producer_regularization_units"]
+        == "metric_energy"
+    )
+    assert recover_source_reference(model, package, point, list(point)) is package
+    kwargs = adapt_image_kwargs(package, expected_n=4, use_reference_bbox=True)
+    np.testing.assert_allclose(
+        kwargs["fixed_source_grid"].x_axis, package["source_x_axis"]
+    )
+    assert "fixed_source_bbox" not in kwargs
+    with pytest.raises(ValueError, match="source record"):
+        package["reference_provenance"].pop("source_record")
+        adapt_image_kwargs(package, expected_n=4)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"fraction": 0.3},
+        {"reference": 0.5},
+        {"adaptive_reg_projection_n": 3},
+        {"regularization_geometry": "pixel"},
+        {"adaptive_reg_weighting": "node"},
+        {"strength_prior": "calibrated"},
+    ],
+)
+def test_checkpoint_changes_with_source_objective(change):
+    from TinyLensGpu.example_support.pixelized_stage_cache import (
+        matching_pixelized_checkpoint,
+    )
+
+    objective = pixelized_objective_provenance(fit())
+    cached = {"extra": {"objective": objective}}
+    assert (
+        matching_pixelized_checkpoint(
+            cached, pixelized_objective_provenance(fit()), "s"
+        )
+        is cached
+    )
+    changed = pixelized_objective_provenance(fit(**change))
+    assert matching_pixelized_checkpoint(cached, changed, "s") is None
+
+
+def test_recovery_rejects_changed_input_arc_even_with_same_bounds():
+    point = {"log_lambda_reg": 0.3}
+    package = export_source_package(
+        fit(), point, list(point), n=4, record_adapt_image=True
+    )
+    with pytest.raises(ValueError, match="source model"):
+        recover_source_reference(fit(reference=0.7), package, point, list(point))
+
+
+@pytest.mark.parametrize("include_schema", [True, False])
+def test_saved_posterior_transfers_strength_to_operator(tmp_path, include_schema):
+    from TinyLensGpu.Inference import StagePosterior
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
+    )
+    from TinyLensGpu.example_support import (
+        StageStorageConfig,
+        save_stage,
+        load_stage,
+        stage_from_payload,
+    )
+
+    model = fit()
+    stage = StagePosterior.from_likelihood(model, np.array([[0.3]]), np.ones(1))
+    config = StageStorageConfig(tmp_path, include_schema)
+    save_stage(
+        config,
+        "adaptive",
+        stage.samples,
+        stage.weights,
+        stage.param_names,
+        0.0,
+        stage=stage,
+    )
+    restored = stage_from_payload(load_stage(config, "adaptive"))
+    strength = restored.fixed("log_lambda_reg")
+    source = PixelizedSourceModel(
+        4,
+        log_lambda_reg=strength,
+        regularization_geometry="metric_energy",
+        regularization_type="first-order",
+        adaptive_reg_weighting="derivative",
+        source_grid_type="mixture_cdf",
+        mixture_cdf_config=MixtureCDFConfig(mixing_fraction=0.8),
+    )
+    replay = PixelizedImageProbModelOperator(
+        model.image_data,
+        model.noise_map,
+        np.ones((1, 1)),
+        0.2,
+        PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[source]),
+        adapt_image=model.image_data**2,
+    )
+    _, diagnostics = replay.evaluate_with_diagnostics()
+    assert diagnostics.lambda_reg == pytest.approx(np.exp(0.3))

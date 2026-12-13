@@ -96,6 +96,8 @@ class InversionDiagnostics:
     scaled_curvature_logdet: float | None = None
     # Dense foreground energy ε aᵀa in physical amplitudes, zero without bases.
     lens_light_regularization_energy: float | None = None
+    # Host-only fitted point and inputs for replay_source_fit.
+    source_record: dict | None = None
 
 
 __all__ = [

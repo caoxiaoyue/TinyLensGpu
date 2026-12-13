@@ -9,6 +9,7 @@ from dataclasses import replace
 import jax.numpy as jnp
 import numpy as np
 
+from .source_record import source_fit_record
 from .inversion_result import InversionDiagnostics, PositionDiagnostics
 
 
@@ -56,6 +57,7 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
             source_positions=jnp.stack((bx, by), axis=-1),
         )
     return InversionDiagnostics(
+        source_record=source_fit_record(model, result),
         valid=reason is None,
         invalid_reason=reason,
         normalized_residuals=residuals,
