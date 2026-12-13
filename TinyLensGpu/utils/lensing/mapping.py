@@ -1,6 +1,7 @@
 """Mapping utilities for lensing reconstruction."""
 
 from functools import partial
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -251,13 +252,44 @@ def source_spatial_gradient(
     )
 
 
+class UniformSourceGrid(NamedTuple):
+    """Physical axes in increasing order, with x varying fastest in a source vector."""
+
+    x_axis: jax.Array
+    y_axis: jax.Array
+
+    @classmethod
+    def from_bbox(cls, n, bbox):
+        """Sample both endpoints of a fixed or differentiable inferred box."""
+        xmin, xmax, ymin, ymax = bbox
+        return cls(
+            jnp.linspace(xmin, xmax, int(n), axis=-1),
+            jnp.linspace(ymin, ymax, int(n), axis=-1),
+        )
+
+    @property
+    def coordinates(self):
+        """Physical (x, y) pairs in source pixel order, shape (..., n*n, 2)."""
+        x, y = jnp.broadcast_arrays(self.x_axis[..., None, :], self.y_axis[..., :, None])
+        return jnp.stack((x, y), axis=-1).reshape(*x.shape[:-2], -1, 2)
+
+    def stencil(self, beta_x, beta_y, *, interpolation="bilinear"):
+        """Return weights, node indices and geometric support for one grid's rays."""
+        rays = jnp.stack(
+            (jnp.ravel(jnp.asarray(beta_x)), jnp.ravel(jnp.asarray(beta_y))), axis=1
+        )
+        return lens_mapping_operator_from(
+            rays, self.x_axis[0], self.x_axis[-1], self.y_axis[0], self.y_axis[-1],
+            self.x_axis.size, interpolation=interpolation,
+        )
+
+
 def build_source_grid(n, xmin, xmax, ymin, ymax):
     """Build a square source-plane grid spanning [xmin, xmax] x [ymin, ymax].
 
     Returns (x_axis, y_axis, xgrid, ygrid) with ``jnp.meshgrid(..., indexing='xy')`` layout.
     """
-    x_axis = jnp.linspace(xmin, xmax, int(n))
-    y_axis = jnp.linspace(ymin, ymax, int(n))
+    x_axis, y_axis = UniformSourceGrid.from_bbox(n, (xmin, xmax, ymin, ymax))
     xgrid, ygrid = jnp.meshgrid(x_axis, y_axis, indexing="xy")
     return x_axis, y_axis, xgrid, ygrid
 
@@ -371,24 +403,9 @@ def build_lens_mapping_matrix(
     beta_x, beta_y, source_x_axis, source_y_axis, *, interpolation="bilinear"
 ):
     """Build the dense mapping matrix with one column per fitted source node."""
-    beta_x = jnp.ravel(jnp.asarray(beta_x))
-    beta_y = jnp.ravel(jnp.asarray(beta_y))
-    data_mesh_beta = jnp.stack([beta_x, beta_y], axis=1)
-
-    source_x_axis = jnp.asarray(source_x_axis)
-    source_y_axis = jnp.asarray(source_y_axis)
-    n = source_x_axis.shape[0]
-
-    weights, indices, _ = lens_mapping_operator_from(
-        data_mesh_beta,
-        source_x_axis[0],
-        source_x_axis[-1],
-        source_y_axis[0],
-        source_y_axis[-1],
-        n,
-        interpolation=interpolation,
-    )
-    return dense_mapping_from_weights_indices(weights, indices, n * n)
+    grid = UniformSourceGrid(jnp.asarray(source_x_axis), jnp.asarray(source_y_axis))
+    weights, indices, _ = grid.stencil(beta_x, beta_y, interpolation=interpolation)
+    return dense_mapping_from_weights_indices(weights, indices, grid.x_axis.size ** 2)
 
 
 __all__ = [
@@ -398,6 +415,7 @@ __all__ = [
     "lens_mapping_operator_bilinear_from",
     "source_spatial_gradient",
     "dense_mapping_from_weights_indices",
+    "UniformSourceGrid",
     "build_source_grid",
     "build_lens_mapping_matrix",
     "make_square_bbox",

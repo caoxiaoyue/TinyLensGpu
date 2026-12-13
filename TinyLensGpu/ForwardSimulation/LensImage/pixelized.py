@@ -14,9 +14,8 @@ from ...PhysicalModel.LensImage.composite import PhysicalModel
 from ...PhysicalModel.LensImage.Pixelized.Light import is_pixelized_source_model
 from ...utils.lensing.mapping import (
     build_lens_mapping_matrix,
-    build_source_grid,
+    UniformSourceGrid,
     infer_source_bbox,
-    lens_mapping_operator_from,
 )
 from ._pixelized_psf import PixelizedPSFResponse, render_source
 from .config import SimulatorConfig
@@ -251,7 +250,7 @@ class PixelizedLensSimulator:
         ----------
         source_bbox : tuple, optional
             (xmin, xmax, ymin, ymax) bounding box.  Auto-inferred from
-            ray-traced beta points when ``None``.
+            ray-traced seed subpixels when ``None``.
         use_subgrid : bool, optional
             Whether to use the sub-sampled image grid.
         """
@@ -264,15 +263,11 @@ class PixelizedLensSimulator:
 
         beta_x, beta_y = self.phys_model.deflection(x=x_active, y=y_active)
         if source_bbox is None:
-            source_bbox = self.infer_source_bbox(beta_x, beta_y)
+            source_bbox = self.infer_source_bbox(*self.ray_trace_seed())
 
-        xmin, xmax, ymin, ymax = source_bbox
-
-        source_x_axis, source_y_axis, _, _ = build_source_grid(
-            self.source_n, xmin, xmax, ymin, ymax
-        )
+        grid = UniformSourceGrid.from_bbox(self.source_n, source_bbox)
         mapping = build_lens_mapping_matrix(
-            beta_x, beta_y, source_x_axis, source_y_axis,
+            beta_x, beta_y, grid.x_axis, grid.y_axis,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
         if self.source_support_active_mask is not None:
@@ -358,28 +353,18 @@ class PixelizedLensSimulator:
             x, y = response.ray_coordinates(self.sim_config)
         beta_x, beta_y = self.phys_model.deflection(x=x, y=y)
         if source_bbox is None:
-            # Use seed mask for bounding box inference (dual-masking strategy)
-            beta_x_seed, beta_y_seed = self.phys_model.deflection(
-                x=self.image_x_seed, y=self.image_y_seed
-            )
-            source_bbox = self.infer_source_bbox(beta_x_seed, beta_y_seed)
+            source_bbox = self.infer_source_bbox(*self.ray_trace_seed())
 
-        xmin, xmax, ymin, ymax = source_bbox
-
-        source_x_axis, source_y_axis, _, _ = build_source_grid(
-            self.source_n, xmin, xmax, ymin, ymax
-        )
-        weights, indices, _ = lens_mapping_operator_from(
-            jnp.stack((beta_x.ravel(), beta_y.ravel()), axis=1),
-            source_x_axis[0], source_x_axis[-1],
-            source_y_axis[0], source_y_axis[-1], self.source_n,
+        grid = UniformSourceGrid.from_bbox(self.source_n, source_bbox)
+        weights, indices, _ = grid.stencil(
+            beta_x, beta_y,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
         render_allowed = self._render_support_sub_mask(response)
         if render_allowed is not None:
             weights = jnp.where(render_allowed[:, None], weights, 0.0)
 
-        return weights, indices, (xmin, xmax, ymin, ymax)
+        return weights, indices, tuple(source_bbox)
 
     def design_matrix(
         self,

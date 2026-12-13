@@ -48,9 +48,8 @@ from TinyLensGpu.utils.inversion.regularization import (
 )
 from TinyLensGpu.utils.curvature_operator import CurvatureOperator
 from TinyLensGpu.utils.lensing.mapping import (
-    build_source_grid,
+    UniformSourceGrid,
     infer_source_bbox,
-    lens_mapping_operator_from,
 )
 
 # ==================================================================
@@ -512,19 +511,9 @@ class PixelizedLensOperator:
         else:
             x, y = self._render_coords
             beta_x_sub, beta_y_sub = self.phys_model.deflection(x=x, y=y)
-        source_x_axis, source_y_axis, _, _ = build_source_grid(
-            self.source_n, xmin, xmax, ymin, ymax,
-        )
-        data_mesh = jnp.stack(
-            [jnp.ravel(beta_x_sub), jnp.ravel(beta_y_sub)], axis=1
-        )
-        weights, indices, support = lens_mapping_operator_from(
-            data_mesh,
-            source_x_axis[0],
-            source_x_axis[-1],
-            source_y_axis[0],
-            source_y_axis[-1],
-            self.source_n,
+        grid = UniformSourceGrid.from_bbox(self.source_n, (xmin, xmax, ymin, ymax))
+        weights, indices, support = grid.stencil(
+            beta_x_sub, beta_y_sub,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
         if self._render_support_sub is not None:
@@ -965,13 +954,9 @@ class PixelizedLensOperator:
             noise_weights = jnp.asarray(noise_weights)
         x, y = self._render_native_coords
         beta_x, beta_y = self.phys_model.deflection(x=x, y=y)
-        weights, indices, support = lens_mapping_operator_from(
-            jnp.stack([beta_x.ravel(), beta_y.ravel()], axis=1),
-            xmin,
-            xmax,
-            ymin,
-            ymax,
-            self.source_n,
+        grid = UniformSourceGrid.from_bbox(self.source_n, (xmin, xmax, ymin, ymax))
+        weights, indices, support = grid.stencil(
+            beta_x, beta_y,
             interpolation=getattr(self.source_model, "interpolation", "bilinear"),
         )
         if self._render_support_native is not None:
