@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from TinyLensGpu.utils.inversion._reg_stencils import (
+    difference_rows_2d,
     make_1d_reg_factor_f64,
     reg_diag_2d,
     reg_matvec_2d,
@@ -325,6 +326,12 @@ class FiniteDifferenceRegularization:
             scale_2d,
         ).ravel()
 
+    def quadratic_form_free(
+        self, s: "jax.Array", *, scale: "jax.Array | None" = None,
+    ) -> "jax.Array":
+        """Return sᵀ D Q₀ D s before global strength and the Gaussian half factor."""
+        return jnp.dot(s.ravel(), self.matvec_free(s, scale=scale))
+
     def apply_factor_free(self, columns: "jax.Array", reg_data: RegData) -> "jax.Array":
         """Apply a rectangular square root ``F`` satisfying ``F^T F == R``."""
         scale = reg_data.scale
@@ -340,31 +347,7 @@ class FiniteDifferenceRegularization:
 
         values = cols.reshape(self.n, self.n, -1)
         k = columns.shape[1]
-        if self.regularization_type == "first-order":
-            dx = values[:, 1:, :] - values[:, :-1, :]
-            dy = values[1:, :, :] - values[:-1, :, :]
-            rows = (
-                values[:, :1, :],
-                dx,
-                values[:, -1:, :],
-                values[:1, :, :],
-                dy,
-                values[-1:, :, :],
-            )
-        else:
-            dx_top = values[:, 1:2, :] - values[:, :1, :]
-            dx_bot = values[:, -1:, :] - values[:, -2:-1, :]
-            dy_top = values[1:2, :, :] - values[:1, :, :]
-            dy_bot = values[-1:, :, :] - values[-2:-1, :, :]
-            row_list = [values[:, :1, :], dx_top]
-            if self.n > 2:
-                row_list.append(values[:, :-2, :] - 2.0 * values[:, 1:-1, :] + values[:, 2:, :])
-            row_list.extend((dx_bot, values[:, -1:, :], values[:1, :, :], dy_top))
-            if self.n > 2:
-                row_list.append(values[:-2, :, :] - 2.0 * values[1:-1, :, :] + values[2:, :, :])
-            row_list.extend((dy_bot, values[-1:, :, :]))
-            rows = tuple(row_list)
-
+        rows = difference_rows_2d(values, self.regularization_type)
         return jnp.concatenate([row.reshape(-1, k) for row in rows], axis=0)
 
     def block_matrices(self, *, scale=None, block_size=10, dtype=None):

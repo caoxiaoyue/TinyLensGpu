@@ -9,99 +9,55 @@ factorizations. All stencils use unit pixel spacing on the ``(n, n)`` grid.
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
 
-def first_order_matvec(
-    s_2d: Array,
-    scale_2d: Array | None = None,
-) -> Array:
-    """Apply ``D * Q0_1st_sym * D`` to a 2D ``(n, n)`` source array."""
-    n = s_2d.shape[0]
-    out_dtype = jnp.result_type(s_2d, scale_2d) if scale_2d is not None else s_2d.dtype
-    if n <= 1:
-        return jnp.zeros(s_2d.shape, dtype=out_dtype)
-
-    d = None if scale_2d is None else scale_2d.astype(out_dtype)
-    u = s_2d.astype(out_dtype) if d is None else d * s_2d.astype(out_dtype)
-
-    dx = u[:, 1:] - u[:, :-1]
-    out_x = jnp.zeros(s_2d.shape, dtype=out_dtype)
-    out_x = (
-        out_x.at[:, :-1].add(-dx)
-        .at[:, 1:].add(dx)
-        .at[:, 0].add(u[:, 0])
-        .at[:, -1].add(u[:, -1])
-    )
-
-    dy = u[1:, :] - u[:-1, :]
-    out_y = jnp.zeros(s_2d.shape, dtype=out_dtype)
-    out_y = (
-        out_y.at[:-1, :].add(-dy)
-        .at[1:, :].add(dy)
-        .at[0, :].add(u[0, :])
-        .at[-1, :].add(u[-1, :])
-    )
-
-    out = out_x + out_y
-    if d is not None:
-        out = d * out
-    return out
-
-
-def second_order_matvec(
-    s_2d: Array,
-    scale_2d: Array | None = None,
-) -> Array:
-    """Apply ``D * Q0_2nd_sym * D`` to a 2D ``(n, n)`` source array."""
-    n = s_2d.shape[0]
-    out_dtype = jnp.result_type(s_2d, scale_2d) if scale_2d is not None else s_2d.dtype
-    if n <= 1:
-        return jnp.zeros(s_2d.shape, dtype=out_dtype)
-
-    d = None if scale_2d is None else scale_2d.astype(out_dtype)
-    u = s_2d.astype(out_dtype) if d is None else d * s_2d.astype(out_dtype)
-
-    out_x = jnp.zeros(s_2d.shape, dtype=out_dtype)
-    dpx = u[:, 1] - u[:, 0]
-    dnx = u[:, -1] - u[:, -2]
-    out_x = (
-        out_x.at[:, 0].add(u[:, 0] - dpx)
-        .at[:, 1].add(dpx)
-        .at[:, -2].add(-dnx)
-        .at[:, -1].add(dnx + u[:, -1])
-    )
-
-    out_y = jnp.zeros(s_2d.shape, dtype=out_dtype)
-    dpy = u[1, :] - u[0, :]
-    dny = u[-1, :] - u[-2, :]
-    out_y = (
-        out_y.at[0, :].add(u[0, :] - dpy)
-        .at[1, :].add(dpy)
-        .at[-2, :].add(-dny)
-        .at[-1, :].add(dny + u[-1, :])
-    )
-
-    if n > 2:
-        cx = u[:, :-2] - 2.0 * u[:, 1:-1] + u[:, 2:]
-        out_x = (
-            out_x.at[:, :-2].add(cx)
-            .at[:, 1:-1].add(-2.0 * cx)
-            .at[:, 2:].add(cx)
+def _axis_rows(u, reg_type):
+    """Factor rows along axis zero, for both NumPy basis and JAX source arrays."""
+    if reg_type == "first-order":
+        return u[:1], u[1:] - u[:-1], u[-1:]
+    if reg_type == "second-order":
+        # At n=2 the same slope is anchored independently at each end.
+        return (
+            u[:1],
+            u[1:2] - u[:1],
+            u[:-2] - 2 * u[1:-1] + u[2:],
+            u[-1:] - u[-2:-1],
+            u[-1:],
         )
-        cy = u[:-2, :] - 2.0 * u[1:-1, :] + u[2:, :]
-        out_y = (
-            out_y.at[:-2, :].add(cy)
-            .at[1:-1, :].add(-2.0 * cy)
-            .at[2:, :].add(cy)
-        )
+    raise ValueError(f"Unsupported difference order: {reg_type!r}")
 
-    out = out_x + out_y
-    if d is not None:
-        out = d * out
-    return out
+
+def difference_rows_2d(u: Array, reg_type: str) -> tuple[Array, ...]:
+    """Horizontal then vertical factor rows, preserving optional trailing columns."""
+    horizontal = _axis_rows(u.swapaxes(0, 1), reg_type)
+    return tuple(row.swapaxes(0, 1) for row in horizontal) + _axis_rows(u, reg_type)
+
+
+def _difference_matvec(s, reg_type, scale):
+    """Apply the factor and its adjoint without assembling either matrix."""
+    u = s if scale is None else scale * s
+    if u.shape[0] <= 1:
+        return jnp.zeros_like(u)
+
+    def factor(values):
+        return difference_rows_2d(values, reg_type)
+
+    (out,) = jax.linear_transpose(factor, u)(factor(u))
+    return out if scale is None else scale * out
+
+
+def first_order_matvec(s_2d: Array, scale_2d: Array | None = None) -> Array:
+    """Apply the node-weighted first-order precision."""
+    return _difference_matvec(s_2d, "first-order", scale_2d)
+
+
+def second_order_matvec(s_2d: Array, scale_2d: Array | None = None) -> Array:
+    """Apply the node-weighted second-order precision."""
+    return _difference_matvec(s_2d, "second-order", scale_2d)
 
 
 def first_order_diag(
@@ -211,28 +167,7 @@ def make_1d_reg_factor_f64(n: int, reg_type: str) -> np.ndarray:
         return np.eye(n, dtype=np.float64) * np.sqrt(0.5)
     if n == 1:
         return np.zeros((1, 1), dtype=np.float64)
-    if reg_type == "first-order":
-        L = np.zeros((n + 1, n), dtype=np.float64)
-        L[0, 0] = 1.0
-        idx = np.arange(n - 1)
-        L[idx + 1, idx] = -1.0
-        L[idx + 1, idx + 1] = 1.0
-        L[n, n - 1] = 1.0
-        return L
-    # second-order
-    L = np.zeros((n + 2, n), dtype=np.float64)
-    L[0, 0] = 1.0
-    L[1, 0] = -1.0
-    L[1, 1] = 1.0
-    if n > 2:
-        idx = np.arange(n - 2)
-        L[idx + 2, idx] = 1.0
-        L[idx + 2, idx + 1] = -2.0
-        L[idx + 2, idx + 2] = 1.0
-    L[n, n - 2] = -1.0
-    L[n, n - 1] = 1.0
-    L[n + 1, n - 1] = 1.0
-    return L
+    return np.concatenate(_axis_rows(np.eye(n, dtype=np.float64), reg_type))
 
 
 def build_dense_reg_2d(
