@@ -23,6 +23,7 @@ from TinyLensGpu.ForwardSimulation.LensImage.pixelized import (
     validate_lens_light_regularization,
 )
 from TinyLensGpu.PhysicalModel.LensImage.composite import PhysicalModel
+from TinyLensGpu.utils.inversion.metric_energy import SourceRegularization
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
 )
@@ -31,7 +32,6 @@ from .inversion_result import InversionDiagnostics, InversionResult
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
 from ._inversion_score import penalize_invalid_evidence
 from ._pixelized_regularization import (
-    require_historical_prior,
     is_concrete_finite_bbox,
     is_fixed as _is_fixed,
     adaptive_reg_scale,
@@ -193,15 +193,17 @@ class PixelizedImageProbModel(ck.Module):
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
         )
         object.__setattr__(self, "_prepared", _DensePrepared())
-        require_historical_prior(self.source_model)
-        self.reg_type = self.source_model.regularization_type
-        self.reg_builder = FiniteDifferenceRegularization(
-            source_n,
-            self.reg_type,
+        self._weighted_differences = (
+            self.source_model.adaptive_reg_weighting == "derivative"
+            and self.source_model.regularization_type != "zero-order"
+            and self._adapt_brightness is not None
         )
-
-        # Keep dense index-space preparation outside proposal tracing.
-        self.reg_builder._prepare_dense_operators()
+        self.reg_type = self.source_model.regularization_type
+        # Preserve the historical dense index-space fast path.
+        self.reg_builder = None
+        if self.source_model.regularization_geometry == "pixel" and not self._weighted_differences:
+            self.reg_builder = FiniteDifferenceRegularization(source_n, self.reg_type)
+            self.reg_builder._prepare_dense_operators()
 
         # Lens-light configuration
         self.n_lens_light = self.sim_obj.n_lens_light
@@ -304,12 +306,20 @@ class PixelizedImageProbModel(ck.Module):
         if bbox is None:
             return
 
-        regularization = self._build_cached_regularization(bbox, scale=None)
+        regularization = None
         design = source_stencil = projected_brightness = None
         with ck.ActiveContext(self):
             if mass_fixed and self._adapt_brightness is not None:
                 source_stencil = self.sim_obj.source_stencil(bbox)
                 projected_brightness = self._project_reference(source_stencil, bbox)
+            if not self._weighted_differences:
+                regularization = self._build_cached_regularization(bbox, scale=None)
+            elif mass_fixed and _is_fixed(self.source_model.adaptive_reg_rho):
+                scale = adaptive_reg_scale(
+                    projected_brightness, self.source_model.adaptive_reg_rho,
+                    envelope=self.source_model.adaptive_reg_envelope,
+                )
+                regularization = self._build_cached_regularization(bbox, scale)
             if mass_fixed and _modules_are_fixed(self.phys_model.lens_light):
                 matrix, _ = self.sim_obj.design_matrix(
                     source_bbox=bbox, _source_stencil=source_stencil,
@@ -327,6 +337,9 @@ class PixelizedImageProbModel(ck.Module):
             return False
         if source_bbox is cached:
             return True
+        # Equal bounds alone cannot identify a MixCDF map.
+        if hasattr(cached, "grid") or hasattr(source_bbox, "grid"):
+            return False
         try:
             stored = np.asarray([np.asarray(value) for value in cached])
             offered = np.asarray(
@@ -364,7 +377,7 @@ class PixelizedImageProbModel(ck.Module):
 
     def _build_cached_regularization(self, source_bbox, scale) -> tuple[Array, Array, Array | None]:
         """Build invariant precision, log determinant and the scale they used."""
-        matrix = self._regularization_from_builder(source_bbox, scale=scale)
+        matrix = self._scaled_precision(source_bbox, scale)
         sign, logdet = jnp.linalg.slogdet(matrix)
         return matrix, jnp.where(sign > 0.0, logdet, -jnp.inf), scale
 
@@ -403,7 +416,7 @@ class PixelizedImageProbModel(ck.Module):
 
         When ``scale`` is supplied, transforms ``gram`` and ``rhs`` into
         ``z``-space with ``w = 1 / scale``, solves against ``reg_matrix`` (the
-        uniform symmetric ``Q0_sym``), and recovers physical ``s = w * z`` while
+        transformed unit-strength precision), and recovers physical ``s = w * z`` while
         returning the ``z``-space ``chol`` and ``curvature``.
         """
         n_source = self.sim_obj.n_source_pixels
@@ -473,11 +486,11 @@ class PixelizedImageProbModel(ck.Module):
         lambda_reg = jnp.exp(log_lambda_reg)
         source_bbox = self._inversion_source_bbox()
         design_matrix, gram, rhs, source_stencil = self._design_terms(source_bbox)
-        q0_matrix, scale = self._base_regularization_terms(
+        scaled_precision, scale = self._base_regularization_terms(
             source_bbox, source_stencil=source_stencil,
         )
         solved = self._solve_source(
-            design_matrix, q0_matrix, lambda_reg, gram=gram, rhs=rhs, scale=scale,
+            design_matrix, scaled_precision, lambda_reg, gram=gram, rhs=rhs, scale=scale,
             return_z=True,
         )
         n_source = self.sim_obj.n_source_pixels
@@ -492,23 +505,22 @@ class PixelizedImageProbModel(ck.Module):
         model_1d = design_matrix @ linear_params
         _, scale_valid = safe_inv_scale(scale)
         log_evidence = evidence_valid = None
-        if compute_evidence:
-            logdet_h = self._evidence_logdet(source_bbox, q0_matrix)
+        if compute_evidence or return_details:
+            logdet_h = self._evidence_logdet(source_bbox, scaled_precision)
             resid = self.data_1d - model_1d
             e_d = 0.5 * jnp.sum((resid / self.noise_1d) ** 2)
-            e_s = 0.5 * jnp.dot(z_pixels, q0_matrix.astype(z_pixels.dtype) @ z_pixels)
+            e_s = 0.5 * jnp.dot(z_pixels, scaled_precision.astype(z_pixels.dtype) @ z_pixels)
             logdet_a = 2.0 * jnp.sum(jnp.log(jnp.diag(chol)))
+            prior_logdet = logdet_h + n_source * log_lambda_reg
+            penalty_energy = lambda_reg * e_s
+            if lens_amplitudes is not None:
+                prior_logdet += self.n_lens_light * jnp.log(self.eps_reg)
+                penalty_energy += 0.5 * self.eps_reg * jnp.sum(lens_amplitudes ** 2)
             log_evidence = (
-                -e_d - lambda_reg * e_s - 0.5 * logdet_a
-                + 0.5 * n_source * log_lambda_reg + 0.5 * logdet_h
+                -e_d - penalty_energy - 0.5 * logdet_a + 0.5 * prior_logdet
                 - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
                 - 0.5 * self.logdet_C
             )
-            if lens_amplitudes is not None:
-                log_evidence = (
-                    log_evidence - 0.5 * self.eps_reg * jnp.sum(lens_amplitudes ** 2)
-                    + 0.5 * self.n_lens_light * jnp.log(self.eps_reg)
-                )
             primary_valid = (
                 jnp.all(jnp.isfinite(linear_params))
                 & jnp.all(jnp.isfinite(model_1d))
@@ -530,7 +542,10 @@ class PixelizedImageProbModel(ck.Module):
             lens_amplitudes, source_bbox, None,
         )
         if return_details:
-            return result, (design_matrix, q0_matrix, lambda_reg, chol, curvature, scale, evidence_valid)
+            return result, (
+                design_matrix, scaled_precision, lambda_reg, chol, curvature, scale,
+                evidence_valid, 2 * lambda_reg * e_s, prior_logdet, logdet_a,
+            )
         return result
 
     def _log_evidence(self) -> Array:
@@ -544,13 +559,32 @@ class PixelizedImageProbModel(ck.Module):
         dtype = jnp.result_type(
             self.image_data, *source_bbox, *((scale,) if scale is not None else ()),
         )
-        return self.reg_builder.matrix(scale=scale, dtype=dtype)
+        source = self.source_model
+        if self.reg_builder is not None:
+            return self.reg_builder.matrix(scale=scale, dtype=dtype)
+        grid = getattr(source_bbox, "grid", None)
+        prior = SourceRegularization(
+            source.n, self.reg_type,
+            regularization_geometry=source.regularization_geometry,
+            adaptive_reg_weighting=source.adaptive_reg_weighting,
+            source_bbox=source_bbox,
+            source_axes=None if grid is None else (grid.x_axis, grid.y_axis),
+            scale=scale, strength=1.0,
+        )
+        return prior.matrix(dtype=dtype)
+
+    def _scaled_precision(self, source_bbox, scale):
+        """Unit-strength D⁻¹ R D⁻¹. Node factors cancel before assembly."""
+        if not self._weighted_differences:
+            return self._regularization_from_builder(source_bbox)
+        physical = self._regularization_from_builder(source_bbox, scale)
+        w, _ = safe_inv_scale(scale)
+        return w[:, None] * physical * w[None, :]
 
     def _evidence_logdet(self, source_bbox, reg_matrix: Array) -> Array:
         """Return the regularization log determinant added to the evidence.
 
-        A cache hit reads the stored ``logdet(Q0_sym)`` and does not call
-        ``slogdet``.
+        Reuse the scaled determinant only when the entire precision is fixed.
         """
         cached = self._matched_regularization(source_bbox)
         if cached is not None:
@@ -561,33 +595,32 @@ class PixelizedImageProbModel(ck.Module):
     def _base_regularization_terms(
         self, source_bbox, *, source_stencil=None,
     ) -> tuple[Array, Array | None]:
-        """Return cached or freshly built uniform ``Q0_sym`` and adaptive ``scale``."""
+        """Return unit-strength precision in solve coordinates and physical scale."""
         cached = self._matched_regularization(source_bbox)
-        q0_matrix = (
-            cached[0]
-            if cached is not None
-            else self._regularization_from_builder(source_bbox, scale=None)
-        )
+        if cached is not None and cached[2] is not None:
+            return cached[0], cached[2]
         scale = self._get_reg_scale(source_bbox, source_stencil)
-        return q0_matrix, scale
+        matrix = cached[0] if cached is not None else self._scaled_precision(source_bbox, scale)
+        return matrix, scale
 
     def _regularization_terms(self, source_bbox, *, source_stencil=None, scale=None):
-        """Return physical ``R = D * Q0_sym * D`` and the amplitude factor ``scale``."""
-        cached = self._matched_regularization(source_bbox)
+        """Return unit-strength physical precision and amplitude scale."""
         if scale is None:
-            scale = self._get_reg_scale(source_bbox, source_stencil)
-        if cached is not None:
-            q0 = cached[0]
-            if scale is None:
-                return q0, None
-            dtype = jnp.result_type(q0, scale)
-            d = scale.astype(dtype)
-            R = d[:, None] * q0.astype(dtype) * d[None, :]
-            return 0.5 * (R + R.T), scale
-        return self._regularization_from_builder(source_bbox, scale=scale), scale
+            matrix, scale = self._base_regularization_terms(
+                source_bbox, source_stencil=source_stencil,
+            )
+        elif self._weighted_differences:
+            return self._regularization_from_builder(source_bbox, scale), scale
+        else:
+            cached = self._matched_regularization(source_bbox)
+            matrix = cached[0] if cached is not None else self._scaled_precision(source_bbox, scale)
+        if scale is None:
+            return matrix, None
+        physical = scale[:, None] * matrix * scale[None, :]
+        return 0.5 * (physical + physical.T), scale
 
     def _regularization_matrix(self, source_bbox: tuple, scale: Array | None = None) -> Array:
-        """Return the physical ``D * Q0_sym * D`` regularization on ``source_bbox``."""
+        """Return the physical unit-strength regularization on ``source_bbox``."""
         return self._regularization_terms(source_bbox, scale=scale)[0]
 
     @ck.forward
@@ -614,15 +647,22 @@ class PixelizedImageProbModel(ck.Module):
         result, details = self._evaluate(
             compute_evidence=True, include_position=True, return_details=True,
         )
-        design_matrix, q0_matrix, lambda_reg, chol, curvature, scale, evidence_valid = details
+        (design_matrix, scaled_precision, lambda_reg, chol, curvature, scale,
+         evidence_valid, energy, prior_logdet, curvature_logdet) = details
         diagnostics = evidence_diagnostics(
             reconstruction_diagnostics(self, result, scale), "exact", evidence_valid,
         )
         n_source = self.sim_obj.n_source_pixels
+        diagnostics = replace(
+            diagnostics,
+            source_regularization_energy=float(energy),
+            scaled_prior_logdet=float(prior_logdet),
+            scaled_curvature_logdet=float(curvature_logdet),
+        )
         if include_effective_dof:
             if diagnostics.valid:
                 reg_full = jnp.zeros_like(curvature).at[:n_source, :n_source].set(
-                    q0_matrix.astype(curvature.dtype)
+                    scaled_precision.astype(curvature.dtype)
                 )
                 inv_f = jsl.cho_solve(
                     (chol, True), jnp.eye(curvature.shape[0], dtype=curvature.dtype)

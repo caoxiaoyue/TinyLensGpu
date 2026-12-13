@@ -192,7 +192,6 @@ def test_missing_metric_box():
         source.regularization()
 
 
-@pytest.mark.parametrize("backend", ["dense", "operator"])
 @pytest.mark.parametrize(
     "selection",
     [
@@ -200,23 +199,17 @@ def test_missing_metric_box():
         {"adaptive_reg_weighting": "derivative"},
     ],
 )
-def test_image_fit_cannot_silently_substitute_historical_prior(backend, selection):
+def test_operator_cannot_silently_substitute_historical_prior(selection):
     from TinyLensGpu.PhysicalModel import PhysicalModel
-    from TinyLensGpu.ObservationModel import PixelizedImageProbModel
     from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
         PixelizedImageProbModelOperator,
     )
 
-    model = (
-        PixelizedImageProbModel
-        if backend == "dense"
-        else PixelizedImageProbModelOperator
-    )
     source = PixelizedSourceModel(4, log_lambda_reg=0.0, **selection)
     phys = PhysicalModel(lens_mass=[], source_light=[source], lens_light=[])
     image = np.ones((6, 6))
     with pytest.raises(ValueError, match=next(iter(selection))):
-        model(
+        PixelizedImageProbModelOperator(
             image_data=image,
             noise_map=image,
             psf_kernel=np.ones((1, 1)),
