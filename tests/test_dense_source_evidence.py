@@ -38,6 +38,8 @@ def model(
     interpolation="bilinear",
     solver_type="cholesky",
     lens_light=None,
+    adapt_image=DATA + 0.5,
+    log_strength=None,
     **fixed,
 ):
     if gamma is None:
@@ -45,7 +47,7 @@ def model(
         gamma.to_dynamic()
     source = PixelizedSourceModel(
         n,
-        log_lambda_reg=np.log(strength),
+        log_lambda_reg=np.log(strength) if log_strength is None else log_strength,
         source_grid_type=grid,
         regularization_geometry=geometry,
         regularization_type=ORDERS[order],
@@ -61,7 +63,7 @@ def model(
         mask=MASK,
         dpix=0.2,
         nsub=2,
-        adapt_image=DATA + 0.5,
+        adapt_image=adapt_image,
         psf_kernel=np.array([[0, 1, 0], [1, 6, 1], [0, 1, 0]]) / 10,
         phys_model=PhysicalModel(
             lens_mass=[Shear(gamma, 0.03)], source_light=[source], lens_light=lens_light
