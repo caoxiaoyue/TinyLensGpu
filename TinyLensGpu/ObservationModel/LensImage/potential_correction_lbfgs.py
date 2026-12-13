@@ -165,9 +165,7 @@ class _DenseLBFGSBackend:
         @jax.jit
         def source_prior():
             return _dense_response_columns(
-                lambda source: problem.source_regularizer.matvec_free(
-                    source, scale=problem.source_scale
-                ),
+                problem.source_regularizer.matvec_free,
                 problem.n_source,
                 problem.dtype,
             )
@@ -307,6 +305,8 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
         initial_source,
         *,
         source_regularization="second-order",
+        regularization_geometry="pixel",
+        adaptive_reg_weighting="node",
         source_scale=None,
         initialization_provenance=None,
         whitening_reference=None,
@@ -318,6 +318,8 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
             image_data,
             noise_map,
             source_regularization=source_regularization,
+            regularization_geometry=regularization_geometry,
+            adaptive_reg_weighting=adaptive_reg_weighting,
             source_scale=source_scale,
             solve_rtol=solve_rtol,
             solve_atol=solve_atol,
@@ -386,9 +388,7 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
     def _penalties(self, source, potential, strengths):
         source_penalty = strengths[0] * jnp.vdot(
             source,
-            self.source_regularizer.matvec_free(
-                source, scale=self.source_scale
-            ),
+            self.source_regularizer.matvec_free(source),
         )
         fourth = self.potential_regularizer.forward(potential)
         potential_penalty = strengths[1] * jnp.vdot(fourth, fourth) + strengths[

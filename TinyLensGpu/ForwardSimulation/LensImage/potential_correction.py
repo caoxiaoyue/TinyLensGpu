@@ -23,12 +23,12 @@ from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import (
 )
 from TinyLensGpu.utils.lensing.mapping import (
     _hermite_axis_support,
-    build_source_grid,
-    lens_mapping_operator_from,
+    UniformSourceGrid,
     source_boundary_for_interpolation,
     source_spatial_gradient as evaluate_source_spatial_gradient,
     validate_source_interpolation,
 )
+from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFBounds, MixtureCDFGrid
 from TinyLensGpu.utils.lensing.potential import PotentialGrid
 
 
@@ -91,7 +91,8 @@ class PotentialCorrectionRenderer:
     source_n : int
         Number of nodes per side of the fixed square source grid.
     source_bbox : tuple
-        Fixed ``(xmin, xmax, ymin, ymax)`` square bounds, in arcseconds.
+        Fixed square bounds in arcseconds. Pass an inversion's original
+        ``source_bbox`` directly to retain the MixCDF coordinate map.
     potential_spacing : float, optional
         Angular spacing, default twice the native image pixel spacing.
     potential_grid : PotentialGrid, optional
@@ -136,6 +137,22 @@ class PotentialCorrectionRenderer:
         dx, dy = bbox[1] - bbox[0], bbox[3] - bbox[2]
         if dx <= 0 or dy <= 0 or not np.isclose(dx, dy, rtol=1e-7, atol=0.0):
             raise ValueError("source_bbox must define a positive square")
+        fixed_grid = getattr(sim_config, "fixed_source_grid", None)
+        if fixed_grid is not None:
+            if not isinstance(fixed_grid, MixtureCDFGrid):
+                raise ValueError("fixed_source_grid must be a MixtureCDFGrid")
+            fixed_bounds = MixtureCDFBounds(fixed_grid)
+            if not np.array_equal(bbox, fixed_bounds):
+                raise ValueError("source_bbox conflicts with fixed_source_grid")
+            if isinstance(source_bbox, MixtureCDFBounds) and not all(
+                np.array_equal(a, b)
+                for a, b in zip(
+                    jax.tree_util.tree_leaves(source_bbox.grid),
+                    jax.tree_util.tree_leaves(fixed_grid),
+                )
+            ):
+                raise ValueError("Source map conflicts with fixed_source_grid")
+            source_bbox = fixed_bounds
         mask = np.asarray(sim_config.mask, dtype=bool)
         if mask.shape != (sim_config.npix, sim_config.npix):
             raise ValueError("Observation mask must match the native image shape")
@@ -163,17 +180,40 @@ class PotentialCorrectionRenderer:
                 "PSF must be finite, two-dimensional, and fit the native image"
             )
         with jax.experimental.enable_x64(self.dtype == jnp.float64):
-            self.source_bbox = tuple(jnp.asarray(v, dtype=self.dtype) for v in bbox)
-            self.source_x_axis, self.source_y_axis, _, _ = build_source_grid(
-                self.source_n,
-                *self.source_bbox,
-            )
+            if isinstance(source_bbox, MixtureCDFBounds):
+                self.source_grid = jax.tree_util.tree_map(
+                    lambda x: jnp.asarray(x, dtype=self.dtype), source_bbox.grid
+                )
+                for axis in (self.source_grid.x_axis, self.source_grid.y_axis):
+                    if axis.shape != (self.source_n,) or not np.all(np.diff(axis) > 0):
+                        raise ValueError(
+                            "MixCDF axes must have source_n increasing nodes"
+                        )
+                self.source_bbox = MixtureCDFBounds(self.source_grid)
+            else:
+                self.source_bbox = tuple(jnp.asarray(v, dtype=self.dtype) for v in bbox)
+                self.source_grid = UniformSourceGrid.from_bbox(
+                    self.source_n, self.source_bbox
+                )
+            self.source_x_axis = self.source_grid.x_axis
+            self.source_y_axis = self.source_grid.y_axis
             self.flat_indices = jnp.asarray(
                 np.flatnonzero(~mask.ravel()), dtype=jnp.int32
             )
             self._psf_response = PixelizedPSFResponse(
-                mask, jnp.asarray(sim_config.psf_kernel, dtype=self.dtype), self.nsub,
+                mask,
+                jnp.asarray(sim_config.psf_kernel, dtype=self.dtype),
+                self.nsub,
             )
+            support_mask = getattr(sim_config, "source_support_mask", None)
+            self._render_support = None
+            if support_mask is not None:
+                allowed = jnp.repeat(
+                    jnp.repeat(~support_mask, self.nsub, 0), self.nsub, 1
+                )
+                self._render_support = allowed.ravel()[
+                    self._psf_response.render_subpixels
+                ]
             x, y = self._psf_response.ray_coordinates(sim_config)
             self.query_x = jnp.asarray(x, dtype=self.dtype)
             self.query_y = jnp.asarray(y, dtype=self.dtype)
@@ -275,25 +315,26 @@ class PotentialCorrectionRenderer:
             if potential_values is not None:
                 ax, ay = self.potential_grid.deflection(potential_values)
                 bx, by = bx - ax, by - ay
-            weights, indices, valid = lens_mapping_operator_from(
-                jnp.stack((bx, by), axis=1),
-                *self.source_bbox,
-                self.source_n,
-                interpolation=interpolation,
+            weights, indices, valid = self.source_grid.stencil(
+                bx, by, interpolation=interpolation
             )
+            if self._render_support is not None:
+                valid = valid & self._render_support
+                weights = jnp.where(self._render_support[:, None], weights, 0.0)
             return SourceMapping(weights, indices, valid, bx, by)
 
     def _frozen_source_gradient_mask(self, mapping):
         """Domain of a caller-supplied gradient evaluated on macro rays."""
         if self.source_interpolation == "cubic_hermite":
+            x, y = mapping.beta_x, mapping.beta_y
             xmin, xmax, ymin, ymax = self.source_bbox
-            _, _, inside_x = _hermite_axis_support(
-                mapping.beta_x, xmin, xmax, self.source_n
-            )
-            _, _, inside_y = _hermite_axis_support(
-                mapping.beta_y, ymin, ymax, self.source_n
-            )
-            return inside_x & inside_y
+            if isinstance(self.source_bbox, MixtureCDFBounds):
+                x = self.source_grid.x_map.forward(x)
+                y = self.source_grid.y_map.forward(y)
+                xmin, xmax, ymin, ymax = 0.0, 1.0, 0.0, 1.0
+            _, _, inside_x = _hermite_axis_support(x, xmin, xmax, self.source_n)
+            _, _, inside_y = _hermite_axis_support(y, ymin, ymax, self.source_n)
+            return mapping.valid & inside_x & inside_y
         return mapping.valid
 
     def _source_values(self, source_values):
@@ -315,18 +356,39 @@ class PotentialCorrectionRenderer:
 
     def _source_spatial_gradient_for(self, interpolation, source_values, mapping):
         with jax.experimental.enable_x64(self.dtype == jnp.float64):
-            return evaluate_source_spatial_gradient(
+            x, y = mapping.beta_x, mapping.beta_y
+            bbox = self.source_bbox
+            dx = dy = 1.0
+            if isinstance(bbox, MixtureCDFBounds):
+                # Each marginal acts pointwise, so a single tangent of ones
+                # yields every physical derivative without a dense Jacobian.
+                x, dx = jax.jvp(
+                    self.source_grid.x_map.forward, (x,), (jnp.ones_like(x),)
+                )
+                y, dy = jax.jvp(
+                    self.source_grid.y_map.forward, (y,), (jnp.ones_like(y),)
+                )
+                bbox = (0.0, 1.0, 0.0, 1.0)
+            gx, gy = evaluate_source_spatial_gradient(
                 self._source_values(source_values),
-                jnp.stack((mapping.beta_x, mapping.beta_y), axis=1),
-                *self.source_bbox,
+                jnp.stack((x, y), axis=1),
+                *bbox,
                 self.source_n,
                 interpolation=interpolation,
             )
+            if self._render_support is not None:
+                gx = jnp.where(self._render_support, gx, 0.0)
+                gy = jnp.where(self._render_support, gy, 0.0)
+            return gx * dx, gy * dy
 
     def _source_render_brightness(self, source_values, mapping):
         return render_source(
-            self._source_values(source_values), mapping.weights, mapping.indices,
-            self.agg_segment_ids, self.nsub, self._psf_response.n_render,
+            self._source_values(source_values),
+            mapping.weights,
+            mapping.indices,
+            self.agg_segment_ids,
+            self.nsub,
+            self._psf_response.n_render,
             self._psf_response.render_subpixel_groups,
         )
 

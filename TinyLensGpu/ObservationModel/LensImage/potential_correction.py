@@ -106,6 +106,10 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         for all evaluations. It is never adjusted to rescue factorization.
     source_regularization : str
         Source finite-difference prior, default ``"second-order"``.
+    regularization_geometry : {"pixel", "metric_energy"}
+        Use index differences or energy on the renderer's physical axes.
+    adaptive_reg_weighting : {"node", "derivative"}
+        Scale node amplitudes or weight each derivative penalty.
     source_scale : array_like, optional
         Fixed positive adaptive precision scale at each source node, shape
         ``(source_n**2,)``. It is frozen for all strength evaluations and is
@@ -133,6 +137,8 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         *,
         lambda_amplitude,
         source_regularization="second-order",
+        regularization_geometry="pixel",
+        adaptive_reg_weighting="node",
         source_scale=None,
         initialization_provenance=None,
         macro_mapping=None,
@@ -146,6 +152,8 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
             noise_map,
             lambda_amplitude=lambda_amplitude,
             source_regularization=source_regularization,
+            regularization_geometry=regularization_geometry,
+            adaptive_reg_weighting=adaptive_reg_weighting,
             source_scale=source_scale,
             macro_mapping=macro_mapping,
             solve_rtol=solve_rtol,
@@ -181,6 +189,14 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         self._dense_potential_roughness = None
         self._linear_image_kernel = jax.jit(self.forward_image)
         self._operator_backends = {}
+
+    @staticmethod
+    def _initial_field(renderer, source):
+        def inversion_gradient(beta_x, beta_y):
+            mapping = renderer.source_mapping(macro_mapping=(beta_x, beta_y))
+            return renderer.source_spatial_gradient(source, mapping)
+
+        return inversion_gradient
 
     def _subpixel_forward(self, joint_values):
         source, potential = self._joint(joint_values)

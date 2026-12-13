@@ -9,7 +9,8 @@ import numpy as np
 from TinyLensGpu.ForwardSimulation import PotentialCorrectionRenderer
 from TinyLensGpu.ForwardSimulation.LensImage.potential_correction import SourceMapping
 from TinyLensGpu.utils.inversion.potential_regularization import PotentialRegularization
-from TinyLensGpu.utils.inversion.regularization import FiniteDifferenceRegularization
+from TinyLensGpu.utils.inversion.metric_energy import SourceRegularization
+from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFBounds
 from .potential_correction_result import PotentialCorrectionStrengths
 
 
@@ -89,6 +90,8 @@ class _PotentialCorrectionObservation:
         noise_map,
         *,
         source_regularization="second-order",
+        regularization_geometry="pixel",
+        adaptive_reg_weighting="node",
         source_scale=None,
         macro_mapping=None,
         solve_rtol=None,
@@ -112,9 +115,6 @@ class _PotentialCorrectionObservation:
         self.n_source = renderer.n_source
         self.n_potential = renderer.potential_grid.n_unknown
         self.n_joint = self.n_source + self.n_potential
-        self.source_regularizer = FiniteDifferenceRegularization(
-            renderer.source_n, source_regularization
-        )
         self.source_scale = None
         if source_scale is not None:
             scale = np.array(source_scale, copy=True)
@@ -126,6 +126,22 @@ class _PotentialCorrectionObservation:
                 )
             with jax.experimental.enable_x64(self.dtype == jnp.float64):
                 self.source_scale = jnp.asarray(scale, dtype=self.dtype)
+        self.regularization_geometry = regularization_geometry
+        with jax.experimental.enable_x64(self.dtype == jnp.float64):
+            self.source_regularizer = SourceRegularization(
+                renderer.source_n,
+                source_regularization,
+                regularization_geometry=regularization_geometry,
+                adaptive_reg_weighting=adaptive_reg_weighting,
+                source_bbox=renderer.source_bbox,
+                source_axes=(
+                    (renderer.source_x_axis, renderer.source_y_axis)
+                    if isinstance(renderer.source_bbox, MixtureCDFBounds)
+                    else None
+                ),
+                scale=self.source_scale,
+                strength=1.0,
+            )
         self.potential_regularizer = PotentialRegularization(renderer.potential_grid)
         self.macro_mapping = (
             renderer.macro_mapping if macro_mapping is None else macro_mapping
@@ -149,6 +165,73 @@ class _PotentialCorrectionObservation:
             ):
                 raise ValueError("Selected noise_map must be finite and positive")
             self.noise_logdet = 2 * jnp.sum(jnp.log(self.noise_active))
+
+    @staticmethod
+    def _initial_field(renderer, source):
+        return source
+
+    @classmethod
+    def from_inversion(
+        cls,
+        model,
+        result,
+        diagnostics,
+        *,
+        macro_model=None,
+        potential_spacing=None,
+        potential_grid=None,
+        **options,
+    ):
+        """Freeze one dense or operator inversion at its evaluated macro lens.
+
+        Pass the pair from model.evaluate_with_diagnostics(). For sampled
+        masses supply the corresponding fixed macro_model or call inside
+        the same active parameter context. Recreate for each new proposal.
+        Joint inversions require include_components=True for foreground
+        subtraction. Supply diagnostics.lambda_reg at fit time to keep the
+        original global source strength.
+        """
+        if not diagnostics.valid:
+            raise ValueError(diagnostics.invalid_reason or "Invalid inversion")
+        source = model.source_model
+        adaptive = isinstance(result.source_bbox, MixtureCDFBounds)
+        if adaptive != (source.source_grid_type == "mixture_cdf"):
+            raise ValueError("Inversion grid does not match the source model")
+        with jax.experimental.enable_x64(result.source_pixels.dtype == jnp.float64):
+            image = model.image_data
+            if result.lens_amplitudes is not None:
+                if diagnostics.lens_light_image is None:
+                    raise ValueError("Joint inversion requires include_components=True")
+                image = image - diagnostics.lens_light_image
+            renderer = PotentialCorrectionRenderer(
+                model.phys_model if macro_model is None else macro_model,
+                model.sim_obj.sim_config,
+                source.n,
+                result.source_bbox,
+                source_interpolation=source.interpolation,
+                potential_spacing=potential_spacing,
+                potential_grid=potential_grid,
+                dtype=result.source_pixels.dtype,
+            )
+            problem = cls(
+                renderer,
+                image,
+                model.noise_map,
+                cls._initial_field(renderer, result.source_pixels),
+                source_regularization=source.regularization_type,
+                regularization_geometry=source.regularization_geometry,
+                adaptive_reg_weighting=source.adaptive_reg_weighting,
+                source_scale=diagnostics.regularization_scale.ravel(),
+                **options,
+            )
+
+            problem.initialization_provenance.update(
+                source_initialization="inversion_source_pixels",
+                upstream_lambda_source=diagnostics.lambda_reg,
+                adaptive_reg_rho=diagnostics.adaptive_reg_rho,
+                adaptive_reg_envelope=diagnostics.adaptive_reg_envelope,
+            )
+            return problem
 
     def _joint(self, joint_values):
         values = jnp.asarray(joint_values, dtype=self.dtype)
@@ -208,9 +291,7 @@ class _PotentialCorrectionObservation:
             return jnp.concatenate(
                 (
                     jnp.asarray(lambda_source, dtype=self.dtype)
-                    * self.source_regularizer.matvec_free(
-                        source, scale=self.source_scale
-                    ),
+                    * self.source_regularizer.matvec_free(source),
                     self.potential_regularizer.matvec(
                         potential,
                         lambda_potential,
@@ -226,6 +307,13 @@ class _PotentialCorrectionObservation:
             "source_boundary": self.renderer.source_boundary,
             "gradient_policy": self.initialization_provenance["gradient_policy"],
             "source_regularization": self.source_regularizer.regularization_type,
+            "regularization_geometry": self.regularization_geometry,
+            "adaptive_reg_weighting": self.source_regularizer.weighting,
+            "source_grid_type": (
+                "mixture_cdf"
+                if isinstance(self.renderer.source_bbox, MixtureCDFBounds)
+                else "uniform"
+            ),
             "source_adaptive_scale_fixed": self.source_scale is not None,
             "potential_spacing": self.renderer.potential_grid.spacing,
             "potential_regularization": "complete_pixel_unit_fourth_differences",
@@ -353,7 +441,6 @@ class _PotentialCorrectionProblem(_PotentialCorrectionObservation):
         with jax.experimental.enable_x64(self.dtype == jnp.float64):
             if self._dense_source_prior is None:
                 self._dense_source_prior = self.source_regularizer.matrix(
-                    scale=self.source_scale,
                     dtype=self.dtype,
                 )
                 self._dense_potential_roughness = self.potential_regularizer.to_dense(

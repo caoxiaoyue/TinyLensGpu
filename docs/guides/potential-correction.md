@@ -85,29 +85,48 @@ with jax.experimental.enable_x64(True):
 The physical strengths passed to `fit` are positive **direct values**.
 `lambda_potential` multiplies fourth differences. The single-step and GN/LM
 constructors fix `lambda_amplitude` for their fits and search candidates.
-`source_regularization` defaults to `"second-order"`; existing nonadaptive
+`source_regularization` defaults to `"second-order"`.
 `"zero-order"` and `"first-order"` are also supported. Full native image and
 noise arrays must match the simulator shape. Only selected pixels must be
 finite, and selected noise standard deviations must be positive. Masks use
 `True` for excluded pixels.
 
 Select `source_interpolation="cubic_hermite"` on the renderer to extend
-source support by two grid spacings per side using fixed zero exterior nodes.
+source support by two computational grid spacings per side using fixed zero exterior nodes.
 The default `"bilinear"` uses the fitted box as its support. Single-step
 Hermite applies its frozen callback strictly inside the extended support and
 sets it to zero at the outer edge and beyond.
 
-For a reconstructed macro source, freeze the gradient of the selected interpolant with
-`renderer.source_spatial_gradient(source_values, renderer.source_mapping())`
-and supply a callable returning that pair. The single-step constructor also
-accepts `source_scale`, a fixed positive vector of length `source_n**2`.
-This reuses the existing edge-weighted adaptive finite differences in both
-the penalty and the normalized prior determinant; only `lambda_source`
-changes during strength selection. Preserve the macro fit's template and
-adaptive parameters when exporting that scale, rather than recalculating it
-from each new jointly reconstructed source. The [SLACS J0946 example](../../examples/potential_correction/j0946/)
-illustrates the M3 handoff, a single-step three-strength Nautilus search with
-the dense Float32 backend, and an iterative L-BFGS-B fit.
+Use the result and diagnostics from the same dense or operator inversion to
+carry the physical source into a correction. For example, with a fixed macro
+lens and an image probability model named `model`, the following fit keeps
+the upstream source strength.
+
+```python
+result, diagnostics = model.evaluate_with_diagnostics(include_components=True)
+problem = SingleStepPotentialCorrection.from_inversion(
+    model, result, diagnostics, lambda_amplitude=20.0
+)
+fit = problem.fit(diagnostics.lambda_reg, lambda_potential=0.02)
+```
+
+`IterativePotentialCorrection.from_inversion` accepts the same arguments.
+`LBFGSPotentialCorrection.from_inversion` requires a Hermite inversion and
+takes all three strengths at fit time. For a sampled mass pass the matching
+fixed `macro_model` to the factory or construct the problem in the active
+parameter context. Rebuild for each trial lens. The correction freezes the
+evaluated physical axes, MixCDF maps, support mask and projected amplitude
+scale. Joint fits require component images to subtract the foreground.
+The single-step gradient includes the physical map derivative. Nonlinear
+fits start with the physical source pixels and update the interpolation
+at corrected rays while keeping the grid fixed.
+
+For manual construction, pass `result.source_bbox` unchanged to the renderer.
+Converting it to a plain tuple discards a MixCDF map. All three fitters
+accept `regularization_geometry`, `adaptive_reg_weighting` and a fixed positive
+`source_scale` vector of length `source_n**2`. The source scale is the node
+amplitude factor from `diagnostics.regularization_scale.ravel()`. It excludes
+the global `lambda_source`, which the fit applies once.
 
 For the operator backend, add `backend="operator"`, `block_size`, optional
 `block_indices`, `pcg_max_iter`, `pcg_rtol` and `pcg_atol`. An explicit partition
