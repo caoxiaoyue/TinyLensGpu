@@ -1,18 +1,34 @@
 """Source geometry shared by dense and matrix-free ray tracing."""
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ...utils.lensing.mapping import UniformSourceGrid, infer_source_bbox
-from ...utils.lensing.mixture_cdf import MixtureCDFBounds
+from ...utils.lensing.mixture_cdf import MarginalCDF, MixtureCDFBounds, MixtureCDFGrid
 
 
 class SourceGridBuilder:
-    """Prepare native seed weights once and trace them at the current mass."""
+    """Reuse a reference map or prepare seeds to trace at the current mass."""
 
     def __init__(self, source, sim_config):
         self.n = int(source.n)
         self.config = getattr(source, "mixture_cdf_config", None)
-        if self.config is not None:
+        self.fixed = None
+        grid = sim_config.fixed_source_grid
+        if grid is not None:
+            if self.config is None or not isinstance(grid, MixtureCDFGrid):
+                raise ValueError(
+                    "fixed_source_grid requires a MixtureCDFGrid and mixture_cdf source"
+                )
+            grid = jax.tree_util.tree_map(jnp.asarray, grid)
+            for axis, marginal in (
+                (grid.x_axis, grid.x_map),
+                (grid.y_axis, grid.y_map),
+            ):
+                self._validate_axis(axis, marginal)
+            self.fixed = MixtureCDFBounds(grid)
+        elif self.config is not None:
             self.weights = self.config.seed_weights(
                 sim_config.adapt_image,
                 sim_config.noise_map,
@@ -20,7 +36,54 @@ class SourceGridBuilder:
                 sim_config.nsub,
             )
 
+    def _validate_axis(self, axis, marginal):
+        if (
+            not isinstance(marginal, MarginalCDF)
+            or any(v is None or not np.all(np.isfinite(v)) for v in marginal)
+            or marginal.centers.ndim != 1
+            or marginal.centers.size < 2
+            or marginal.low.shape != marginal.centers.shape
+            or marginal.coefficients.shape != marginal.centers.shape
+            or any(
+                v.ndim
+                for v in (
+                    marginal.lower,
+                    marginal.upper,
+                    marginal.width,
+                    marginal.fraction,
+                )
+            )
+            or marginal.width <= 0
+            or not 0 <= marginal.fraction < 1
+            or np.any(np.asarray(marginal.coefficients) < 0)
+            or np.shape(axis) != (self.n,)
+            or not np.all(np.isfinite(axis))
+            or not np.all(np.diff(axis) > 0)
+            or axis[0] != marginal.lower
+            or axis[-1] != marginal.upper
+        ):
+            raise ValueError(
+                "fixed_source_grid requires complete maps and increasing axes of length n"
+            )
+        # Compare in physical coordinates. Near an isolated offset seed a
+        # single ulp in position can be appreciable in unit coordinates.
+        expected = marginal.inverse(jnp.linspace(0.0, 1.0, self.n))
+        tolerance = 16 * jnp.finfo(expected.dtype).eps * np.max(np.abs(axis))
+        if not np.allclose(axis, expected, atol=tolerance, rtol=0):
+            raise ValueError("fixed_source_grid axes must match their coordinate maps")
+
+    def fixed_bounds(self, bbox):
+        if self.config is None:
+            return bbox
+        if bbox is not None:
+            raise ValueError(
+                "fixed_source_bbox cannot specify a fixed mixture_cdf grid"
+            )
+        return self.fixed
+
     def infer_bbox(self, x, y, *, padding, outlier_frac):
+        if self.fixed is not None:
+            return self.fixed
         bbox = infer_source_bbox(x, y, padding=padding, outlier_frac=outlier_frac)
         if self.config is None:
             return bbox
@@ -40,6 +103,8 @@ class SourceGridBuilder:
 
     def with_geometry(self, bbox, x, y):
         """Retain the fitted map for interpolation and reconstruction outputs."""
+        if self.fixed is not None:
+            return self.fixed
         if self.config is None:
             return bbox
         return MixtureCDFBounds(self.config.grid(self.n, bbox, x, y, self.weights))
@@ -47,6 +112,8 @@ class SourceGridBuilder:
     def __call__(self, bbox, trace_seed):
         if self.config is None:
             return UniformSourceGrid.from_bbox(self.n, bbox)
+        if self.fixed is not None:
+            return self.fixed.grid
         if isinstance(bbox, MixtureCDFBounds):
             return bbox.grid
         return self.config.grid(self.n, bbox, *trace_seed(), self.weights)

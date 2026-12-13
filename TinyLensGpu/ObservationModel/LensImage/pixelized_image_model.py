@@ -15,6 +15,7 @@ import jax.scipy.linalg as jsl
 import numpy as np
 from jax import Array, jit
 
+from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFGrid
 from TinyLensGpu.ForwardSimulation.LensImage.config import SimulatorConfig
 from TinyLensGpu.ForwardSimulation.LensImage.pixelized import (
     PixelizedLensSimulator,
@@ -89,9 +90,13 @@ class PixelizedImageProbModel(ck.Module):
         Linear solver for MAP source/lens-light amplitudes. ``"cholesky"``
         (default) uses unconstrained normal equations; ``"nnls"`` enforces
         non-negativity via FNNLS.
+    fixed_source_grid : MixtureCDFGrid, optional
+        Pass a reference inversion's ``result.source_grid`` to freeze both
+        MixCDF axes and maps. Trial rays and luminosity weights still vary.
+        Mutually exclusive with ``fixed_source_bbox``.
     fixed_source_bbox : tuple, optional
-        Fixed square ``(xmin, xmax, ymin, ymax)`` source-plane bbox. When
-        omitted, each evaluation infers a bbox from seed rays (while fixed-mass
+        Fixed square ``(xmin, xmax, ymin, ymax)`` for uniform grids. When
+        no geometry is supplied, infer a bbox from seed rays (fixed-mass
         models infer and cache the geometry once at construction). Omitting
         ``fixed_source_bbox`` is recommended for mass-model inference —
         especially radial mass-slope ``gamma`` and MST-degenerate parameters —
@@ -104,17 +109,17 @@ class PixelizedImageProbModel(ck.Module):
         Fixed, PSF-convolved reference source arc on the native image grid.
         At each mass proposal the active subpixel rays project its brightness
         onto the current source nodes. Required for adaptive rho, including
-        dynamic rho initialized at zero. MixCDF always requires this reference.
+        dynamic rho initialized at zero. Dynamic MixCDF also requires it.
         Each seed pixel contributes its positive excess signal-to-noise raised
         to the configured power, shared among its rays. A single bright pixel
         is sufficient. With no excess the grid is uniform on the seed extent.
         An empty seed mask cannot define an extent and is rejected.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
-        ``fixed_source_bbox`` is not supplied (default: 0.0 — no extra padding).
+        no fixed geometry is supplied (default: 0.0 — no extra padding).
     source_bbox_outlier_frac : float, optional
         Fraction of ray-traced source-plane points trimmed from each tail
-        during bbox inference when ``fixed_source_bbox`` is not supplied
+        during bbox inference when no fixed geometry is supplied
         (default: 0.0 — use absolute min/max).
     source_support_mask : array_like, optional
         Boolean mask restricting which image-plane pixels may receive pre-PSF
@@ -140,6 +145,7 @@ class PixelizedImageProbModel(ck.Module):
         source_bbox_padding: float = 0.0,
         source_bbox_outlier_frac: float = 0.0,
         *,
+        fixed_source_grid: MixtureCDFGrid | None = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
     ) -> None:
@@ -150,7 +156,6 @@ class PixelizedImageProbModel(ck.Module):
         self.eps_reg = validate_lens_light_regularization(
             lens_light_regularization
         )
-        self._fixed_source_bbox = self._validate_fixed_source_bbox(fixed_source_bbox)
         self.image_data = jnp.asarray(image_data)
         self.noise_map = jnp.asarray(noise_map)
         if jnp.any(self.noise_map <= 0.0):
@@ -167,19 +172,21 @@ class PixelizedImageProbModel(ck.Module):
             source_bbox_padding=source_bbox_padding,
             source_bbox_outlier_frac=source_bbox_outlier_frac,
             source_support_mask=source_support_mask,
+            fixed_source_grid=fixed_source_grid,
             adapt_image=adapt_image,
             noise_map=self.noise_map,
         )
         self.sim_obj = PixelizedLensSimulator(
             self.phys_model, sim_config,
         )
+        self._fixed_source_bbox = self.sim_obj.grid_builder.fixed_bounds(
+            self._validate_fixed_source_bbox(fixed_source_bbox)
+        )
         self.unmask = ~jnp.asarray(sim_config.mask, dtype=bool)
         self.data_1d = self.image_data[self.unmask]
         self.noise_1d = self.noise_map[self.unmask]
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
         source_n = int(self.source_model.n)
-        if self.sim_obj.grid_builder.config is not None and self._fixed_source_bbox is not None:
-            raise ValueError("fixed_source_bbox cannot specify a fixed mixture_cdf grid")
         self._adapt_brightness = prepare_adapt_image(
             adapt_image, self.image_data, self.noise_map, self.sim_obj,
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,

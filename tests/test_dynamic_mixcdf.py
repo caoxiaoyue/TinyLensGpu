@@ -1,4 +1,4 @@
-"""Dynamic MixCDF source geometry and reconstruction."""
+"""Dynamic and fixed MixCDF source geometry and reconstruction."""
 
 import jax
 import jax.numpy as jnp
@@ -63,7 +63,7 @@ def test_sparse_marginals_are_normalized_and_invertible(mix, weight):
             )
 
 
-def _model(reference, interpolation="bilinear", backend=None, **kwargs):
+def _model(reference, interpolation="bilinear", backend=None, rho=0.0, **kwargs):
     from TinyLensGpu.Inference import ParamU
     from TinyLensGpu.ObservationModel import PixelizedImageProbModel
     from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
@@ -73,6 +73,7 @@ def _model(reference, interpolation="bilinear", backend=None, **kwargs):
     source = PixelizedSourceModel(
         n=7,
         log_lambda_reg=0.0,
+        adaptive_reg_rho=rho,
         source_grid_type="mixture_cdf",
         interpolation=interpolation,
     )
@@ -236,3 +237,99 @@ def test_stencil_reproduces_affine_unit_brightness_inside_grid(interpolation):
     unit = jnp.linspace(0.0, 1.0, 17)
     brightness = (unit[None, :] + 2 * unit[:, None]).ravel()
     np.testing.assert_allclose(jnp.sum(weights * brightness[indices]), 1.67, atol=2e-6)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operator", [False, True])
+def test_fixed_mixcdf_reuses_reference_map_while_rays_and_image_move(operator):
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
+    )
+
+    reference = np.zeros((7, 7))
+    reference[2, 4] = 9.0
+    theta = jnp.array([0.137])
+    original = jax.jit(_model(reference).evaluate)(theta)
+    grid = original.source_grid
+    fixed = _model(
+        None,
+        backend=PixelizedImageProbModelOperator if operator else None,
+        fixed_source_grid=grid,
+    )
+    evaluate = jax.jit(fixed.evaluate)
+    same = evaluate(theta)
+    trial = evaluate(jnp.array([0.21]))
+    np.testing.assert_allclose(same.model_image, original.model_image, atol=2e-4)
+    assert not np.allclose(trial.model_image, same.model_image)
+    np.testing.assert_array_equal(trial.source_grid.coordinates, grid.coordinates)
+    for axis in ("x_map", "y_map"):
+        points = jnp.linspace(-2, 2, 31)
+        np.testing.assert_array_equal(
+            getattr(trial.source_grid, axis).forward(points),
+            getattr(grid, axis).forward(points),
+        )
+    rays = fixed.phys_model.deflection
+    x, y = jnp.array([1.0]), jnp.array([0.5])
+    assert not np.allclose(rays(x, y, theta), rays(x, y, jnp.array([0.21])))
+
+
+@pytest.mark.boundary
+def test_fixed_mixcdf_requires_complete_consistent_reference_geometry():
+    grid = MixtureCDFConfig().grid(
+        7, (-1.0, 1.0, -1.0, 1.0), jnp.array([0.4]), jnp.array([-0.3]), jnp.ones(1)
+    )
+    for invalid in (
+        (grid.x_axis, grid.y_axis),
+        grid._replace(x_map=None),
+        grid._replace(y_map=grid.y_map._replace(coefficients=None)),
+        grid._replace(y_axis=grid.y_axis[:-1]),
+        grid._replace(x_axis=grid.x_axis[::-1]),
+        grid._replace(y_map=grid.x_map),
+    ):
+        with pytest.raises(ValueError, match="fixed_source_grid"):
+            _model(None, fixed_source_grid=invalid)
+    with pytest.raises(ValueError, match="fixed_source_bbox"):
+        _model(None, fixed_source_grid=grid, fixed_source_bbox=(-1, 1, -1, 1))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operator", [False, True])
+def test_fixed_mixcdf_projects_brightness_at_trial_mass(operator):
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
+    )
+
+    reference = np.arange(49.0).reshape(7, 7) / 10
+    theta = jnp.array([0.137])
+    dynamic, diagnostics = _model(reference, rho=0.5).evaluate_with_diagnostics(theta)
+    fixed = _model(
+        reference,
+        backend=PixelizedImageProbModelOperator if operator else None,
+        fixed_source_grid=dynamic.source_grid,
+        rho=0.5,
+    )
+    _, same = fixed.evaluate_with_diagnostics(theta)
+    _, trial = fixed.evaluate_with_diagnostics(jnp.array([0.21]))
+    np.testing.assert_allclose(
+        same.regularization_scale, diagnostics.regularization_scale
+    )
+    assert not np.allclose(trial.regularization_scale, same.regularization_scale)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
+def test_fixed_mixcdf_mass_gradient_matches_centered_difference(interpolation):
+    with jax.experimental.enable_x64():
+        reference = np.arange(49.0).reshape(7, 7) / 10
+        grid = _model(reference).evaluate(jnp.array([0.137])).source_grid
+        fixed = _model(reference, interpolation, fixed_source_grid=grid, rho=0.5)
+
+        def score(gamma):
+            return fixed.evaluate(jnp.array([gamma])).log_evidence
+
+        gamma, step = 0.171, 1e-6
+        derivative = jax.jit(jax.grad(score))(gamma)
+        evaluate = jax.jit(score)
+        finite = (evaluate(gamma + step) - evaluate(gamma - step)) / (2 * step)
+        assert abs(derivative) > 1e-3
+        np.testing.assert_allclose(derivative, finite, atol=2e-6, rtol=2e-5)

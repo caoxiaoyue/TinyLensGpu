@@ -46,7 +46,7 @@ class PixelizedSourceModel(ck.Module):
         values strengthen regularization in regions with faint projected
         reference brightness.
     source_grid_type : str, optional
-        "uniform" (default) or "mixture_cdf". The latter uses the observed
+        "uniform" (default) or "mixture_cdf". Dynamic MixCDF uses the observed
         adapt_image and noise_map even with adaptive_reg_rho set to zero.
     mixture_cdf_config : MixtureCDFConfig, optional
         Static kernel and seed settings for a dynamic mixture_cdf grid.

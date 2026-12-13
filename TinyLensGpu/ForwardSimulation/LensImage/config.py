@@ -7,6 +7,7 @@ simulations, including coordinate grids, PSF kernels, and masks.
 
 import jax.numpy as jnp
 from jax import Array
+from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFGrid
 from typing import Optional, Tuple, Union, cast
 
 
@@ -141,6 +142,7 @@ class SimulatorConfig:
         source_support_mask: Optional[Array] = None,
         adapt_image: Optional[Array] = None,
         noise_map: Optional[Array] = None,
+        fixed_source_grid: Optional[MixtureCDFGrid] = None,
     ) -> None:
         """
         Initialize a `SimulatorConfig` instance with validated configuration.
@@ -175,9 +177,12 @@ class SimulatorConfig:
             zeroed in the pre-PSF lens mapping before PSF convolution; ``None``
             (default) imposes no explicit image-plane support restriction.
         adapt_image, noise_map : array_like, optional
-            Native brightness reference and noise required for MixCDF placement,
+            Native brightness reference and noise required for dynamic MixCDF placement,
             even when luminosity-weighted regularization is disabled.
+        fixed_source_grid : MixtureCDFGrid, optional
+            Reference axes and maps to reuse for all trial lenses.
         """
+        self.fixed_source_grid = fixed_source_grid
         self.adapt_image = adapt_image
         self.noise_map = noise_map
         self.dpix = dpix
