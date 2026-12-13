@@ -1,0 +1,118 @@
+"""Prior-whitened and paired SLQ for proposal-dependent source priors."""
+
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+from jax import Array
+
+from ._slq_block_factors import (
+    apply_cr_linv,
+    apply_cr_linvT,
+    cr_permutation,
+    factor_cr,
+    pair_second_order_rows,
+)
+from ._slq_exact_small import EXACT_SMALL_GRID_MAX_N
+from ._slq_krylov import make_2d_probing_vectors, probing_slq_trace_log
+
+
+class SourceLogdets(NamedTuple):
+    prior: Array
+    curvature: Array
+    ratio: Array
+
+
+def _prior_factor(bands, n):
+    """Factor the current unit-strength precision without numerical damping."""
+    rows = jax.vmap(jnp.diag)(bands.diagonal.reshape(n, n))
+    for offset, band in enumerate(bands.horizontal, 1):
+        i = jnp.arange(n - offset)
+        rows = rows.at[:, i, i + offset].set(band)
+        rows = rows.at[:, i + offset, i].set(band)
+    if len(bands.vertical) == 1:
+        lower = jax.vmap(jnp.diag)(bands.vertical[0])
+    else:
+        rows, lower, _ = pair_second_order_rows(rows, *bands.vertical)
+    return factor_cr(rows, lower, allow_jitter=False)
+
+
+def source_slq(operator, diagonal, simulator, *, stride, steps, seed):
+    """Compute scaled log determinants using the proposal's precision bands.
+
+    Whiten the data by the prior and probe log(I + K) directly. This keeps
+    weak data contributions even when adding them to the prior rounds away.
+    Second-order float32 avoids unguarded factorization of a poorly conditioned
+    prior by probing both diagonally equilibrated operators instead.
+    """
+    data = operator.data
+    bands = data.regularization.scaled_bands
+    n = operator.spec.grid_size
+    if n <= EXACT_SMALL_GRID_MAX_N:
+        # Preserve the tiny-grid exact limit without assembling the design.
+        stride, steps = n, n * n
+    probes = jnp.asarray(
+        make_2d_probing_vectors(n, min(stride, n), seed=seed),
+        dtype=bands.diagonal.dtype,
+    )
+    steps = min(steps, n * n)
+
+    if len(bands.horizontal) == 2 and bands.diagonal.dtype == jnp.float32:
+        return _paired_slq(operator, diagonal, probes, steps)
+
+    if bands.horizontal:
+        levels, last, pivots = _prior_factor(bands, n)
+        prior = 2 * jnp.sum(jnp.log(pivots))
+        # Preserve the physical sublattice colors through the CR permutation.
+        pad = pivots.size - n * n
+        perm = cr_permutation(pivots.size // last.shape[0], last.shape[0])
+        probes = jnp.pad(probes, ((0, 0), (0, pad)))[:, perm]
+
+        def to_source(v):
+            return apply_cr_linvT(levels, last, v)[: n * n]
+
+        def to_probe(v):
+            return apply_cr_linv(levels, last, jnp.pad(v, (0, pad)))
+
+    else:
+        prior = jnp.sum(jnp.log(bands.diagonal))
+        scale = jax.lax.rsqrt(bands.diagonal)
+
+        def to_source(v):
+            return scale * v
+
+        to_probe = to_source
+
+    prior += n * n * jnp.log(data.lambda_reg)
+    inv_scale = data.regularization.inv_scale
+    weight = jax.lax.rsqrt(data.lambda_reg)
+    if inv_scale is not None:
+        weight = weight * inv_scale
+
+    def negative_data(v):
+        image = simulator.apply_source_data_forward(weight * to_source(v), data)
+        adjoint = simulator.apply_source_data_adjoint(image / data.noise_variance, data)
+        return -to_probe(weight * adjoint)
+
+    ratio = probing_slq_trace_log(negative_data, probes, steps, log_complement=True)
+    return SourceLogdets(prior, prior + ratio, ratio)
+
+
+def _paired_slq(operator, diagonal, probes, steps):
+    data = operator.data
+    bands = data.regularization.scaled_bands
+
+    def correction(action, diag):
+        scale = 1 / jnp.sqrt(diag)
+        return probing_slq_trace_log(lambda x: scale * action(scale * x), probes, steps)
+
+    prior_diagonal = data.lambda_reg * bands.diagonal
+    # Global strength cancels within the normalized prior.
+    prior_correction = correction(bands.matvec, bands.diagonal)
+    posterior_correction = correction(operator.matvec, diagonal)
+    prior = jnp.sum(jnp.log(prior_diagonal)) + prior_correction
+    posterior = jnp.sum(jnp.log(diagonal)) + posterior_correction
+    ratio = jnp.sum(jnp.log(diagonal / prior_diagonal)) + (
+        posterior_correction - prior_correction
+    )
+    return SourceLogdets(prior, posterior, ratio)
