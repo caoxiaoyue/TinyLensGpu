@@ -179,6 +179,6 @@ def _project_rays(ray_brightness, weights, indices, n_source, nsub, *, interpola
 def require_historical_prior(source):
     """Prevent image backends from silently ignoring source prior choices."""
     if source.regularization_geometry != "pixel":
-        raise ValueError("This image model only supports regularization_geometry='pixel'.")
+        raise ValueError("This path requires regularization_geometry='pixel'. Use Jacobi PCG for metric reconstruction.")
     if source.adaptive_reg_weighting != "node":
-        raise ValueError("This image model only supports adaptive_reg_weighting='node'.")
+        raise ValueError("This path requires adaptive_reg_weighting='node'. Use Jacobi PCG for derivative weighting.")

@@ -1,5 +1,7 @@
 """Pixel-unit and source-scale normalized finite differences on rectilinear source grids."""
 
+from typing import NamedTuple
+
 import jax
 import jax.numpy as jnp
 
@@ -30,6 +32,28 @@ def _curvature_rows(u, h, widths, transverse, area):
     return jnp.diff(slopes, axis=1) * jnp.sqrt(
         area * transverse[:, None] / widths[1:-1]
     )
+
+
+class PrecisionBands(NamedTuple):
+    """Symmetric axial precision. Upper bands omit out-of-grid entries."""
+
+    diagonal: jax.Array
+    horizontal: tuple[jax.Array, ...]
+    vertical: tuple[jax.Array, ...]
+
+    def matvec(self, values):
+        result = self.diagonal * values
+        for step, (horizontal, vertical) in enumerate(
+            zip(self.horizontal, self.vertical), 1
+        ):
+            n = horizontal.shape[0]
+            u = values.reshape(n, n)
+            out = result.reshape(n, n)
+            out = out.at[:, :-step].add(horizontal * u[:, step:])
+            out = out.at[:, step:].add(horizontal * u[:, :-step])
+            out = out.at[:-step, :].add(vertical * u[step:, :])
+            result = out.at[step:, :].add(vertical * u[:-step, :]).ravel()
+        return result
 
 
 class SourceRegularization:
@@ -152,6 +176,42 @@ class SourceRegularization:
         s = jnp.asarray(s, dtype=jnp.result_type(s, 1.0)).ravel()
         (action,) = jax.linear_transpose(self._rows, s)(self._rows(s))
         return self.strength * action
+
+    def bands(self, *, dtype, inv_scale=None):
+        """Recover all nonzero diagonals in constant probes and linear space.
+
+        Each row couples only axial neighbours up to two steps away. For
+        second order, x + 4y mod 11 assigns distinct colours to the centre
+        and offsets ±1, ±2, ±4, ±8. First order needs only five colours.
+        """
+        def apply(v):
+            if inv_scale is None:
+                return self.matvec_free(v)
+            return inv_scale * self.matvec_free(inv_scale * v)
+
+        radius = {"zero-order": 0, "first-order": 1, "second-order": 2}[
+            self.regularization_type
+        ]
+        if radius == 0:
+            return PrecisionBands(apply(jnp.ones(self.n**2, dtype)), (), ())
+        stride, count = (2, 5) if radius == 1 else (4, 11)
+        y, x = jnp.indices((self.n, self.n))
+        colours = (x + stride * y) % count
+        probes = jax.nn.one_hot(colours.ravel(), count, dtype=dtype).T
+        responses = jax.vmap(apply)(probes)
+
+        def band(dx, dy):
+            rows = slice(0, self.n - dy)
+            cols = slice(0, self.n - dx)
+            nodes = (y * self.n + x)[rows, cols]
+            return responses[colours[dy:, dx:], nodes]
+
+        steps = range(1, radius + 1)
+        return PrecisionBands(
+            band(0, 0).ravel(),
+            tuple(band(i, 0) for i in steps),
+            tuple(band(0, i) for i in steps),
+        )
 
     def matrix(self, *, dtype=None):
         """Materialize the dense precision using the same local differences."""

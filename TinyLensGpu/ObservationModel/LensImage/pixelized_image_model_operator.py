@@ -30,6 +30,7 @@ from TinyLensGpu.utils.cg_solver import (
     pcg_solve,
     pcg_solve_with_implicit_grad,
     PCGInfo,
+    JacobiPreconditioner,
     BlockSchurPreconditioner,
     FastBlockDiagPreconditioner,
     apply_preconditioner,
@@ -48,6 +49,7 @@ from TinyLensGpu.utils.schur_apg_solver import (
     schur_apg_nnls_solve_with_implicit_grad,
     SchurAPGInfo,
 )
+from TinyLensGpu.utils.inversion.metric_energy import SourceRegularization
 from TinyLensGpu.utils.inversion._reg_stencils import reg_matvec_2d
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
@@ -252,7 +254,9 @@ class PixelizedImageProbModelOperator(ck.Module):
     evidence_block_size : int, optional
         Source tile width for Overlap (default: 10), independent of
         the solver preconditioner block size.
-    preconditioner_type : {"gmg", "block"}, optional
+    preconditioner_type : {"gmg", "block", "jacobi"}, optional
+        Select "jacobi" for source-only PCG reconstruction with any prior.
+        It uses the exact scaled curvature diagonal and excludes evidence.
         Source preconditioner for PCG, PNPG, and Schur-APG. The default
         ``"gmg"`` builds a Galerkin Geometric Multigrid V-cycle preconditioner
         with Cauchy-Schwarz lumped data bounds on larger grids, and
@@ -369,8 +373,8 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
         if evidence_logdet not in ("slq", "overlap", "block"):
             raise ValueError("evidence_logdet must be 'slq', 'overlap', or 'block'.")
-        if preconditioner_type not in ("gmg", "block"):
-            raise ValueError("preconditioner_type must be 'gmg' or 'block'.")
+        if preconditioner_type not in ("gmg", "block", "jacobi"):
+            raise ValueError("preconditioner_type must be 'gmg', 'block' or 'jacobi'.")
         if (
             isinstance(evidence_block_size, bool)
             or not isinstance(evidence_block_size, Integral)
@@ -434,7 +438,12 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
 
         source_n = int(self.source_model.n)
-        require_historical_prior(self.source_model)
+        self._use_jacobi = preconditioner_type == "jacobi"
+        if self._use_jacobi:
+            if self.has_lens_light or solver_type != "pcg":
+                raise ValueError("Jacobi requires source-only PCG.")
+        else:
+            require_historical_prior(self.source_model)
         self.reg_type = self.source_model.regularization_type
         default_stride, default_steps = _DEFAULT_SLQ_BUDGETS.get(self.reg_type, (4, 12))
         if slq_probing_stride is None:
@@ -443,7 +452,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             slq_lanczos_steps = default_steps
         self.slq_probing_stride = int(slq_probing_stride)
         self.slq_lanczos_steps = int(slq_lanczos_steps)
-        self.reg_builder = FiniteDifferenceRegularization(
+        self.reg_builder = None if self._use_jacobi else FiniteDifferenceRegularization(
             source_n,
             self.reg_type,
         )
@@ -473,8 +482,8 @@ class PixelizedImageProbModelOperator(ck.Module):
             self.preconditioner_type == "gmg"
             and source_n > min(self.block_size, _SMALL_GRID_BLOCK_MAX_N)
         )
-        self._needs_blocks = (not self._use_gmg) or (evidence_logdet == "block")
-        self._needs_lumped_diag = self._use_gmg or (evidence_logdet == "slq")
+        self._needs_blocks = not self._use_jacobi and (not self._use_gmg or evidence_logdet == "block")
+        self._needs_lumped_diag = self._use_gmg or (not self._use_jacobi and evidence_logdet == "slq")
 
         # PCG settings
         self.pcg_max_iter = 400
@@ -574,14 +583,14 @@ class PixelizedImageProbModelOperator(ck.Module):
                     if self._adapt_brightness is not None:
                         projected_brightness = self._project_reference(op_data, bbox)
             fixed_geometry = (bbox, mapping[0]) if mapping is not None else None
-            if evidence_logdet == "overlap":
+            if not self._use_jacobi and evidence_logdet == "overlap":
                 self._overlap_logdet = OverlapLogdet(
                     self.sim_obj, self.reg_builder, self.noise_1d,
                     self.evidence_block_size,
                     fixed_geometry=fixed_geometry,
                     initial_bbox=bbox,
                 )
-            elif evidence_logdet == "slq":
+            elif not self._use_jacobi and evidence_logdet == "slq":
                 self._slq_logdet = ProbingSLQLogdet(
                     self.sim_obj, self.reg_builder, self.noise_1d,
                     probing_stride=self.slq_probing_stride,
@@ -590,7 +599,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     fixed_geometry=fixed_geometry,
                 )
             rho = self.source_model.adaptive_reg_rho
-            if bbox is not None:
+            if bbox is not None and not self._use_jacobi:
                 base_reg_data = self._regularization_data(scale=None)
                 blocks = (
                     self.reg_builder.block_matrices(
@@ -781,6 +790,44 @@ class PixelizedImageProbModelOperator(ck.Module):
     # ------------------------------------------------------------------
     # Regularization matrix
     # ------------------------------------------------------------------
+
+    def _source_prior_data(self, bbox, scale):
+        """Bind unit-strength scaled precision to this proposal's physical axes."""
+        source = self.source_model
+        grid = getattr(bbox, "grid", None)
+        inv_scale, _ = safe_inv_scale(scale)
+        weighted = source.adaptive_reg_weighting == "derivative" and self.reg_type != "zero-order"
+        prior = SourceRegularization(
+            source.n, self.reg_type,
+            regularization_geometry=source.regularization_geometry,
+            adaptive_reg_weighting=source.adaptive_reg_weighting,
+            source_bbox=bbox,
+            source_axes=None if grid is None else (grid.x_axis, grid.y_axis),
+            scale=scale if weighted else None, strength=1.0,
+        )
+        bands = prior.bands(
+            dtype=self._reg_dtype(scale, bbox),
+            inv_scale=inv_scale if weighted else None,
+        )
+        return RegData(scale, inv_scale, bands)
+
+    def _source_diagonal(self, op_data, reg_data, strength, z_space):
+        data = self.sim_obj.compute_full_data_diagonal(op_data, self.noise_1d)
+        if z_space and reg_data.inv_scale is not None:
+            data = data * reg_data.inv_scale**2
+        return data + strength * reg_data.prior_diagonal(z_space=z_space)
+
+    @ck.forward
+    def source_curvature(self, *, z_space=False):
+        """Return the matrix-free source curvature and its exact diagonal."""
+        bbox, op_data, *_ = self._mapping_terms()
+        scale = self._get_reg_scale(op_data, bbox)
+        reg_data = self._source_prior_data(bbox, scale)
+        strength = jnp.exp(self.source_model.log_lambda_reg.value)
+        operator = self.sim_obj.build_source_curvature_operator(
+            self.noise_1d, *bbox, strength, reg_data, op_data, z_space=z_space,
+        )
+        return operator, self._source_diagonal(op_data, reg_data, strength, z_space)
 
     def _regularization_data(
         self, scale: Array | None = None,
@@ -1046,7 +1093,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         inv_scale = reg_data.inv_scale
         if inv_scale is None and reg_data.scale is not None:
             inv_scale, _ = safe_inv_scale(reg_data.scale)
-            reg_data = RegData(reg_data.scale, inv_scale)
+            reg_data = reg_data._replace(inv_scale=inv_scale)
 
         if self.has_lens_light:
             operator, b, _ = self.sim_obj.build_joint_system(
@@ -1214,8 +1261,9 @@ class PixelizedImageProbModelOperator(ck.Module):
         return self.reg_builder.logdet_blocks(blocks)
 
     def _uniform_reg_matvec(self, z: Array, reg_data: RegData) -> Array:
-        """Apply uniform symmetric ``Q0_sym @ z``."""
-        del reg_data
+        """Apply the unit-strength precision in scaled coordinates."""
+        if reg_data.scaled_bands is not None:
+            return reg_data.prior_matvec(z, z_space=True)
         if self.reg_type == "zero-order":
             return z
         n = self.sim_obj.source_n
@@ -1224,8 +1272,10 @@ class PixelizedImageProbModelOperator(ck.Module):
         ).ravel()
 
     def _reg_matvec(self, source: Array, reg_data: RegData) -> Array:
-        """Apply symmetric congruence regularization ``D Q0_sym D @ source``."""
+        """Apply the unit-strength precision in physical coordinates."""
         scale = reg_data.scale
+        if reg_data.scaled_bands is not None:
+            return reg_data.prior_matvec(source)
         if self.reg_type == "zero-order":
             if scale is None:
                 return source
@@ -1249,6 +1299,9 @@ class PixelizedImageProbModelOperator(ck.Module):
         reg_blocks,
     ):
         """Build the ``z``-space source preconditioner and optional block Cholesky factors."""
+        if self._use_jacobi:
+            diagonal = self._source_diagonal(op_data, reg_data, lambda_reg, True)
+            return JacobiPreconditioner(diagonal), None, None
         inv_scale = reg_data.inv_scale
         if inv_scale is None and reg_data.scale is not None:
             inv_scale, _ = safe_inv_scale(reg_data.scale)
@@ -1297,6 +1350,8 @@ class PixelizedImageProbModelOperator(ck.Module):
         return_details: bool = False, evidence_floor: Array | float | None = None,
     ) -> InversionResult | tuple[InversionResult, _EvaluationDetails]:
         """Prepare, solve and reconstruct once; optionally compute evidence."""
+        if self._use_jacobi and compute_evidence:
+            raise ValueError("Jacobi supports reconstruction only. Use reconstruct() without evidence.")
         log_lambda = jnp.asarray(self.source_model.log_lambda_reg.value)
         lambda_reg = jnp.exp(log_lambda)
         bbox, op_data, source_rhs, data_blocks, d_lfull, d_diag = self._mapping_terms()
@@ -1304,7 +1359,10 @@ class PixelizedImageProbModelOperator(ck.Module):
         logdet_h = None
         scale = self._get_reg_scale(op_data, bbox)
         inv_scale, scale_valid = safe_inv_scale(scale)
-        if self._prepared.regularization is not None:
+        if self._use_jacobi:
+            reg_data = self._source_prior_data(bbox, scale)
+            reg_blocks = None
+        elif self._prepared.regularization is not None:
             _, reg_blocks, logdet_h = self._prepared.regularization
             reg_data = RegData(scale, inv_scale)
         else:
@@ -1708,6 +1766,11 @@ class PixelizedImageProbModelOperator(ck.Module):
                 lens_light_image=_component_image(lens_component),
             )
         return result, diagnostics
+
+    @ck.forward
+    def reconstruct(self) -> InversionResult:
+        """Return physical brightness, model image, grid and status without evidence."""
+        return self._evaluate(compute_evidence=False)
 
     @ck.forward
     def forward_model(self, *, return_source=False, return_components=False):

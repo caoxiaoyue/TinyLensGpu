@@ -21,6 +21,12 @@ from TinyLensGpu.utils.curvature_operator import CurvatureOperator
 from TinyLensGpu.utils.gmg_preconditioner import GMGPreconditioner, apply_gmg
 
 
+class JacobiPreconditioner(NamedTuple):
+    """Diagonal of the system in solver coordinates."""
+
+    diagonal: Array
+
+
 class SourceBlockDiagPreconditioner(NamedTuple):
     """Stacked or ragged block-diagonal Cholesky preconditioner for source nodes."""
 
@@ -376,6 +382,9 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
     The Python type dispatch happens while tracing; all numerical work remains
     in JAX arrays and is accelerator compatible.
     """
+    if isinstance(preconditioner, JacobiPreconditioner):
+        return rhs / preconditioner.diagonal
+
     if isinstance(preconditioner, GMGPreconditioner):
         return apply_gmg(preconditioner, rhs)
 
@@ -512,6 +521,9 @@ def apply_preconditioner(preconditioner, rhs: Array) -> Array:
 
 def preconditioner_diagonal(preconditioner, size: int) -> Array:
     """Recover the diagonal of the SPD matrix represented by a preconditioner."""
+    if isinstance(preconditioner, JacobiPreconditioner):
+        return preconditioner.diagonal
+
     if isinstance(preconditioner, GMGPreconditioner):
         return preconditioner.diag_flat
 
@@ -847,6 +859,7 @@ def pcg_solve_with_implicit_grad(
 
 
 __all__ = [
+    "JacobiPreconditioner",
     "pcg_solve_with_implicit_grad", "MaskedPreconditioner",
     "MaskedBlockSchurPreconditioner", "build_masked_preconditioner",
     "build_dirichlet_masked_gmg",

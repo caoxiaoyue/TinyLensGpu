@@ -23,18 +23,21 @@ def model(
     weighting,
     *,
     gamma=None,
+    backend=PixelizedImageProbModel,
+    n=4,
     rho=2.3,
     envelope="asinh",
     strength=3.7,
     projection=3,
     interpolation="bilinear",
-    **fixed
+    solver_type="cholesky",
+    **fixed,
 ):
     if gamma is None:
         gamma = ParamU("gamma1", 0.1)
         gamma.to_dynamic()
     source = PixelizedSourceModel(
-        4,
+        n,
         log_lambda_reg=np.log(strength),
         source_grid_type=grid,
         regularization_geometry=geometry,
@@ -45,7 +48,7 @@ def model(
         adaptive_reg_projection_n=projection,
         interpolation=interpolation,
     )
-    return PixelizedImageProbModel(
+    return backend(
         image_data=DATA,
         noise_map=NOISE,
         mask=MASK,
@@ -54,7 +57,7 @@ def model(
         adapt_image=DATA + 0.5,
         psf_kernel=np.array([[0, 1, 0], [1, 6, 1], [0, 1, 0]]) / 10,
         phys_model=PhysicalModel(lens_mass=[Shear(gamma, 0.03)], source_light=[source]),
-        solver_type="cholesky",
+        solver_type=solver_type,
         **fixed,
     )
 
