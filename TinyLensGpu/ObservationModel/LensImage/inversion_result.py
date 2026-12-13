@@ -89,6 +89,11 @@ class InversionDiagnostics:
     evidence_valid: bool | None = None
     evidence_invalid_reason: str | None = None
     adaptive_reg_envelope: str = "asinh"
+    # Dense Gaussian terms in z = D s coordinates. Both determinants include
+    # global strength and any lens-light block. Source energy is sᵀ R s.
+    source_regularization_energy: float | None = None
+    scaled_prior_logdet: float | None = None
+    scaled_curvature_logdet: float | None = None
 
 
 __all__ = [
