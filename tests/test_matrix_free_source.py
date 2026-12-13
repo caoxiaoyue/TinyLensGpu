@@ -108,7 +108,7 @@ def test_source_system(order, weight, grid, geometry, fixed):
         )
 
 
-def test_exhausted_budget_is_visible_and_evidence_is_rejected():
+def test_exhausted_budget_is_visible_and_evidence_is_penalized():
     fit = operator_model("mixture_cdf", "metric_energy", 1, "derivative")
     fit.pcg_max_iter = 1
     theta = jnp.array([0.13])
@@ -119,8 +119,7 @@ def test_exhausted_budget_is_visible_and_evidence_is_rejected():
     assert result.log_evidence is None
     np.testing.assert_array_equal(result.model_image, 0)
     np.testing.assert_array_equal(result.source_pixels, 0)
-    with pytest.raises(ValueError, match="reconstruction only"):
-        fit.evaluate(theta)
+    assert fit.evaluate(theta).log_evidence == -1e10
 
 
 @pytest.mark.slow

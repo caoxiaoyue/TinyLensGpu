@@ -200,23 +200,22 @@ def test_missing_metric_box():
     ],
 )
 def test_operator_evidence_cannot_silently_substitute_historical_prior(selection):
-    from TinyLensGpu.PhysicalModel import PhysicalModel
+    from tests.test_dense_source_evidence import model
     from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
         PixelizedImageProbModelOperator,
     )
 
-    source = PixelizedSourceModel(4, log_lambda_reg=0.0, **selection)
-    phys = PhysicalModel(lens_mass=[], source_light=[source], lens_light=[])
-    image = np.ones((6, 6))
-    with pytest.raises(ValueError, match=next(iter(selection))):
-        PixelizedImageProbModelOperator(
-            image_data=image,
-            noise_map=image,
-            psf_kernel=np.ones((1, 1)),
-            dpix=0.1,
-            mask=image == 0,
-            phys_model=phys,
-        ).evaluate()
+    with jax.experimental.enable_x64():
+        args = (
+            "uniform",
+            selection.get("regularization_geometry", "pixel"),
+            2,
+            selection.get("adaptive_reg_weighting", "node"),
+        )
+        fit = model(*args, backend=PixelizedImageProbModelOperator, solver_type="pcg")
+        fit.pcg_rtol = 1e-10
+        theta = jnp.array([0.13])
+        np.testing.assert_allclose(fit(theta), model(*args)(theta), rtol=0, atol=1e-8)
 
 
 @pytest.mark.parametrize("weighting", ["node", "derivative"])
