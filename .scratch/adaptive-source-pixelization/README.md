@@ -21,3 +21,8 @@ These are retained summaries of exploratory compact EPL plus shear simulations. 
 ## Qualification inputs and outputs
 
 Use the [compact simulation](../../examples/pix_src_demo_operator/simple/pix_src_epl_sh_lens_light_compact/sim_data.py) as a starting point for paired injections. Record the generating truth, PSF, noise fields, masks and fit settings with each result. The implementation stages must provide regenerable inputs, commands and result summaries for the tests in the spec. No prototype checkout is required to read this record.
+
+The [strength calibration](../../docs/validation/source-strength-calibration.md)
+records the opt-in prior bounds, anchor sensitivity and replication command.
+The [CPU experiment](experiments/strength.py) generates the two EPL injections
+and checks the [retained measurements](experiments/strength.csv).
