@@ -1,0 +1,126 @@
+"""Replay actual diagnostic records at the fitted parameter point."""
+
+import pickle
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from TinyLensGpu.Inference import StagePosterior
+from TinyLensGpu.ObservationModel import PixelizedImageProbModel, replay_source_fit
+from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+    PixelizedImageProbModelOperator,
+)
+from TinyLensGpu.PhysicalModel import PhysicalModel, PixelizedSourceModel, Shear
+from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig
+
+
+def make_fit(adaptive, fixed=None):
+    image = np.arange(36, dtype=np.float32).reshape(6, 6) / 36
+    mask = np.eye(6, dtype=bool)
+    source = PixelizedSourceModel(
+        4,
+        log_lambda_reg=0.1,
+        strength_prior="calibrated" if adaptive else "historical",
+        regularization_geometry="metric_energy" if adaptive else "pixel",
+        regularization_type="first-order" if adaptive else "second-order",
+        adaptive_reg_weighting="derivative" if adaptive else "node",
+        adaptive_reg_envelope="pow1",
+        adaptive_reg_rho=1.2,
+        source_grid_type="mixture_cdf" if adaptive else "uniform",
+        mixture_cdf_config=MixtureCDFConfig(kernels_per_axis=5) if adaptive else None,
+        adaptive_reg_projection_n=3,
+        interpolation="cubic_hermite",
+    )
+    source.log_lambda_reg.to_dynamic()
+    backend = PixelizedImageProbModelOperator if adaptive else PixelizedImageProbModel
+    options = (
+        dict(slq_seed=13, fixed_source_grid=fixed)
+        if adaptive
+        else dict(fixed_source_bbox=(-1.0, 1.0, -1.0, 1.0))
+    )
+    return backend(
+        image,
+        np.full_like(image, 0.1),
+        np.ones((1, 1)),
+        0.2,
+        PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[source]),
+        mask=mask,
+        source_seed_mask=mask | mask[::-1],
+        source_support_mask=np.roll(mask, 1, 0),
+        nsub=2,
+        adapt_image=image**2,
+        **options,
+    )
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_replay_fitted_source(adaptive):
+    fit = make_fit(adaptive)
+    result, diagnostics = fit.evaluate_with_diagnostics(jnp.array([0.7]))
+    record = pickle.loads(pickle.dumps(diagnostics.source_record))
+
+    assert record["update"] == ("dynamic" if adaptive else "fixed")
+    assert record["strengths"]["log_lambda_reg"]["value"] == pytest.approx(0.7)
+    if adaptive:
+        np.testing.assert_allclose(
+            record["strengths"]["log_lambda_reg"]["limits"], np.log([1e-3, 1e5])
+        )
+        assert record["solver"]["slq_seed"] == 13
+    replay, theta = replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+    repeated, check = replay.evaluate_with_diagnostics(theta)
+    assert diagnostics.valid and check.valid
+    np.testing.assert_allclose(repeated.source_grid.x_axis, result.source_grid.x_axis)
+    np.testing.assert_allclose(repeated.source_pixels, result.source_pixels)
+    np.testing.assert_allclose(repeated.log_evidence, result.log_evidence)
+
+
+def test_strength_transfer_requires_original_convention():
+    fit = make_fit(False)
+    samples, weights = np.array([[0.4], [0.7]]), np.array([0.3, 0.7])
+    stage = StagePosterior.from_likelihood(fit, samples, weights)
+    saved = stage.schema()
+    restored = StagePosterior.from_schema(samples, weights, **saved)
+    for strength in (
+        restored.fixed("log_lambda_reg"),
+        restored.gaussian(
+            "log_lambda_reg", model="PixelizedSource", attr="log_lambda_reg"
+        ),
+    ):
+        source = PixelizedSourceModel(
+            4,
+            log_lambda_reg=strength,
+            regularization_geometry="pixel",
+            regularization_type="second-order",
+            adaptive_reg_weighting="node",
+            adaptive_reg_envelope="pow1",
+            adaptive_reg_projection_n=3,
+            interpolation="cubic_hermite",
+        )
+        assert source.log_lambda_reg is strength
+        if strength.dynamic:
+            np.testing.assert_allclose(strength.limits, np.log([1e-3, 1e4]))
+        with pytest.raises(ValueError, match="convention"):
+            PixelizedSourceModel(
+                4, log_lambda_reg=strength, regularization_geometry="metric_energy"
+            )
+    with pytest.raises(ValueError, match="source metadata"):
+        StagePosterior.from_schema(
+            samples, weights, param_names=["log_lambda_reg"]
+        ).fixed("log_lambda_reg")
+
+
+def test_fixed_mixcdf_replay_preserves_map_and_rejects_incomplete_record():
+    reference, _ = make_fit(True).evaluate_with_diagnostics(jnp.array([0.2]))
+    result, info = make_fit(True, reference.source_grid).evaluate_with_diagnostics(
+        jnp.array([0.8])
+    )
+    record = pickle.loads(pickle.dumps(info.source_record))
+    assert record["update"] == "fixed"
+    model, theta = replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+    replay = model.evaluate(theta)
+    np.testing.assert_allclose(replay.source_pixels, result.source_pixels)
+    np.testing.assert_allclose(replay.log_evidence, result.log_evidence)
+    record["source"].pop("adaptive_reg_weighting")
+    with pytest.raises(ValueError, match="source record"):
+        replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])

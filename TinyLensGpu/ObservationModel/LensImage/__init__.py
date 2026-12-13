@@ -2,6 +2,7 @@
 Image-based probability models for gravitational lensing.
 """
 
+from .source_record import replay_source_fit
 from .inversion_result import InversionDiagnostics, InversionResult, PositionDiagnostics
 from .parametric_image_model import ImageProbModel
 from .pixelized_image_model import PixelizedImageProbModel
@@ -28,6 +29,7 @@ __all__ = [
     'ImageProbModel',
     'InversionDiagnostics',
     'InversionResult',
+    'replay_source_fit',
     'LensLikelihood',  # Alias
     'MultiBandImageProbModel',
     'PixelizedImageProbModel',

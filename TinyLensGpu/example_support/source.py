@@ -88,7 +88,11 @@ def export_source_package(
     likelihood, medians, param_names, *, n, context="exporting source package",
     record_source_interpolation=False, record_adapt_image=False,
 ):
-    """Solve once and package the source and optional native reference arc."""
+    """Solve once and package physical axes and the replayable source record.
+
+    With record_adapt_image the producer record lives in reference_provenance
+    alongside the native arc identity. Otherwise it is stored at the top level.
+    """
     import jax.numpy as jnp
 
     theta = jnp.asarray([medians[name] for name in param_names])
@@ -99,7 +103,8 @@ def export_source_package(
     )
     pixels = np.asarray(result.source_pixels, dtype=np.float64)
     bbox = tuple(float(v) for v in result.source_bbox)
-    x, y = source_axes_from_bbox(bbox, n)
+    grid = result.source_grid
+    x, y = (np.asarray(axis, dtype=np.float64) for axis in (grid.x_axis, grid.y_axis))
     package = dict(
         source_pixels=pixels,
         source_image=pixels.reshape(n, n),
@@ -108,6 +113,9 @@ def export_source_package(
         source_y_axis=y,
         n=int(n),
     )
+    record = getattr(diagnostics, "source_record", None)
+    if record is not None:
+        package["source_record"] = record
     if record_source_interpolation or record_adapt_image:
         source_model = getattr(likelihood, "source_model", None)
         interpolation = getattr(source_model, "interpolation", "bilinear")
@@ -116,6 +124,7 @@ def export_source_package(
         from .adaptation import record_source_reference
 
         record_source_reference(likelihood, package, result, diagnostics, theta, param_names)
+        package.pop("source_record", None)
     return package
 
 
@@ -142,8 +151,20 @@ def validate_source_package(
     if missing:
         raise KeyError("Source package missing required keys: " + ", ".join(missing))
 
+    provenance = package.get("reference_provenance") or {}
+    record = package.get("source_record", provenance.get("source_record"))
+    if record is not None:
+        from TinyLensGpu.ObservationModel.LensImage.source_record import validate_source_record
+
+        validate_source_record(record)
+        interpolation = record["source"]["interpolation"]
+        if package.get("source_interpolation", interpolation) != interpolation:
+            raise ValueError("Source interpolation differs from the source record.")
+        metadata = {**package, "source_interpolation": interpolation}
+    else:
+        metadata = package
     resolve_source_interpolation(
-        source_interpolation, metadata=package, context="Source package"
+        source_interpolation, metadata=metadata, context="Source package"
     )
 
     n = int(package["n"])
@@ -187,8 +208,15 @@ def validate_source_package(
         raise ValueError(
             "Source package bbox does not match the fixed stage-A source bbox."
         )
-    if check_axes:
+    if record is not None:
+        grid = record["grid"]
+        expected_x_axis, expected_y_axis = grid.x_axis, grid.y_axis
+        if not np.allclose(bbox, [expected_x_axis[0], expected_x_axis[-1],
+                                  expected_y_axis[0], expected_y_axis[-1]]):
+            raise ValueError("Source bbox differs from the source record.")
+    elif check_axes:
         expected_x_axis, expected_y_axis = source_axes_from_bbox(bbox, n)
+    if check_axes or record is not None:
         for axis_name, expected_axis in (
             ("source_x_axis", expected_x_axis),
             ("source_y_axis", expected_y_axis),

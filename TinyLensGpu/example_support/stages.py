@@ -75,7 +75,7 @@ def save_stage(
                 log_z=stage_payload["log_z"],
                 stage_schema={
                     key: stage_payload[key]
-                    for key in ("param_names", "prior_specs")
+                    for key in ("param_names", "prior_specs", "source_metadata")
                     if key in stage_payload
                 },
                 extra=extra,
@@ -93,6 +93,8 @@ def save_stage(
             param_names=param_names, log_z=log_z,
             extra=extra,
         )
+        if stage is not None and stage.source_metadata is not None:
+            payload["source_metadata"] = stage.source_metadata
     with path.open("wb") as f:
         pickle.dump(payload, f)
     print(f"[{tag}] posterior saved to {config.output_dir}/stage_{tag}.pkl")
@@ -119,6 +121,7 @@ def stage_from_payload(payload: dict) -> StagePosterior:
     return StagePosterior.from_schema(
         payload["samples"],
         payload["weights"],
+        source_metadata=payload.get("source_metadata", schema.get("source_metadata")),
         prior_specs=prior_specs,
         param_names=None if prior_specs is not None else param_names,
         log_z=payload.get("log_z"),
