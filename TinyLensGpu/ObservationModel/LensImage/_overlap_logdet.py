@@ -145,6 +145,13 @@ def _concrete_bbox(bbox) -> tuple[float, float, float, float] | None:
 
 def _clamp_grid_coords(bx: Array, by: Array, bbox, n: int) -> tuple[Array, Array]:
     """Convert source-plane coordinates to clamped continuous source-grid indices."""
+    grid = getattr(bbox, "grid", None)
+    if grid is not None:
+        # Periodic colors and tile edges live in computational coordinates.
+        return (
+            (n - 1) * jnp.clip(grid.x_map.forward(bx), 0, 1),
+            (n - 1) * jnp.clip(grid.y_map.forward(by), 0, 1),
+        )
     xmin, xmax, ymin, ymax = bbox
     scale = float(max(n - 1, 1))
     dx = (xmax - xmin) / scale
@@ -572,10 +579,10 @@ class OverlapLogdet:
             raw_bands = self._builder.scaled_off_diagonal_bands(RegData(), strength_d)
         else:
             diagonal = strength_d * precision.diagonal.astype(dtype)
-            raw_bands = []
-            for step, (h, v) in enumerate(zip(precision.horizontal, precision.vertical), 1):
-                raw_bands.append((step, strength_d * jnp.pad(h, ((0, 0), (0, step))).ravel()))
-                raw_bands.append((step * self._n, strength_d * v.ravel()))
+            raw_bands = tuple(
+                (offset, strength_d * band)
+                for offset, band in precision.flat_bands(self._n)
+            )
         bands = tuple((offset, band.astype(dtype)) for offset, band in raw_bands)
         w = None if inv_scale is None else inv_scale.astype(dtype)
 
