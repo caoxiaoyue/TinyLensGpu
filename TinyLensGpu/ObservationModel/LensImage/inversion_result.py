@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isqrt
 from typing import NamedTuple
 
 from jax import Array
 
 from TinyLensGpu.utils.cg_solver import PCGInfo
+from TinyLensGpu.utils.lensing.mapping import UniformSourceGrid
 from TinyLensGpu.utils.pnpg_solver import PNPGInfo
 from TinyLensGpu.utils.schur_apg_solver import SchurAPGInfo
 
@@ -32,6 +34,11 @@ class InversionResult(NamedTuple):
     lens_amplitudes: Array | None
     source_bbox: tuple[Array, Array, Array, Array]
     solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None
+
+    @property
+    def source_grid(self) -> UniformSourceGrid:
+        """Physical axes and coordinates corresponding to the reconstructed pixels."""
+        return UniformSourceGrid.from_bbox(isqrt(self.source_pixels.shape[-1]), self.source_bbox)
 
 
 @dataclass(frozen=True)
