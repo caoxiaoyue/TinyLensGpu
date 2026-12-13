@@ -26,3 +26,9 @@ The [strength calibration](../../docs/validation/source-strength-calibration.md)
 records the opt-in prior bounds, anchor sensitivity and replication command.
 The [CPU experiment](experiments/strength.py) generates the two EPL injections
 and checks the [retained measurements](experiments/strength.csv).
+
+The [paired EPL recovery report](../../docs/validation/source-recovery.md)
+records the simulation matrix, replication results and coverage limits.
+Its [CPU scan](experiments/qualification.py) verifies 504 [fits](experiments/qualification.csv).
+The [paired reducer](experiments/recovery_summary.py) regenerates the
+[per-truth and aggregate measurements](experiments/recovery.csv).
