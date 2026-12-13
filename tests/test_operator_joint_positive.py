@@ -193,3 +193,39 @@ def test_exhausted_joint_budget(fixed, solver):
             result.model_image,
         ):
             np.testing.assert_array_equal(values, 0)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("solver", ["pcg", "pnpg", "schur_apg"])
+def test_joint_score_includes_foreground_schur_complement(solver):
+    with jax.experimental.enable_x64():
+        theta = jnp.array([0.13])
+        dense = model(
+            *ARGS,
+            solver_type="cholesky" if solver == "pcg" else "nnls",
+            lens_light=foreground(),
+            lens_light_regularization=EPSILON,
+        )
+        fit = model(
+            *ARGS,
+            backend=PixelizedImageProbModelOperator,
+            solver_type=solver,
+            lens_light=foreground(),
+            lens_light_regularization=EPSILON,
+            pnpg_rtol=1e-8,
+            schur_apg_rtol=1e-8,
+            slq_seed=17,
+        )
+        fit.pcg_rtol = 1e-11
+        expected, ref = dense.evaluate_with_diagnostics(theta)
+        result, diag = fit.evaluate_with_diagnostics(theta)
+        assert diag.valid and diag.evidence_valid
+        np.testing.assert_allclose(
+            result.log_evidence, expected.log_evidence, rtol=0, atol=1e-7
+        )
+        np.testing.assert_allclose(
+            [diag.scaled_prior_logdet, diag.scaled_curvature_logdet],
+            [ref.scaled_prior_logdet, ref.scaled_curvature_logdet],
+            rtol=0,
+            atol=1e-8,
+        )
