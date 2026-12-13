@@ -199,7 +199,7 @@ def test_missing_metric_box():
         {"adaptive_reg_weighting": "derivative"},
     ],
 )
-def test_operator_cannot_silently_substitute_historical_prior(selection):
+def test_operator_evidence_cannot_silently_substitute_historical_prior(selection):
     from TinyLensGpu.PhysicalModel import PhysicalModel
     from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
         PixelizedImageProbModelOperator,
@@ -216,7 +216,7 @@ def test_operator_cannot_silently_substitute_historical_prior(selection):
             dpix=0.1,
             mask=image == 0,
             phys_model=phys,
-        )
+        ).evaluate()
 
 
 @pytest.mark.parametrize("weighting", ["node", "derivative"])

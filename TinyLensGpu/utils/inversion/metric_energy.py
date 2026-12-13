@@ -6,8 +6,8 @@ import jax
 import jax.numpy as jnp
 
 from ._derivative_weighting import derivative_strengths
-from ._reg_stencils import difference_rows_2d
-from .regularization import VALID_REGULARIZATION_TYPES
+from ._reg_stencils import difference_rows_2d, precision_block
+from .regularization import VALID_REGULARIZATION_TYPES, map_source_blocks
 
 
 def validate_source_prior(regularization_geometry, adaptive_reg_weighting):
@@ -40,6 +40,18 @@ class PrecisionBands(NamedTuple):
     diagonal: jax.Array
     horizontal: tuple[jax.Array, ...]
     vertical: tuple[jax.Array, ...]
+
+    def principal_blocks(self, n, block_size):
+        """Partition the precision into principal blocks, including ragged edges."""
+        bands = []
+        for step, (h, v) in enumerate(zip(self.horizontal, self.vertical), 1):
+            bands.append((step, jnp.pad(h, ((0, 0), (0, step))).ravel()))
+            bands.append((step * n, jnp.pad(v, ((0, step), (0, 0))).ravel()))
+
+        def select(x, xe, y, ye, pixels):
+            return precision_block(self.diagonal, bands, pixels)
+
+        return map_source_blocks(n, block_size, select)
 
     def matvec(self, values):
         result = self.diagonal * values
