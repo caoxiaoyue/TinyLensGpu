@@ -863,3 +863,48 @@ def test_first_dense_request_is_jittable_and_differentiable(regularization_type)
     second = penalty(jnp.asarray(4.0))
     np.testing.assert_allclose(second, 4.0 * first, rtol=1e-6)
     np.testing.assert_allclose(jax.grad(penalty)(jnp.asarray(2.0)), first, rtol=1e-6)
+
+
+def _pixel_energy(values, order):
+    """Independent sum over grid lines, counting each corner on both axes."""
+    if order == "zero-order":
+        return np.sum(values**2)
+    total = 0.0
+    for lines in (values, values.T):
+        for line in lines:
+            total += line[0] ** 2 + line[-1] ** 2
+            slopes = np.diff(line)
+            if order == "first-order":
+                total += np.sum(slopes**2)
+            else:
+                total += slopes[0] ** 2 + slopes[-1] ** 2 + np.sum(np.diff(slopes)**2)
+    return total
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("order", ["zero-order", "first-order", "second-order"])
+@pytest.mark.parametrize("n", [2, 5])
+@pytest.mark.parametrize("envelope", [None, "asinh", "pow1"])
+def test_pixel_prior_actions_match_difference_sum(order, n, envelope):
+    with jax.experimental.enable_x64():
+        prior = FiniteDifferenceRegularization(n, order)
+        source = jnp.cos(1.7 * jnp.arange(n * n))
+        scale = None
+        if envelope:
+            scale = source_template_scale_map(
+                jnp.linspace(0, 1, n * n), n, rho=2.5, envelope=envelope,
+            ).astype(jnp.float64)
+        scaled = source if scale is None else scale * source
+        expected = _pixel_energy(np.asarray(scaled).reshape(n, n), order)
+        matrix = prior.matrix(scale=scale)
+        np.testing.assert_array_equal(matrix, matrix.T)
+        assert np.linalg.eigvalsh(matrix).min() > 0
+        action = jax.jit(prior.matvec_free)(source, scale=scale)
+        np.testing.assert_allclose(action, matrix @ source, atol=1e-12, rtol=1e-12)
+        factor = prior.apply_factor_free(source[:, None], prior.make_reg_data(scale=scale))
+        np.testing.assert_allclose(jnp.sum(factor**2), expected, rtol=1e-12)
+        np.testing.assert_allclose(source @ action, expected, rtol=1e-12)
+        energy = prior.quadratic_form_free(source, scale=scale)
+        np.testing.assert_allclose(energy, expected, rtol=1e-12)
+        reflected = scaled.reshape(n, n)[:, ::-1].ravel()
+        np.testing.assert_allclose(prior.quadratic_form_free(reflected), energy, rtol=1e-12)

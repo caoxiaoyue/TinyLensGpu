@@ -27,7 +27,10 @@ from TinyLensGpu.PhysicalModel import (
     SIE,
     SersicEllipse,
 )
-from TinyLensGpu.utils.inversion.regularization import ADAPTIVE_REG_ASINH_OMEGA
+from TinyLensGpu.utils.inversion.regularization import (
+    ADAPTIVE_REG_ASINH_OMEGA,
+    FiniteDifferenceRegularization,
+)
 
 
 def _build_fixture(
@@ -471,3 +474,46 @@ def test_congruence_overflowed_scale_rejects_across_all_backends(envelope, backe
             score, grad = jax.jit(jax.value_and_grad(model))(theta_bad)
         assert float(score) == -1.0e10
         assert bool(jnp.all(jnp.isnan(grad)))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("backend, expected_score", [
+    ("cholesky", 131.64145384394033),
+    ("pcg", 134.81381990219325),
+])
+def test_historical_pixel_prior_fit(backend, expected_score):
+    """Replay eddd504 in float64. Block and exact scores have distinct baselines."""
+    with jax.experimental.enable_x64():
+        image, noise, psf, dpix, mask, phys, bbox, reference = _build_fixture(
+            n_src=4, npix=16, reg_type="second-order", envelope="asinh", rho=1.5,
+            dynamic_mass=False, dynamic_lambda=False, dynamic_rho=False,
+        )
+        options = dict(
+            mask=mask, nsub=2, solver_type=backend,
+            fixed_source_bbox=bbox, adapt_image=reference,
+        )
+        if backend == "pcg":
+            model = PixelizedImageProbModelOperator(
+                image, noise, psf, dpix, phys, **options,
+                evidence_logdet="block", block_size=4, evidence_block_size=10,
+            )
+            model.pcg_rtol = 1e-9
+        else:
+            model = PixelizedImageProbModel(image, noise, psf, dpix, phys, **options)
+
+        result, diagnostics = model.evaluate_with_diagnostics()
+        assert diagnostics.valid and diagnostics.evidence_valid
+        expected_source = [
+            0.096309026137, 0.103513183544, 0.080736086475, 0.047247448914,
+            0.211827667610, 0.417236931563, 0.307780064842, 0.093858395351,
+            0.279537113224, 0.619747150927, 0.447933217327, 0.125919495025,
+            0.194737395895, 0.284953350352, 0.226838682230, 0.111773335358,
+        ]
+        # Allow iterative solve error and backend differences in reduction order.
+        np.testing.assert_allclose(result.source_pixels, expected_source, rtol=1e-7, atol=1e-8)
+        prior = FiniteDifferenceRegularization(4, "second-order")
+        energy = diagnostics.lambda_reg * prior.quadratic_form_free(
+            result.source_pixels, scale=diagnostics.regularization_scale.ravel(),
+        )
+        np.testing.assert_allclose(energy, 511.20264461413143, rtol=1e-7)
+        np.testing.assert_allclose(result.log_evidence, expected_score, rtol=1e-7)
