@@ -26,6 +26,8 @@ def fnnls_jax(Z: Array, x: Array) -> Tuple[Array, float]:
     3. The normal equations are globally rescaled so that the right-hand side
        has order-unity magnitude, which avoids premature convergence when the
        physical signal is very small in absolute units.
+    4. Tiny negative solver roundoff is set to zero without hiding materially
+       negative amplitudes that indicate a failed solve.
     """
     n = Z.shape[1]
     dtype = Z.dtype
@@ -66,6 +68,11 @@ def fnnls_jax(Z: Array, x: Array) -> Tuple[Array, float]:
         # O(1), especially if inactive dummy dimensions remain in the system.
         equation_scale = jnp.minimum(1e3 / jnp.maximum(rhs_max, eps), 1e10)
         d_scaled = jaxnnls.solve_nnls(equation_scale * ZTZ, equation_scale * ZTx)[0]
+        # A non-finite solution must remain visible to downstream validity checks.
+        finite_solution = jnp.all(jnp.isfinite(d_scaled))
+        roundoff = 8 * eps * jnp.max(jnp.abs(d_scaled))
+        tiny_negative = finite_solution & (d_scaled < 0.0) & (d_scaled >= -roundoff)
+        d_scaled = jnp.where(tiny_negative, 0.0, d_scaled)
         d_unscaled = d_scaled / safe_norms
         d = jnp.where(active, d_unscaled, 0.0)
         res = jnp.linalg.norm(x - Z @ d)
