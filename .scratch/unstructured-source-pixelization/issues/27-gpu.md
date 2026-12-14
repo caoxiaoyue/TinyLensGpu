@@ -5,7 +5,7 @@
 **Blocked by:** [18 Fit luminosity-weighted operator models](18-operator-luminosity.md), [22 Constrain source and foreground amplitudes](22-joint-positive.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 16, 25, 28, 39
 
@@ -13,3 +13,5 @@
 - [ ] Record device, software, precision, PSF, masks, effective rays, compilation and reuse, warm timings, memory, iterations and SLQ cost. Keep timing assertions in benchmarks.
 
 ## Comments
+
+Claimed on `t3/gpu-source-pixelization` from integration `0285ca5` for GPU 0.
