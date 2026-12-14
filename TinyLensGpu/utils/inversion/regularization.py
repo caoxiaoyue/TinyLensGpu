@@ -182,6 +182,20 @@ def map_source_blocks(n, block_size, build_block):
     return blocks, pixels
 
 
+class ScaledScatteredPrecision(NamedTuple):
+    """Represent a derivative-weighted physical prior in amplitude coordinates."""
+
+    physical: GraphPrecision | MLSPrecision
+    inv_scale: jax.Array
+
+    def matvec(self, values):
+        return self.inv_scale * self.physical.matvec(self.inv_scale * values)
+
+    @property
+    def diagonal(self):
+        return self.inv_scale**2 * self.physical.diagonal
+
+
 class RegData(NamedTuple):
     """Compact source regularisation data for matrix-free matvec / logdet.
 
@@ -192,7 +206,7 @@ class RegData(NamedTuple):
 
     scale: "jax.Array | None" = None
     inv_scale: "jax.Array | None" = None
-    scaled_bands: PrecisionBands | GraphPrecision | MLSPrecision | None = None  # unit-strength D⁻¹ R D⁻¹
+    scaled_bands: PrecisionBands | GraphPrecision | MLSPrecision | ScaledScatteredPrecision | None = None  # unit-strength D⁻¹ R D⁻¹
 
     def prior_matvec(self, values, *, z_space=False):
         """Apply the bound unit-strength precision in physical or scaled coordinates."""

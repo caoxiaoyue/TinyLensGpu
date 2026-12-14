@@ -40,6 +40,7 @@ def fit(
     seed=None,
     mass=None,
     fixed=None,
+    operator_options=None,
     **options
 ):
     from TinyLensGpu.ObservationModel import PixelizedImageProbModel
@@ -58,7 +59,13 @@ def fit(
         regularization_type="first-order" if method else "zero-order",
         **({"log_lambda_reg": np.log(2.5)} | options),
     )
-    return PixelizedImageProbModel(
+    cls = PixelizedImageProbModel
+    if operator_options is not None:
+        from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+            PixelizedImageProbModelOperator,
+        )
+        cls = PixelizedImageProbModelOperator
+    return cls(
         IMAGE,
         np.full_like(IMAGE, 0.2),
         np.ones((1, 1)),
@@ -71,6 +78,7 @@ def fit(
         source_seed_image=seed,
         nsub=1,
         fixed_source_grid=fixed,
+        **(operator_options or {}),
     )
 
 
