@@ -59,7 +59,7 @@ def explicit_precision(grid, config, strengths=None):
 
 def test_dense_sis_fit_and_evidence_include_graph_and_damping():
     from TinyLensGpu.ObservationModel import PixelizedImageProbModel
-    from TinyLensGpu.PhysicalModel import PhysicalModel, SIS
+    from TinyLensGpu.PhysicalModel import SIS, PhysicalModel
     from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceModel
 
     with jax.experimental.enable_x64():
@@ -169,3 +169,21 @@ def test_coincident_pair_with_supplied_area_keeps_two_proper_modes():
         modes = np.linalg.eigvalsh(precision)
         assert modes[0] == pytest.approx(0.0005, abs=1e-10)
         assert modes[1] > modes[0]
+
+
+def test_partial_chunk_preserves_graph_gradient_far_from_origin():
+    from TinyLensGpu.utils.inversion.graph_energy import graph_precision
+
+    with jax.experimental.enable_x64():
+        nodes = jnp.array([[10.0, 10.0], [11.0, 10.0], [10.0, 11.0], [11.0, 11.0]])
+        brightness = jnp.array([1.0, 0.0, 2.0, 3.0])
+
+        def energy(offset):
+            config = UnstructuredConfig(first_order_method="graph", chunk_size=3)
+            grid = UnstructuredGrid(nodes.at[0, 0].add(offset)).with_areas(config)
+            return brightness @ graph_precision(grid, config).apply(brightness)
+
+        derivative = jax.jit(jax.grad(energy))(0.0)
+        step = 1e-5
+        reference = (energy(step) - energy(-step)) / (2 * step)
+        np.testing.assert_allclose(derivative, reference, rtol=1e-6, atol=1e-9)
