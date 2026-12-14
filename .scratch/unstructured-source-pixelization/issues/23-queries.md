@@ -5,7 +5,7 @@
 **Blocked by:** [03 Recover local slopes with linear MLS](03-linear-mls.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 2, 33, 34, 35
 
@@ -13,3 +13,5 @@
 - [ ] Demonstrate transparent invalid regions, node overlays and caustics with a non-square node count.
 
 ## Comments
+
+Claimed on `t3/implement-pixelization-queries` from integration tip `6c1d3dd`.
