@@ -11,6 +11,7 @@ from jax import Array
 from TinyLensGpu.utils.cg_solver import PCGInfo
 from TinyLensGpu.utils.lensing.mapping import UniformSourceGrid
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFBounds, MixtureCDFGrid
+from TinyLensGpu.utils.lensing.unstructured import UnstructuredBounds, UnstructuredGrid
 from TinyLensGpu.utils.pnpg_solver import PNPGInfo
 from TinyLensGpu.utils.schur_apg_solver import SchurAPGInfo
 
@@ -36,12 +37,52 @@ class InversionResult(NamedTuple):
     source_bbox: tuple[Array, Array, Array, Array]
     solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None
 
+    @classmethod
+    def from_unstructured(
+        cls,
+        log_evidence: Array | None,
+        model_image: Array,
+        source_pixels: Array,
+        lens_amplitudes: Array | None,
+        source_grid: UnstructuredGrid,
+        solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None,
+    ) -> InversionResult:
+        """Keep native node ordering and use the bounding box only for extent."""
+        nodes = source_grid.nodes
+        if nodes.ndim != 2 or nodes.shape[1] != 2 or not nodes.shape[0]:
+            raise ValueError("nodes must have shape (N, 2) with N > 0")
+        _check_node_alignment(source_grid, source_pixels)
+        return cls(
+            log_evidence,
+            model_image,
+            source_pixels,
+            lens_amplitudes,
+            UnstructuredBounds.from_grid(source_grid),
+            solver_info,
+        )
+
     @property
-    def source_grid(self) -> UniformSourceGrid | MixtureCDFGrid:
-        """Physical axes and coordinates corresponding to the reconstructed pixels."""
+    def source_grid(self) -> UniformSourceGrid | MixtureCDFGrid | UnstructuredGrid:
+        """Physical coordinates corresponding to the reconstructed pixels."""
+        if isinstance(self.source_bbox, UnstructuredBounds):
+            _check_node_alignment(self.source_bbox.grid, self.source_pixels)
+            return self.source_bbox.grid
         if isinstance(self.source_bbox, MixtureCDFBounds):
             return self.source_bbox.grid
-        return UniformSourceGrid.from_bbox(isqrt(self.source_pixels.shape[-1]), self.source_bbox)
+        count = self.source_pixels.shape[-1]
+        side = isqrt(count)
+        if side * side != count:
+            raise ValueError("A non-square source requires explicit node coordinates")
+        return UniformSourceGrid.from_bbox(side, self.source_bbox)
+
+
+def _check_node_alignment(grid: UnstructuredGrid, source_pixels: Array) -> None:
+    """Include any batch dimensions added by JAX transformations."""
+    shape = grid.nodes.shape[:-1]
+    if grid.areas is None or grid.areas.shape != shape:
+        raise ValueError(f"areas must have shape {shape} matching nodes")
+    if source_pixels.shape != shape:
+        raise ValueError(f"source_pixels must have shape {shape} matching nodes")
 
 
 @dataclass(frozen=True)
