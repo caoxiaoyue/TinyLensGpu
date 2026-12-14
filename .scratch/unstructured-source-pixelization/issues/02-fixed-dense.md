@@ -5,7 +5,7 @@
 **Blocked by:** [01 Preserve non-square source results](01-results.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 1, 14, 20, 24, 33
 
@@ -14,3 +14,5 @@
 - [ ] Keep this early path explicitly scoped to the supported configuration. Do not silently substitute it for later first-order defaults.
 
 ## Comments
+
+Claimed on `t3/implement-fixed-dense-pixelization` at integration tip `130f9fe`.
