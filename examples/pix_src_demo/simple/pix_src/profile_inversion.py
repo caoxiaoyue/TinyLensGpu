@@ -106,7 +106,11 @@ def build_prob_model(regularization_type):
             prior_settings=[-6.907755278982137, 6.907755278982137],
             limits=[-13.815510557964274, 13.815510557964274],
     )
-    pix_src = PixelizedSourceModel(n=40, regularization_type=regularization_type, log_lambda_reg=log_lambda_reg)
+    pix_src = PixelizedSourceModel(
+        n=40, regularization_geometry="pixel", adaptive_reg_weighting="node",
+        strength_prior="historical", regularization_type=regularization_type,
+        log_lambda_reg=log_lambda_reg,
+    )
 
     phys_model = PhysicalModel(lens_mass=[sie], source_light=[pix_src], lens_light=[])
     sie.theta_E.to_dynamic()

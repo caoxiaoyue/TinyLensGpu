@@ -21,6 +21,7 @@ def _problem(dtype="float64", *, source_interpolation="bilinear", **kwargs):
         lambda bx, by: (jnp.full_like(bx, 1.2), jnp.full_like(by, -0.8)),
         lambda_amplitude=0.4,
         source_regularization="zero-order",
+        regularization_geometry="pixel", adaptive_reg_weighting="node",
         **kwargs,
     )
 

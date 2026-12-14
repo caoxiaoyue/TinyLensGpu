@@ -71,7 +71,7 @@ def test_export_and_freeze_physical_maps():
         {"adaptive_reg_projection_n": 3},
         {"regularization_geometry": "pixel"},
         {"adaptive_reg_weighting": "node"},
-        {"strength_prior": "calibrated"},
+        {"strength_prior": "historical"},
     ],
 )
 def test_checkpoint_changes_with_source_objective(change):
@@ -146,3 +146,18 @@ def test_saved_posterior_transfers_strength_to_operator(tmp_path, include_schema
     )
     _, diagnostics = replay.evaluate_with_diagnostics()
     assert diagnostics.lambda_reg == pytest.approx(np.exp(0.3))
+
+
+def test_resume_requires_matching_source_settings():
+    from TinyLensGpu.example_support import require_stage_source
+
+    current = PixelizedSourceModel(5)
+    historical = PixelizedSourceModel(
+        5, regularization_geometry="pixel", regularization_type="second-order",
+        adaptive_reg_weighting="node", strength_prior="historical",
+    )
+    payload = {"extra": {"source_settings": historical.source_settings}}
+    require_stage_source(payload, historical)
+    for cached in (payload, {"extra": {}}):
+        with pytest.raises(ValueError, match="source settings"):
+            require_stage_source(cached, current)

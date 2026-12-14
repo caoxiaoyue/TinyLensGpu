@@ -71,8 +71,9 @@ def test_replay_fitted_source(adaptive):
     repeated, check = replay.evaluate_with_diagnostics(theta)
     assert diagnostics.valid and check.valid
     np.testing.assert_allclose(repeated.source_grid.x_axis, result.source_grid.x_axis)
-    np.testing.assert_allclose(repeated.source_pixels, result.source_pixels)
-    np.testing.assert_allclose(repeated.log_evidence, result.log_evidence)
+    # Float32 CUDA reductions can differ by a few ulps on host round trips.
+    np.testing.assert_allclose(repeated.source_pixels, result.source_pixels, atol=2e-6)
+    np.testing.assert_allclose(repeated.log_evidence, result.log_evidence, rtol=2e-6)
 
 
 def test_strength_transfer_requires_original_convention():
@@ -119,8 +120,50 @@ def test_fixed_mixcdf_replay_preserves_map_and_rejects_incomplete_record():
     assert record["update"] == "fixed"
     model, theta = replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
     replay = model.evaluate(theta)
-    np.testing.assert_allclose(replay.source_pixels, result.source_pixels)
-    np.testing.assert_allclose(replay.log_evidence, result.log_evidence)
+    np.testing.assert_allclose(replay.source_pixels, result.source_pixels, atol=2e-6)
+    np.testing.assert_allclose(replay.log_evidence, result.log_evidence, rtol=2e-6)
     record["source"].pop("adaptive_reg_weighting")
+    with pytest.raises(ValueError, match="source record"):
+        replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+
+
+@pytest.mark.parametrize("backend", [PixelizedImageProbModel, PixelizedImageProbModelOperator])
+def test_fresh_uniform_fit_records_resolved_defaults(backend):
+    image = np.arange(36, dtype=np.float32).reshape(6, 6) / 36
+    source = PixelizedSourceModel(4, log_lambda_reg=0.1)
+    source.log_lambda_reg.to_dynamic()
+    model = backend(
+        image, np.full_like(image, 0.1), np.ones((1, 1)), 0.2,
+        PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[source]),
+    )
+    result, info = model.evaluate_with_diagnostics(jnp.array([0.7]))
+    record = info.source_record
+    assert info.valid
+    assert record["update"] == "dynamic"
+    assert record["observation"]["nsub"] == 1
+    assert record["strengths"]["adaptive_reg_rho"]["value"] == 0
+    np.testing.assert_allclose(record["strengths"]["log_lambda_reg"]["limits"], np.log([1e-3, 1e5]))
+    assert record["source"] == dict(
+        n=4, source_grid_type="uniform", mixture_cdf_config=None,
+        interpolation="bilinear", regularization_geometry="metric_energy",
+        regularization_type="first-order", adaptive_reg_weighting="derivative",
+        adaptive_reg_envelope="asinh", adaptive_reg_projection_n=4,
+    )
+    replay, theta = replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+    repeated = replay.evaluate(theta)
+    np.testing.assert_allclose(repeated.source_pixels, result.source_pixels, atol=2e-6)
+    np.testing.assert_allclose(repeated.log_evidence, result.log_evidence, rtol=2e-6)
+
+
+def test_legacy_record_cannot_inherit_new_defaults():
+    from TinyLensGpu.utils.provenance import artifact_fingerprint
+
+    _, info = make_fit(False).evaluate_with_diagnostics(jnp.array([0.7]))
+    record = dict(info.source_record)
+    record.pop("fingerprint")
+    # Simulate a producer whose own intact schema omitted the convention.
+    record["source"] = dict(record["source"])
+    record["source"].pop("adaptive_reg_weighting")
+    record["fingerprint"] = artifact_fingerprint(record)
     with pytest.raises(ValueError, match="source record"):
         replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])

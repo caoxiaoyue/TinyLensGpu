@@ -40,6 +40,7 @@ from TinyLensGpu.example_support import (
     run_sampling,
     save_stage,
     load_stage,
+    require_stage_source,
     draw_image_panel,
     require_valid_reconstruction,
     resolve_source_interpolation,
@@ -83,6 +84,15 @@ def _run_sampler(likelihood, n_live: int, n_eff: int, tag: str, vectorized: bool
         SamplingConfig(n_live=n_live, n_eff=n_eff, vectorized=vectorized,
                        n_batch=100 if vectorized else None),
         tag=tag, sampler_factory=Sampler,
+    )
+
+
+def _pixelized_source(source_interpolation, lam=None):
+    return PixelizedSourceModel(
+        n=30,
+        log_lambda_reg=lam,
+        regularization_type="first-order",
+        interpolation=resolve_source_interpolation(source_interpolation),
     )
 
 
@@ -754,11 +764,7 @@ def build_stage_m1_likelihood(
     )
     lam.to_dynamic()
 
-    pix_src = PixelizedSourceModel(n=30,
-        log_lambda_reg=lam,
-        regularization_type="first-order",
-        interpolation=resolve_source_interpolation(source_interpolation),
-    )
+    pix_src = _pixelized_source(source_interpolation, lam)
     phys = PhysicalModel(
         lens_mass=[sie, shear],
         source_light=[pix_src],
@@ -839,6 +845,7 @@ def run_stage_m1(image_data, noise_map, psf_kernel, feature_mask,
     _dump_stage(
         "m1", None, None, ["log_lambda_reg"], log_ev_best,
         extra=dict(
+            source_settings=likelihood.source_model.source_settings,
             lambda_best=lam_best,  # log-space
             lambda_grid_coarse=np.asarray(lam_grid_coarse, dtype=np.float64),
             log_ev_coarse=np.asarray(log_ev_coarse, dtype=np.float64),
@@ -874,11 +881,7 @@ def build_stage_m2_likelihood(
     # ParamU(name, value) with non-None value is static by construction
     lam = ParamU("log_lambda_reg", float(lambda_fixed))
 
-    pix_src = PixelizedSourceModel(n=30,
-        log_lambda_reg=lam,
-        regularization_type="first-order",
-        interpolation=resolve_source_interpolation(source_interpolation),
-    )
+    pix_src = _pixelized_source(source_interpolation, lam)
     phys = PhysicalModel(
         lens_mass=[epl, shear],
         source_light=[pix_src],
@@ -924,10 +927,15 @@ def run_stage_m2(image_data, noise_map, psf_kernel, feature_mask,
     names, logz = list(stage.param_names), stage.log_z
     _print_summary("stage-M2", samples, weights, names)
     medians = _posterior_median(samples, weights, names)
-    _dump_stage("m2", samples, weights, names, logz, extra=dict(
-        medians=medians,
-        lambda_fixed=lambda_fixed,
-    ), source_interpolation=likelihood.source_model.interpolation)
+    _dump_stage(
+        "m2", samples, weights, names, logz,
+        extra=dict(
+            source_settings=likelihood.source_model.source_settings,
+            medians=medians,
+            lambda_fixed=lambda_fixed,
+        ),
+        source_interpolation=likelihood.source_model.interpolation,
+    )
     try:
         _plot_pix_stage("stage-M2", likelihood, medians, names,
                         str(OUT_DIR / "stage_m2_model.png"))
@@ -991,6 +999,7 @@ def main(skip_done: bool = False, *, source_interpolation=None):
     if skip_done and (OUT_DIR / "stage_m1.pkl").exists():
         print("[stage-M1] loading cached output/stage_m1.pkl")
         d = _load_stage("m1", **source_options)
+        require_stage_source(d, _pixelized_source(source_interpolation))
         lambda_m1 = d["extra"]["lambda_best"]
     else:
         lambda_m1 = run_stage_m1(
@@ -1009,6 +1018,9 @@ def main(skip_done: bool = False, *, source_interpolation=None):
     if skip_done and (OUT_DIR / "stage_m2.pkl").exists():
         print("[stage-M2] loading cached output/stage_m2.pkl")
         d = _load_stage("m2", **source_options)
+        require_stage_source(d, _pixelized_source(source_interpolation))
+        if d["extra"].get("lambda_fixed") != lambda_m1:
+            raise ValueError("Cached M2 strength differs from M1. Refit without --skip-done.")
         samples_m2, weights_m2, names_m2 = d["samples"], d["weights"], d["param_names"]
         medians_m2 = d["extra"]["medians"]
     else:

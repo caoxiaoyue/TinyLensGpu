@@ -61,8 +61,9 @@ image-position constraint using Stage C. It then samples EPL, shear, and
 `log_lambda_reg` jointly over the full circle, with a log-uniform prior on λ
 from 10⁻³ to 10⁴ and the Stage B arc mask as `source_seed_mask` /
 `source_support_mask`.
-All pixelized stages use spatially uniform first-order regularization in
-pixel units.
+All pixelized stages use first-order metric energy by default. Stage F
+uses derivative weighting when `--adaptive-source-reg` is enabled. The
+stage F summary records the resolved source settings.
 
 With `--co-center`, the mass and light centers are shared in Stage A.
 Stage C fixes its mass center to that shared median. Stage D fits the light

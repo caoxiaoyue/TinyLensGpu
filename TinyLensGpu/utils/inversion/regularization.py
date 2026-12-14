@@ -228,8 +228,8 @@ class FiniteDifferenceRegularization:
         Regularization family: ``"zero-order"``, ``"first-order"``, or
         ``"second-order"``.
     adaptive_reg_weighting : str
-        ``"node"`` (historical default) differences the scaled brightness.
-        ``"derivative"`` weights each squared physical difference or anchor
+        ``"node"`` (historical) differences the scaled brightness.
+        ``"derivative"`` (default) weights each squared physical difference or anchor
         by the geometric mean of participating squared scale factors.
         Both modes coincide for zero order or omitted scale.
     """
@@ -241,7 +241,7 @@ class FiniteDifferenceRegularization:
         n: int,
         regularization_type: str,
         *,
-        adaptive_reg_weighting: str = "node",
+        adaptive_reg_weighting: str = "derivative",
     ) -> None:
         if adaptive_reg_weighting not in ("node", "derivative"):
             raise ValueError(f"Unsupported adaptive_reg_weighting: {adaptive_reg_weighting!r}.")

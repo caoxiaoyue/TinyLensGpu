@@ -56,6 +56,7 @@ from TinyLensGpu.example_support import (
     run_sampling,
     save_stage,
     load_stage,
+    require_stage_source,
     resolve_source_interpolation,
     resolve_stage_source_interpolation,
     require_valid_reconstruction,
@@ -90,6 +91,15 @@ def _run_sampler(likelihood, n_live: int, n_eff: int, tag: str, vectorized: bool
     )
     print(f"[{tag}] Sampling finished in {time.time() - start_time:.2f} seconds.")
     return stage
+
+
+def _pixelized_source(source_interpolation, lam=None):
+    return PixelizedSourceModel(
+        n=NSRC,
+        log_lambda_reg=lam,
+        regularization_type="first-order",
+        interpolation=resolve_source_interpolation(source_interpolation),
+    )
 
 
 def _dump_stage(
@@ -541,12 +551,7 @@ def build_stage_b_likelihood(
     )
     lam.to_dynamic()
 
-    pix_src = PixelizedSourceModel(
-        n=NSRC,
-        log_lambda_reg=lam,
-        regularization_type="first-order",
-        interpolation=resolve_source_interpolation(source_interpolation),
-    )
+    pix_src = _pixelized_source(source_interpolation, lam)
     phys = PhysicalModel(
         lens_mass=[epl, shear],
         source_light=[pix_src],
@@ -726,7 +731,8 @@ def run_stage_b(image_data, noise_map, psf_kernel,
     _print_summary("stage-B", samples, weights, names)
     medians = stage.medians()
     _dump_stage(
-        "b", samples, weights, names, logz, extra=dict(medians=medians),
+        "b", samples, weights, names, logz,
+        extra=dict(source_settings=likelihood.source_model.source_settings, medians=medians),
         source_interpolation=likelihood.source_model.interpolation,
     )
     try:
@@ -774,6 +780,7 @@ def main(skip_done: bool = False, *, source_interpolation=None):
     if skip_done and (OUT_DIR / "stage_b.pkl").exists():
         print("[stage-B] loading cached output/stage_b.pkl")
         d = _load_stage("b", source_interpolation=source_interpolation)
+        require_stage_source(d, _pixelized_source(source_interpolation))
         samples_b, weights_b, names_b = d["samples"], d["weights"], d["param_names"]
         medians_b = d["extra"]["medians"]
     else:

@@ -8,8 +8,12 @@ import pytest
 from TinyLensGpu.PhysicalModel import PixelizedSourceModel
 
 
-def test_historical_default_and_global_strength():
-    source = PixelizedSourceModel(3, log_lambda_reg=np.log(7.0))
+def test_explicit_historical_prior_and_global_strength():
+    source = PixelizedSourceModel(
+        3, log_lambda_reg=np.log(7.0), strength_prior="historical",
+        regularization_geometry="pixel", regularization_type="second-order",
+        adaptive_reg_weighting="node",
+    )
     assert source.regularization_geometry == "pixel"
     assert source.regularization_type == "second-order"
     assert source.adaptive_reg_weighting == "node"
@@ -133,6 +137,7 @@ def test_dynamic_strength_scale_and_extent_gradients(weighting, envelope):
         source = PixelizedSourceModel(
             4,
             log_lambda_reg=np.log(7.0),
+            regularization_type="second-order",
             regularization_geometry="metric_energy",
             adaptive_reg_weighting=weighting,
             adaptive_reg_envelope=envelope,
@@ -246,3 +251,26 @@ def test_reflection_and_sampled_global_strength(weighting):
                 np.log(1.0e4), values, reference
             )
             np.testing.assert_allclose([value, derivative], 1.0e4 * unit, rtol=1.0e-12)
+
+
+def test_metric_diagnostics_match_with_and_without_solver_blocks():
+    from tests.test_dense_source_evidence import model
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
+    )
+
+    with jax.experimental.enable_x64():
+        statistics = []
+        for preconditioner in ("block", "jacobi"):
+            fit = model(
+                "uniform", "metric_energy", 1, "derivative",
+                backend=PixelizedImageProbModelOperator, solver_type="pcg",
+                preconditioner_type=preconditioner, block_size=2, evidence_logdet="slq",
+            )
+            fit.pcg_rtol = 1e-10
+            _, info = fit.evaluate_with_diagnostics(
+                jnp.array([0.13]), include_effective_dof=True,
+            )
+            assert info.valid and info.reduced_chi2 is not None
+            statistics.append([info.effective_parameters, info.reduced_chi2])
+        np.testing.assert_allclose(*statistics, rtol=1e-8)

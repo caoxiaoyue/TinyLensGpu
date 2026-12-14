@@ -474,6 +474,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.reg_builder = None if self._bind_prior else FiniteDifferenceRegularization(
             source_n,
             self.reg_type,
+            adaptive_reg_weighting="node",
         )
         self._initial_linear = None
         if initial_source is not None:
@@ -1801,11 +1802,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 scaled_curvature_logdet=float(details.source_logdets.curvature),
             )
         if include_effective_dof:
-            if self._bind_prior and details.block_chols is None:
-                diagnostics = replace(
-                    diagnostics, effective_dof_reason="No source block factors available."
-                )
-            elif self.has_lens_light:
+            if self.has_lens_light:
                 diagnostics = replace(
                     diagnostics,
                     effective_dof_method="operator_joint_unsupported",
@@ -1818,9 +1815,18 @@ class PixelizedImageProbModelOperator(ck.Module):
                 block_chols = details.block_chols
                 reg_blocks = details.reg_blocks
                 if block_chols is None or reg_blocks is None:
-                    reg_blocks = self.reg_builder.block_matrices(
-                        scale=None, block_size=self.block_size, dtype=self._reg_dtype(bbox=details.bbox),
-                    )
+                    # GMG and Jacobi solves can omit block factors. Rebuild
+                    # the diagnostic blocks in the same scaled coordinates.
+                    if self._bind_prior:
+                        prior = self._source_prior_data(details.bbox, details.scale)
+                        reg_blocks, _ = prior.scaled_bands.principal_blocks(
+                            self.sim_obj.source_n, self.block_size,
+                        )
+                    else:
+                        reg_blocks = self.reg_builder.block_matrices(
+                            scale=None, block_size=self.block_size,
+                            dtype=self._reg_dtype(bbox=details.bbox),
+                        )
                     inv_scale, _ = safe_inv_scale(details.scale)
                     block_chols, _ = self.sim_obj.build_block_diag_preconditioner(
                         self.noise_1d,

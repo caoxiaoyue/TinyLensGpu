@@ -57,18 +57,18 @@ class PixelizedSourceModel(ck.Module):
         ``ParamU`` with a uniform prior over ``[log(1e-3), log(1e4)]`` when
         provided as a scalar under the historical prior.
     strength_prior : str, optional
-        "historical" (default) or "calibrated" for geometry- and order-specific
+        "historical" or "calibrated" (default) for geometry- and order-specific
         bounds on the uniform natural-log prior. A supplied ParamU takes
         precedence. Fixed values are never clipped.
     regularization_type : str, optional
         Regularization family. Supported values are ``"zero-order"``,
-        ``"first-order"``, and ``"second-order"``. Defaults to second order.
+        ``"first-order"``, and ``"second-order"``. Defaults to first order.
     regularization_geometry : str, optional
-        Index differences ("pixel", default) or source-scale normalized
-        physical energy ("metric_energy").
+        Index differences ("pixel") or source-scale normalized
+        physical energy ("metric_energy", default).
     adaptive_reg_weighting : str, optional
-        Difference scaled brightness ("node", default) or weight physical
-        differences by geometric mean local strengths ("derivative").
+        Difference scaled brightness ("node") or weight physical
+        differences by geometric mean local strengths ("derivative", default).
     adaptive_reg_rho : float or ParamU, optional
         Galan-style adaptive regularization strength. ``0.0`` (default)
         disables adaptation and recovers uniform regularization. Larger
@@ -159,10 +159,10 @@ class PixelizedSourceModel(ck.Module):
         n: int,
         *,
         log_lambda_reg: float | ParamU | None = None,
-        strength_prior: str = "historical",
-        regularization_type: str = "second-order",
-        regularization_geometry: str = "pixel",
-        adaptive_reg_weighting: str = "node",
+        strength_prior: str = "calibrated",
+        regularization_type: str = "first-order",
+        regularization_geometry: str = "metric_energy",
+        adaptive_reg_weighting: str = "derivative",
         adaptive_reg_rho: float | ParamU = 0.0,
         adaptive_reg_projection_n: int | None = None,
         adaptive_reg_envelope: str = "asinh",

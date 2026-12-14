@@ -29,9 +29,16 @@ def test_construction_wraps_log_lambda_reg_as_paramu():
     model = PixelizedSourceModel(n=40, log_lambda_reg=jnp.log(10.0))
 
     assert model.n == 40
+    assert model.regularization_geometry == "metric_energy"
+    assert model.regularization_type == "first-order"
+    assert model.adaptive_reg_weighting == "derivative"
+    assert model.source_grid_type == "uniform"
+    assert model.interpolation == "bilinear"
+    assert model.adaptive_reg_envelope == "asinh"
+    assert model.adaptive_reg_projection_n == model.n
     assert isinstance(model.log_lambda_reg, ParamU)
     assert model.log_lambda_reg.prior_type == "uniform"
-    assert list(model.log_lambda_reg.prior_settings) == [jnp.log(1e-3), jnp.log(1e4)]
+    assert list(model.log_lambda_reg.prior_settings) == [jnp.log(1e-3), jnp.log(1e5)]
     assert model.adaptive_reg_rho == 0.0
     assert not hasattr(model, "regularization_units")
     with pytest.raises(TypeError):
@@ -235,7 +242,7 @@ def test_adaptive_reg_envelope_validation_and_defaults():
     from TinyLensGpu.PhysicalModel import PixelizedSourceModel
 
     default_source = PixelizedSourceModel(n=5, log_lambda_reg=jnp.log(10.0))
-    assert default_source.regularization_type == "second-order"
+    assert default_source.regularization_type == "first-order"
     assert default_source.adaptive_reg_envelope == "asinh"
 
     pow1_source = PixelizedSourceModel(

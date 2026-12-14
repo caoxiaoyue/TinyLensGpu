@@ -105,7 +105,7 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         Explicit positive independent potential amplitude precision, fixed
         for all evaluations. It is never adjusted to rescue factorization.
     source_regularization : str
-        Source finite-difference prior, default ``"second-order"``.
+        Source finite-difference prior, default ``"first-order"``.
     regularization_geometry : {"pixel", "metric_energy"}
         Use index differences or energy on the renderer's physical axes.
     adaptive_reg_weighting : {"node", "derivative"}
@@ -136,9 +136,9 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         source_gradient,
         *,
         lambda_amplitude,
-        source_regularization="second-order",
-        regularization_geometry="pixel",
-        adaptive_reg_weighting="node",
+        source_regularization="first-order",
+        regularization_geometry="metric_energy",
+        adaptive_reg_weighting="derivative",
         source_scale=None,
         initialization_provenance=None,
         macro_mapping=None,

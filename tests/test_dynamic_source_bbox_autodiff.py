@@ -40,6 +40,7 @@ def _make_models(joint=False, operator=False):
         shear = Shear(gamma1=0.041, gamma2=0.027)
         source = PixelizedSourceModel(
             n=source_n, log_lambda_reg=log_lambda, regularization_type="first-order",
+            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
         )
         lens_light = []
         if joint:

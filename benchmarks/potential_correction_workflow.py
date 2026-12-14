@@ -92,14 +92,6 @@ def prepare(args):
         SimulatorConfig,
     )
     from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
-    from examples.potential_correction.mock.single_step.calibrate import (
-        source_incidence_blocks,
-    )
-    from examples.potential_correction.mock import (
-        MockConfig,
-        SourceTruth,
-        generate_mock_pair,
-    )
 
     with jax.experimental.enable_x64():
         if args.case == "coupled37":
@@ -115,6 +107,7 @@ def prepare(args):
                 lambda_source=0.3,
                 lambda_potential=0.02,
                 source_regularization="zero-order",
+                regularization_geometry="pixel", adaptive_reg_weighting="node",
                 block_size=7,
                 macro=dict(kind="zero"),
                 initialization="fixed four truth source nodes; zero potential",
@@ -143,6 +136,15 @@ def prepare(args):
             # Public default partitions split each field at least once.
             blocks = None
         else:
+            from examples.potential_correction.mock.single_step.calibrate import (
+                source_incidence_blocks,
+            )
+            from examples.potential_correction.mock import (
+                MockConfig,
+                SourceTruth,
+                generate_mock_pair,
+            )
+
             cfg = json.loads(
                 (
                     ROOT
@@ -151,6 +153,7 @@ def prepare(args):
             )
             n = int(args.case.removeprefix("scientific"))
             cfg["name"] = args.case
+            cfg.update(regularization_geometry="pixel", adaptive_reg_weighting="node")
             if n != 200:
                 side, h, k, tile, cap = {
                     32: (17, 0.15, 5, 8, 128),
@@ -495,6 +498,8 @@ def worker(args):
         common = dict(
             lambda_amplitude=cfg["lambda_amplitude"],
             source_regularization=cfg["source_regularization"],
+            regularization_geometry=cfg["regularization_geometry"],
+            adaptive_reg_weighting=cfg["adaptive_reg_weighting"],
             solve_rtol=solve_rtol,
         )
         if args.algorithm == "single_step":

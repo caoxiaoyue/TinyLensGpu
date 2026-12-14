@@ -1,7 +1,7 @@
 # Source strength calibration
 
-Use `PixelizedSourceModel(..., strength_prior="calibrated")` to opt into the
-ranges below. Omitting the option or selecting `"historical"` keeps the
+`PixelizedSourceModel` uses the calibrated ranges below by default.
+Selecting `strength_prior="historical"` restores the
 original uniform prior on ln λ from ln(0.001) to ln(10000). The historical
 model also needs uniform nodes, pixel units, second order, node weighting
 and the original grid, envelope and observing settings. See the

@@ -32,6 +32,7 @@ def _build_model(solver, joint=False, adaptive=False, interpolation="bilinear"):
     source = PixelizedSourceModel(
         n=5, log_lambda_reg=lam, regularization_type="first-order",
         adaptive_reg_rho=rho, interpolation=interpolation,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     lens_light = []
     if joint:
@@ -144,6 +145,7 @@ def _build_overlap_model(solver, joint):
     source = PixelizedSourceModel(
         n=n, log_lambda_reg=np.log(0.025), adaptive_reg_rho=rho,
         regularization_type="first-order", interpolation="cubic_hermite",
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     source.log_lambda_reg.to_dynamic()
     lens_light = []
@@ -309,6 +311,7 @@ def _build_chromatic_overlap_model(
         regularization_type="first-order",
         interpolation="cubic_hermite",
         adaptive_reg_envelope=envelope,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     lens_light = []
     if joint:

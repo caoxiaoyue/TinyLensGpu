@@ -24,7 +24,11 @@ def test_reconstruction_keeps_explicit_double_precision_source_geometry(backend)
             jnp.asarray(v, dtype=jnp.float64)
             for v in (-0.600000000123, 0.600000000321, -0.600000000123, 0.600000000321)
         )
-        source = PixelizedSourceModel(n=3, log_lambda_reg=-3.0)
+        source = PixelizedSourceModel(
+            n=3, log_lambda_reg=-3.0,
+            regularization_type="second-order", regularization_geometry="pixel",
+            adaptive_reg_weighting="node", strength_prior="historical",
+        )
         source.log_lambda_reg.to_static()
         physical = PhysicalModel(lens_mass=[], source_light=[source], lens_light=[])
         psf = jnp.asarray([[0.02, 0.08, 0.02], [0.08, 0.60, 0.08], [0.02, 0.08, 0.02]])

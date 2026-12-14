@@ -1652,7 +1652,11 @@ def run_stage_f(
     if skip_done and ckpt_path.exists():
         payload = load_stage(storage, "f")
         extra = payload["extra"]
-        if extra.get("objective") == objective and extra.get("core_noise_info") == core_info:
+        if (
+            extra.get("objective") == objective
+            and extra.get("core_noise_info") == core_info
+            and extra.get("source_settings") == objective["source"]
+        ):
             print("[stage-F] Loaded cached checkpoint.")
             return stage_from_payload(payload), extra
 
@@ -1699,8 +1703,9 @@ def run_stage_f(
             center_d[1] - medians_c["center_y_mass"],
         )) if cfg.co_center else None,
         position_likelihood=pos_like_f,
-        source_grid_mode="dynamic",
-        regularization_units="pixel",
+        source_grid_mode=objective["update"],
+        source_settings=objective["source"],
+        regularization_units=objective["regularization_units"],
         source_bbox=[float(bound) for bound in result_f.source_bbox],
         lens_amplitudes=np.asarray(result_f.lens_amplitudes, dtype=np.float64).tolist(),
         position_penalty=pos_penalty,
@@ -1816,6 +1821,8 @@ def build_comparison_likelihood(
             if cfg.adaptive_source_reg else 0.0
         ),
     )
+    if summary_f.get("source_settings") != pix_src.source_settings:
+        raise ValueError("Missing or incompatible stage F source settings. Refit stage F.")
     xmin, xmax, ymin, ymax = summary_f["source_bbox"]
     pad = comparison.source_padding
     phys = PhysicalModel(lens_mass=lens_mass, source_light=[pix_src], lens_light=lens_sersics + los_light)
