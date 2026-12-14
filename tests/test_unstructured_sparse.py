@@ -231,3 +231,33 @@ def test_result_queries_respect_stored_capacity_on_a_partial_chunk():
     values, valid = result.evaluate_source([5, 0, 5], 0)
     np.testing.assert_array_equal(valid, [True, False, True])
     np.testing.assert_allclose(values, [3, np.nan, 3])
+
+
+@pytest.mark.parametrize("order", [0, 1])
+def test_bin_crossing_derivative_matches_full_node_differences(order):
+    with jax.experimental.enable_x64():
+        grid = UnstructuredGrid(jnp.asarray(ANCHORS), jnp.full(len(ANCHORS), 0.04))
+        mapping = SparseWendlandMapping(
+            grid, UnstructuredConfig(mls_order=order, max_neighbors=24)
+        )
+        pixels = np.random.default_rng(23).normal(size=len(ANCHORS))
+
+        def sample(x):
+            return mapping.sample(jnp.array([x]), jnp.array([0.0]), pixels)[0][0]
+
+        derivative = jax.jit(jax.grad(sample))
+        for x in (-1e-7, 0.0, 1e-7):
+            h = 1e-6
+            rays = np.array([[x + h, 0], [x - h, 0]])
+            plus, minus = full_matrix(ANCHORS, rays, 0.6, order) @ pixels
+            np.testing.assert_allclose(
+                derivative(x), (plus - minus) / (2 * h), rtol=1e-6, atol=1e-8
+            )
+
+
+def test_kde_capacity_is_independent_of_render_capacity():
+    grid = UnstructuredGrid(jnp.asarray(ANCHORS))
+    too_small = UnstructuredConfig(max_reg_neighbors=1)
+    sufficient = UnstructuredConfig(max_neighbors=1, max_reg_neighbors=24)
+    assert not grid.with_areas(too_small).valid
+    assert grid.with_areas(sufficient).valid
