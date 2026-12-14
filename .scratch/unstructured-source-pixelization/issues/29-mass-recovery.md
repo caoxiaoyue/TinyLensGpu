@@ -5,7 +5,7 @@
 **Blocked by:** [18 Fit luminosity-weighted operator models](18-operator-luminosity.md), [25 Run simulated lens inference from a clean checkout](25-examples.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 23, 30, 38
 
@@ -13,3 +13,5 @@
 - [ ] Report paired uncertainty, strength clipping over the initial prior range and sensitivity to luminosity aggregation. Retain inputs and commands to reproduce recommendations.
 
 ## Comments
+
+Claimed on `t3/mass-recovery-study` from integration `91ffac6`.
