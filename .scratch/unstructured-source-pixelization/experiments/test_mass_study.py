@@ -43,3 +43,12 @@ def test_full_design_has_matched_observations():
     rows = list(study.design("EPL"))
     assert len(rows) == 6 * 2 * 2 * 3 * 2 * (6 + 4 + 4)
     assert len(set(rows)) == len(rows)
+
+
+def test_aggregation_control_only_changes_mls_derivative_participation():
+    baseline = [
+        c
+        for c in study.design("EPL")
+        if c.method == "mls" and c.weighting == "derivative" and c.rho > 0
+    ]
+    assert list(study.aggregation_control()) == baseline

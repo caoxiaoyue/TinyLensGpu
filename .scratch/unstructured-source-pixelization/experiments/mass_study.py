@@ -269,9 +269,15 @@ def design(family):
                 )
 
 
-def run(family):
+def aggregation_control():
+    for case in design("EPL"):
+        if case.method == "mls" and case.rho and case.weighting == "derivative":
+            yield case
+
+
+def run(cases):
     key = obs = None
-    for case in design(family):
+    for case in cases:
         if obs != case[:-2]:
             obs = case[:-2]
             model = build(*obs)
@@ -279,7 +285,7 @@ def run(family):
         if group != key:
             key = group
             evaluate = compile_fit(model)
-        result = fit(model, evaluate, family, case.rho, case.sign)
+        result = fit(model, evaluate, case.family, case.rho, case.sign)
         print(json.dumps(case._asdict() | result, allow_nan=False), flush=True)
 
 
@@ -287,4 +293,4 @@ if __name__ == "__main__":
     import sys
 
     with jax.experimental.enable_x64():
-        run(sys.argv[1])
+        run(design(sys.argv[1]))
