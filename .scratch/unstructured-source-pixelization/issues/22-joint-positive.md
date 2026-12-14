@@ -5,7 +5,7 @@
 **Blocked by:** [19 Constrain dense source coefficients](19-nnls.md), [21 Fit joint operator models with block-Schur coupling](21-operator-joint.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 14, 26, 27, 32
 
@@ -13,3 +13,5 @@
 - [ ] Verify implicit gradients where the active set is stable, report invalid gradients otherwise and document determinant limitations.
 
 ## Comments
+
+Claimed on `t3/joint-positive-pixelization` at integration `2ca3e6e`.
