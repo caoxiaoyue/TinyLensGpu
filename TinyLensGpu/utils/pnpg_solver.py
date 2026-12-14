@@ -22,6 +22,8 @@ class PNPGInfo(NamedTuple):
 
     ``n_iter`` is the fixed iteration budget executed, not an early-stop count.
     Raw solves leave ``kkt_violation`` and ``min_active_residual`` as NaN.
+    ``gradient_valid`` reports the implicit wrapper's forward checks only.
+    The adjoint must also converge for each requested cotangent.
     """
 
     n_iter: Array
@@ -31,6 +33,7 @@ class PNPGInfo(NamedTuple):
     step_size: Array
     kkt_violation: Array
     min_active_residual: Array
+    gradient_valid: Array | None = None
 
 
 class _PNPGState(NamedTuple):
@@ -316,7 +319,9 @@ def pnpg_nnls_solve_with_implicit_grad(
             & strict_ok
             & jnp.all(jnp.isfinite(x))
         )
-        info = info._replace(kkt_violation=violation, min_active_residual=min_active)
+        info = info._replace(
+            kkt_violation=violation, min_active_residual=min_active, gradient_valid=valid,
+        )
         return (x, info), (op, x, precond, free.astype(x.dtype), valid)
 
     @jax.custom_vjp
