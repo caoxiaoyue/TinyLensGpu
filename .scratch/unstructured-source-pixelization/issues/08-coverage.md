@@ -5,7 +5,7 @@
 **Blocked by:** [07 Reproduce dense fits with bounded local mapping](07-sparse-mapping.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 15, 17, 32
 
@@ -13,3 +13,5 @@
 - [ ] Distinguish insufficient normalization, candidate overflow and active overflow at setup and evaluation. Increasing capacity fixes storage failures without changing valid results.
 
 ## Comments
+
+Claimed on `t3/adaptive-interpolation-supports` at integration tip `3f263cf`.
