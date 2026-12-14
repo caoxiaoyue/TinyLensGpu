@@ -1,4 +1,4 @@
-"""Opt-in strength calibration for pixelized sources."""
+"""Default strength calibration for pixelized sources."""
 
 import numpy as np
 import pytest
@@ -23,7 +23,6 @@ def test_calibrated_strength_uses_natural_log_support(geometry, order, limits):
         8,
         regularization_geometry=geometry,
         regularization_type=order,
-        strength_prior="calibrated",
     )
     source.log_lambda_reg.to_dynamic()
     (spec,) = extract_prior_specs(source)

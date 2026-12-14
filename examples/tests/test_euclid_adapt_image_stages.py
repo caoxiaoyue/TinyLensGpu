@@ -70,6 +70,9 @@ def test_m1_exports_native_psf_arc_and_distinct_source_raster(euclid, small_fit)
     theta = jnp.asarray([point[name] for name in stage.param_names])
     result, diagnostics = likelihood.evaluate_with_diagnostics(theta, include_components=True)
     assert diagnostics.valid
+    assert diagnostics.source_record["source"]["regularization_geometry"] == "metric_energy"
+    assert diagnostics.source_record["source"]["adaptive_reg_weighting"] == "derivative"
+    assert diagnostics.source_record["source"]["regularization_type"] == "first-order"
     np.testing.assert_allclose(package["adapt_image"], diagnostics.source_image, atol=5e-6)
     np.testing.assert_allclose(package["source_image"].ravel(), result.source_pixels, atol=5e-6)
     saved = euclid._load_stage("m1")["extra"]["s1"]

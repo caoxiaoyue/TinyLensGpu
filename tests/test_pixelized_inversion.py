@@ -76,7 +76,11 @@ def _pixelized_source(*, log_lambda_value: float = 0.0) -> PixelizedSourceModel:
         limits=[jnp.log(1.0e-6), jnp.log(1.0e6)],
     )
     log_lambda_reg.to_dynamic()
-    return PixelizedSourceModel(n=5, log_lambda_reg=log_lambda_reg)
+    return PixelizedSourceModel(
+        n=5, log_lambda_reg=log_lambda_reg,
+        regularization_type="second-order", regularization_geometry="pixel",
+        adaptive_reg_weighting="node", strength_prior="historical",
+    )
 
 
 def _physical_model(*, source: PixelizedSourceModel | None = None) -> PhysicalModel:
@@ -623,7 +627,11 @@ def test_pixelized_mapping_and_design_matrix_match_independent_lensed_source_tru
     source_xx, source_yy = np.meshgrid(source_x_axis, source_y_axis, indexing="xy")
     source_pixels = np.asarray(gt_phys.source_surface_brightness(source_xx, source_yy)).ravel()
 
-    pixelized_src = PixelizedSourceModel(n=source_n, log_lambda_reg=jnp.log(1.0))
+    pixelized_src = PixelizedSourceModel(
+        n=source_n, log_lambda_reg=jnp.log(1.0),
+        regularization_type="second-order", regularization_geometry="pixel",
+        adaptive_reg_weighting="node", strength_prior="historical",
+    )
     test_phys = PhysicalModel(lens_mass=[sie], source_light=[pixelized_src], lens_light=[])
     config = SimulatorConfig(
         dpix=dpix,
@@ -1033,7 +1041,11 @@ def test_fixed_source_bbox_requires_template_for_adaptive_regularization() -> No
         prior_settings=[0.0, 1.0],
         limits=[0.0, 2.0],
     )
-    source = PixelizedSourceModel(n=5, log_lambda_reg=0.0, adaptive_reg_rho=rho)
+    source = PixelizedSourceModel(
+        n=5, log_lambda_reg=0.0, adaptive_reg_rho=rho,
+        regularization_type="second-order", regularization_geometry="pixel",
+        adaptive_reg_weighting="node", strength_prior="historical",
+    )
     with pytest.raises(ValueError, match="adapt_image"):
         _prob_model(source=source, fixed_source_bbox=(-0.5, 0.5, -0.5, 0.5))
 
@@ -1152,6 +1164,7 @@ def _regularized_source(
         log_lambda_reg=log_lambda_reg,
         regularization_type=reg_type,
         adaptive_reg_rho=adaptive_reg_rho,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
 
 
@@ -1258,7 +1271,7 @@ def test_fixed_grid_reuses_finite_difference_regularization(monkeypatch, reg_typ
 
     def _count_other_bbox(**kwargs):
         calls.append(kwargs)
-        builder = FiniteDifferenceRegularization(5, reg_type)
+        builder = FiniteDifferenceRegularization(5, reg_type, adaptive_reg_weighting="node")
         return builder.matrix(**kwargs)
 
     monkeypatch.setattr(model.reg_builder, "matrix", _count_other_bbox)
@@ -1529,8 +1542,8 @@ def test_fixed_adaptive_rho_caches_weighted_regularization(monkeypatch, reg_type
 
     _, diagnostics = model.evaluate_with_diagnostics(model.get_values("flat"))
     expected_scale = diagnostics.regularization_scale.ravel()
-    expected_q0 = FiniteDifferenceRegularization(5, reg_type).matrix()
-    expected_matrix = FiniteDifferenceRegularization(5, reg_type).matrix(
+    expected_q0 = FiniteDifferenceRegularization(5, reg_type, adaptive_reg_weighting="node").matrix()
+    expected_matrix = FiniteDifferenceRegularization(5, reg_type, adaptive_reg_weighting="node").matrix(
         scale=expected_scale,
     )
     np.testing.assert_allclose(
@@ -1752,6 +1765,7 @@ def test_dense_zspace_congruence_envelopes_and_diagnostics(envelope, solver, joi
         regularization_type="first-order",
         adaptive_reg_rho=3.0,
         adaptive_reg_envelope=envelope,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     source.log_lambda_reg.to_dynamic()
     lens_light = [_unit_lens_light()] if joint else []

@@ -65,6 +65,7 @@ def test_single_overlap_window_scores_the_complete_small_source():
 
         source = PixelizedSourceModel(
             n, log_lambda_reg=np.log(strength), regularization_type="second-order",
+            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
         )
         physical = PhysicalModel(lens_mass=[], source_light=[source])
         options = dict(mask=mask, nsub=nsub, fixed_source_bbox=bbox, block_size=1)
@@ -167,6 +168,7 @@ def test_overlap_score_uses_exact_partial_windows_on_the_block_solution(order, i
                 regularization_type=("zero-order", "first-order", "second-order")[order],
                 interpolation=interpolation, adaptive_reg_rho=rho,
                 adaptive_reg_envelope=envelope,
+                regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
             )
             model = PixelizedImageProbModelOperator(
                 image, noise, psf, dpix, PhysicalModel(lens_mass=[], source_light=[source]),
@@ -205,6 +207,8 @@ def overlap_workspace_problem():
         lens_mass=[_Translation(shift, 0.0)],
         source_light=[PixelizedSourceModel(
             n, log_lambda_reg=-1.3, adaptive_reg_rho=0.7, interpolation="cubic_hermite",
+            regularization_type="second-order", regularization_geometry="pixel",
+            adaptive_reg_weighting="node", strength_prior="historical",
         )],
     )
     model = PixelizedImageProbModelOperator(
@@ -341,6 +345,7 @@ def _joint_problem(
     source = PixelizedSourceModel(
         n, log_lambda_reg=np.log(strength), adaptive_reg_rho=rho, interpolation="cubic_hermite",
         regularization_type=("zero-order", "first-order", "second-order")[order],
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     initial = position = None
     if warm_start:
@@ -437,7 +442,11 @@ def test_joint_overlap_enforces_unit_lens_light_bases_and_positive_regularizatio
     bbox = (-0.375, 0.375, -0.375, 0.375)
 
     def _source():
-        return PixelizedSourceModel(n=n, log_lambda_reg=-2.0)
+        return PixelizedSourceModel(
+            n=n, log_lambda_reg=-2.0,
+            regularization_type="second-order", regularization_geometry="pixel",
+            adaptive_reg_weighting="node", strength_prior="historical",
+        )
 
     sersic_bad_val = SersicEllipse(
         R_sersic=0.3, n_sersic=2.0, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0, Ie=2.0,
@@ -686,6 +695,7 @@ def _build_chromatic_problem(
         interpolation=interpolation,
         adaptive_reg_rho=rho_param,
         adaptive_reg_envelope=envelope,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     physical = PhysicalModel(
         lens_mass=[_Translation(shift_x, -0.015)],
@@ -1274,6 +1284,7 @@ def test_joint_chromatic_overlap_isolates_primary_schur_and_overflow_failures():
         log_lambda_reg=log_lam,
         regularization_type="first-order",
         interpolation="cubic_hermite",
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
 
     sersic = SersicEllipse(
@@ -1504,6 +1515,7 @@ def test_overlap_invalid_scale_returns_nan_without_compaction_overflow(monkeypat
             interpolation="cubic_hermite",
             adaptive_reg_rho=rho_param,
             adaptive_reg_envelope=envelope,
+            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
         )
         shift_x = ParamU("shift_x", 0.02)
         shift_x.to_static(0.02)

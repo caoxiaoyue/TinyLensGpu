@@ -1,5 +1,8 @@
 # Replaying a pixelized source fit
 
+See the [default changes and caller audit](../validation/source-default-migration.md)
+for manual reconstruction and cache migration.
+
 Both image inversion backends capture the fitted point in host diagnostics.
 The record includes the input observation and reference image, detector,
 seed and support masks, physical axes, MixCDF maps, numerical settings,

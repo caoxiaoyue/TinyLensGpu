@@ -126,3 +126,12 @@ def stage_from_payload(payload: dict) -> StagePosterior:
         param_names=None if prior_specs is not None else param_names,
         log_z=payload.get("log_z"),
     )
+
+
+def require_stage_source(payload, source):
+    """Guard simple posterior caches without a full pixelized objective."""
+    if (payload.get("extra") or {}).get("source_settings") != source.source_settings:
+        raise ValueError(
+            "Missing or incompatible source settings. Refit without --skip-done "
+            "or replay the original source configuration."
+        )

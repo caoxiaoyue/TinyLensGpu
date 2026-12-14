@@ -213,7 +213,9 @@ class PixelizedImageProbModel(ck.Module):
         # Preserve the historical dense index-space fast path.
         self.reg_builder = None
         if self.source_model.regularization_geometry == "pixel" and not self._weighted_differences:
-            self.reg_builder = FiniteDifferenceRegularization(source_n, self.reg_type)
+            self.reg_builder = FiniteDifferenceRegularization(
+                source_n, self.reg_type, adaptive_reg_weighting="node"
+            )
             self.reg_builder._prepare_dense_operators()
 
         # Lens-light configuration

@@ -54,6 +54,7 @@ from TinyLensGpu.example_support import (
     StageStorageConfig,
     draw_image_panel,
     load_stage,
+    require_stage_source,
     run_sampling,
     save_stage,
     require_valid_reconstruction,
@@ -85,6 +86,15 @@ def _run_sampler(likelihood, n_live: int, n_eff: int, tag: str, vectorized: bool
             n_batch=100 if vectorized else None,
         ),
         tag=tag, sampler_factory=Sampler,
+    )
+
+
+def _pixelized_source(source_interpolation, lam=None):
+    return PixelizedSourceModel(
+        n=NSRC,
+        log_lambda_reg=lam,
+        regularization_type="second-order",
+        interpolation=resolve_source_interpolation(source_interpolation),
     )
 
 
@@ -733,11 +743,7 @@ def build_stage_m_likelihood(
     )
     lam.to_dynamic()
 
-    pix_src = PixelizedSourceModel(n=NSRC,
-        log_lambda_reg=lam,
-        regularization_type="second-order",
-        interpolation=resolve_source_interpolation(source_interpolation),
-    )
+    pix_src = _pixelized_source(source_interpolation, lam)
     phys = PhysicalModel(
         lens_mass=[epl, shear],
         source_light=[pix_src],
@@ -793,7 +799,7 @@ def run_stage_m(image_data, noise_map, psf_kernel, feature_mask,
         weights,
         names,
         logz,
-        extra=dict(medians=medians, time_taken=t1 - t0),
+        extra=dict(source_settings=likelihood.source_model.source_settings, medians=medians, time_taken=t1 - t0),
         source_interpolation=likelihood.source_model.interpolation,
     )
     try:
@@ -870,6 +876,7 @@ def main(skip_done: bool = False, *, source_interpolation=None):
     if skip_done and (OUT_DIR / "stage_m.pkl").exists():
         print("[stage-M] loading cached output/stage_m.pkl")
         d = _load_stage("m", **source_options)
+        require_stage_source(d, _pixelized_source(source_interpolation))
         samples_m, weights_m, names_m = d["samples"], d["weights"], d["param_names"]
         medians_m = d["extra"]["medians"]
         time_m = d["extra"].get("time_taken", 0.0)

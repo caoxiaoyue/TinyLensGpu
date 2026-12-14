@@ -85,8 +85,10 @@ with jax.experimental.enable_x64(True):
 The physical strengths passed to `fit` are positive **direct values**.
 `lambda_potential` multiplies fourth differences. The single-step and GN/LM
 constructors fix `lambda_amplitude` for their fits and search candidates.
-`source_regularization` defaults to `"second-order"`.
-`"zero-order"` and `"first-order"` are also supported. Full native image and
+Direct construction defaults to `source_regularization="first-order"`,
+`regularization_geometry="metric_energy"` and `adaptive_reg_weighting="derivative"`.
+Zero and second orders are also supported. For earlier fits see the
+[source prior migration](../validation/source-default-migration.md). Full native image and
 noise arrays must match the simulator shape. Only selected pixels must be
 finite, and selected noise standard deviations must be positive. Masks use
 `True` for excluded pixels.

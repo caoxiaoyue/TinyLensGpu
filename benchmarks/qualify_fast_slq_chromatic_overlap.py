@@ -272,6 +272,7 @@ def _build_phys_model(
             limits=[-13.815510557964274, 13.815510557964274],
         ),
         adaptive_reg_rho=adaptive_rho,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     source.log_lambda_reg.to_dynamic()
     return PhysicalModel(lens_mass=[mass], source_light=[source], lens_light=lens_light)

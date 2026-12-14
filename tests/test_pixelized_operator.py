@@ -73,6 +73,7 @@ def _pix_src(log_lambda_val=0.0, adaptive_reg_rho=0.0):
         log_lambda_reg=lam,
         regularization_type="first-order",
         adaptive_reg_rho=adaptive_reg_rho,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
 
 
@@ -91,6 +92,7 @@ def _pix_src_dynamic_adaptive():
         log_lambda_reg=lam,
         regularization_type="first-order",
         adaptive_reg_rho=rho,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
 
 
@@ -239,6 +241,7 @@ def test_fixed_cache_bypasses_preparation_and_matches_dynamic_path(
     source = PixelizedSourceModel(
         n=n, log_lambda_reg=_pix_src().log_lambda_reg,
         regularization_type=reg_type, adaptive_reg_rho=1.0,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     phys = _phys_model(source)
     kwargs = dict(mask=mask, nsub=2, block_size=block_size, evidence_logdet="block",
@@ -624,7 +627,7 @@ def test_A_matvec_matches_explicit():
     n_1d = noise[~config.mask].ravel()
     lam = jnp.asarray(1.0)
 
-    builder = FiniteDifferenceRegularization(5, "first-order")
+    builder = FiniteDifferenceRegularization(5, "first-order", adaptive_reg_weighting="node")
     reg_dense = builder.matrix()
     reg_data = builder.make_reg_data()
 
@@ -658,7 +661,7 @@ def test_source_and_joint_curvature_operators_match_jit_and_dense():
     simulator = PixelizedLensOperator(phys, config)
     _, _, beta_x, beta_y = simulator._get_beta_sub_and_seed()
     xmin, xmax, ymin, ymax = simulator._infer_and_fix_bbox(beta_x, beta_y)
-    builder = FiniteDifferenceRegularization(5, "first-order")
+    builder = FiniteDifferenceRegularization(5, "first-order", adaptive_reg_weighting="node")
     reg_data = builder.make_reg_data()
     noise_1d = noise[~config.mask].ravel()
     image_1d = image[~config.mask].ravel()
@@ -764,7 +767,7 @@ def test_preconditioner_is_spd():
 
     n_1d = noise[~config.mask].ravel()
     lam = jnp.asarray(1.0)
-    builder = FiniteDifferenceRegularization(5, "first-order")
+    builder = FiniteDifferenceRegularization(5, "first-order", adaptive_reg_weighting="node")
 
     block_chols, block_masks = sim_op.build_block_diag_preconditioner(
         n_1d, xmi, xma, ymi, yma, lam, builder, block_size=3,
@@ -812,7 +815,7 @@ def test_preconditioner_stacks_equal_sized_blocks():
 
     n_1d = noise[~config.mask].ravel()
     lam = jnp.asarray(1.0)
-    builder = FiniteDifferenceRegularization(5, "first-order")
+    builder = FiniteDifferenceRegularization(5, "first-order", adaptive_reg_weighting="node")
 
     block_chols, block_masks = sim_op.build_block_diag_preconditioner(
         n_1d, xmi, xma, ymi, yma, lam, builder, block_size=5,
@@ -1200,6 +1203,7 @@ def test_component_images_follow_current_parameter_context(
     lam.to_dynamic()
     source = PixelizedSourceModel(
         n=5, log_lambda_reg=lam, regularization_type="first-order",
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     phys = PhysicalModel(lens_mass=[sie], source_light=[source], lens_light=[])
     mock, noise, _, _ = _make_test_data(psf=_blur_psf(), nsub=2)
@@ -1478,6 +1482,7 @@ def test_adapt_image_map_matches_across_backends(reg_type, dense_solver, op_solv
         log_lambda_reg=lam,
         regularization_type=reg_type,
         adaptive_reg_rho=1.0,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     phys = _phys_model(source=source)
     config = _sim_config()
@@ -1505,7 +1510,7 @@ def test_adapt_image_map_matches_across_backends(reg_type, dense_solver, op_solv
     scale = dense_diagnostics.regularization_scale.ravel()
     np.testing.assert_allclose(op_diagnostics.regularization_scale.ravel(), scale, rtol=1e-6)
     design_matrix, _ = dense.sim_obj.design_matrix(source_bbox=_fixed_bbox())
-    reg_matrix = FiniteDifferenceRegularization(5, reg_type).matrix(
+    reg_matrix = FiniteDifferenceRegularization(5, reg_type, adaptive_reg_weighting="node").matrix(
         scale=scale,
     )
     lambda_reg = jnp.exp(jnp.asarray(source.log_lambda_reg.value))
@@ -1550,6 +1555,7 @@ def test_dynamic_adaptive_pixel_prior_uses_the_proposal_grid(reg_type, n):
     source = PixelizedSourceModel(
         n=n, log_lambda_reg=0.0, regularization_type=reg_type,
         adaptive_reg_rho=rho,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     phys = PhysicalModel(lens_mass=[AffineMass()], source_light=[source])
     cfg = SimulatorConfig(dpix=0.125, npix=10, psf_kernel=_blur_psf(), nsub=2)
@@ -1694,6 +1700,7 @@ def test_operator_joint_inversion_supports_ragged_source_blocks(solver_type):
         n=12,
         regularization_type="first-order",
         log_lambda_reg=ParamU("log_lambda_reg_ragged", 0.0),
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     source.log_lambda_reg.to_static()
     phys = PhysicalModel(
@@ -2034,6 +2041,7 @@ def test_joint_pcg_converges_when_source_regularization_is_weak():
     source = PixelizedSourceModel(
         n=20, log_lambda_reg=log_lambda,
         regularization_type="first-order",
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     phys = PhysicalModel(
         lens_mass=[_static_sie()], source_light=[source],
@@ -2232,6 +2240,7 @@ def test_operator_zero_order_adaptive_reg_jit_scan_path():
         log_lambda_reg=lam,
         regularization_type="zero-order",
         adaptive_reg_rho=1.0,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     phys = _phys_model(source=source)
     config = _sim_config()
@@ -2365,7 +2374,7 @@ def test_nonsymmetric_psf_A_matvec_matches_explicit():
     n_1d = noise[~config.mask].ravel()
     lam = jnp.asarray(1.0)
 
-    builder = FiniteDifferenceRegularization(5, "first-order")
+    builder = FiniteDifferenceRegularization(5, "first-order", adaptive_reg_weighting="node")
     reg_dense = builder.matrix()
     reg_data = builder.make_reg_data()
 
@@ -2425,7 +2434,7 @@ def test_nonsymmetric_psf_source_consistency():
 def test_matvec_free_matches_dense(reg_type):
     """matvec_free should give identical result to dense R @ s."""
     n = 7  # test different grid sizes
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
 
     reg_dense = builder.matrix()
     s = jnp.linspace(-1.0, 1.0, n * n)
@@ -2443,7 +2452,7 @@ def test_matvec_free_matches_dense(reg_type):
 def test_logdet_free_matches_dense(reg_type):
     """logdet_free should match slogdet of dense R."""
     n = 5
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
 
     reg_dense = builder.matrix()
     _, logdet_expected = jnp.linalg.slogdet(reg_dense)
@@ -2459,7 +2468,7 @@ def test_logdet_free_matches_dense(reg_type):
 def test_congruence_constant_source_has_zero_internal_energy(reg_type):
     """Symmetric congruence ``R = D Q0_sym D`` maps ``s = 1 / d`` to interior zero."""
     n = 6
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
     scale = jnp.linspace(0.5, 1.5, n * n)
     s_null = 1.0 / scale
 
@@ -2480,7 +2489,7 @@ def test_to_dense_free_matches_matrix():
     """to_dense_free should match matrix() for FD types."""
     n = 6
     for reg_type in ("zero-order", "first-order", "second-order"):
-        builder = FiniteDifferenceRegularization(n, reg_type)
+        builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
         expected = builder.matrix()
         computed = builder.to_dense_free()
         np.testing.assert_allclose(
@@ -2493,7 +2502,7 @@ def test_to_dense_free_matches_matrix():
 def test_diag_R_matches_dense_matrix_diagonal(reg_type):
     """diag_R should match jnp.diag(matrix()) with non-uniform adaptive scale."""
     n = 7  # square grid
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
     scale = jnp.linspace(0.3, 2.0, n * n)  # non-uniform
 
     # Reference: extract diagonal from the full dense matrix.
@@ -2521,7 +2530,7 @@ def test_diag_R_matches_dense_matrix_diagonal(reg_type):
 )
 def test_regularization_scale_validation_rejects_invalid_scale(bad_scale):
     """Invalid adaptive scale should fail before sqrt/logdet paths diverge."""
-    builder = FiniteDifferenceRegularization(5, "first-order")
+    builder = FiniteDifferenceRegularization(5, "first-order", adaptive_reg_weighting="node")
     with pytest.raises(ValueError, match="scale"):
         builder.matrix(scale=bad_scale)
 
@@ -2530,7 +2539,7 @@ def test_regularization_scale_validation_rejects_invalid_scale(bad_scale):
 def test_make_reg_data_shapes():
     """make_reg_data should return None scale fields when unscaled."""
     n = 8
-    builder = FiniteDifferenceRegularization(n, "first-order")
+    builder = FiniteDifferenceRegularization(n, "first-order", adaptive_reg_weighting="node")
     rd = builder.make_reg_data()
 
     assert rd.scale is None
@@ -2541,7 +2550,7 @@ def test_make_reg_data_shapes():
 def test_make_reg_data_propagates_scale():
     """make_reg_data should propagate a provided scale array into RegData."""
     n = 8
-    builder = FiniteDifferenceRegularization(n, "first-order")
+    builder = FiniteDifferenceRegularization(n, "first-order", adaptive_reg_weighting="node")
     scale = jnp.linspace(0.5, 1.5, n * n)
     rd = builder.make_reg_data(scale=scale)
     assert rd.scale is not None
@@ -2558,7 +2567,7 @@ def test_matvec_free_nonuniform_scale_matches_dense(reg_type):
     surface with a non-constant source and non-uniform scale.
     """
     n = 7
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
     scale = jnp.linspace(0.3, 2.0, n * n)  # non-uniform
     s = jnp.linspace(-1.0, 1.0, n * n)     # non-constant
 
@@ -2591,7 +2600,7 @@ def test_logdet_free_block_diag_approximation(reg_type):
     ``exact=True`` must match ``slogdet`` of the full R to float precision.
     """
     n = 9  # smaller than default block_size=10
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
     scale = jnp.linspace(0.3, 2.0, n * n)
 
     reg_dense = builder.matrix(scale=scale)
@@ -2639,7 +2648,7 @@ def test_matvec_free_degenerate_grid_matches_dense(n, reg_type):
     only the near-boundary first-gradient fallback runs.  This guards the
     ``if self.n > 2`` / ``if self.n > 2`` boundary branches.
     """
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
 
     reg_dense = builder.matrix()
     s = jnp.linspace(-1.0, 1.0, n * n)
@@ -2664,7 +2673,7 @@ def test_block_diag_R_is_principal_submatrix(reg_type, use_scale):
     includes those contributions by construction.
     """
     n = 10  # square grid with block_size=4
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
     scale = jnp.linspace(0.3, 2.0, n * n) if use_scale else None
 
     R_full = builder.matrix(scale=scale)
@@ -3221,6 +3230,7 @@ def test_operator_joint_batch_likelihood_repeatable_under_weak_reg(evidence_logd
         regularization_type="first-order",
         interpolation="cubic_hermite",
         log_lambda_reg=ParamU("log_lambda_reg_rep", -11.0, limits=[-14.0, 4.0]),
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
     source.log_lambda_reg.to_dynamic()
 
@@ -3295,6 +3305,7 @@ def test_compute_data_diagonal_subpixel_groups_without_render_parents(interpolat
             log_lambda_reg=ParamU("log_lambda_reg", -2.0),
             regularization_type="first-order",
             interpolation=interpolation,
+            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
         )
         phys = _phys_model(src)
         psf = _blur_psf().astype(jnp.float64)
@@ -3470,6 +3481,7 @@ def test_operator_float64_congruence_parity_with_dense_and_block_evidence(
             regularization_type="second-order",
             adaptive_reg_rho=rho,
             adaptive_reg_envelope=envelope,
+            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
         )
         lens_light = []
         if joint:
@@ -3664,6 +3676,7 @@ def test_fixed_mass_without_fixed_source_bbox_caches_operator_mapping_and_logdet
         return PixelizedSourceModel(
             n=n_grid, log_lambda_reg=lam, regularization_type="first-order",
             adaptive_reg_rho=rho,
+            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
         )
 
     sim_phys = PhysicalModel(lens_mass=[_static_sie()], source_light=[_build_source()], lens_light=[])
@@ -3776,6 +3789,7 @@ def test_fixed_mass_without_fixed_source_bbox_operator_edge_cases(monkeypatch):
         lam.to_dynamic()
         return PixelizedSourceModel(
             n=n_grid, log_lambda_reg=lam, regularization_type="first-order",
+            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
         )
 
     def _dyn_sie():

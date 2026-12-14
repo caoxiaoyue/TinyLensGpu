@@ -39,7 +39,10 @@ def test_direct_curvature_dispatch_stays_close_to_outer_jit(joint, record_proper
         y, x = np.indices((size, size))
         mask = (x < 5) | (x > 34) | (y < 5) | (y > 34)
         psf = np.array([[0.02, 0.08, 0.03], [0.1, 0.57, 0.06], [0.04, 0.07, 0.03]])
-        source = PixelizedSourceModel(n, regularization_type="first-order")
+        source = PixelizedSourceModel(
+            n, regularization_type="first-order", regularization_geometry="pixel",
+            adaptive_reg_weighting="node", strength_prior="historical",
+        )
         source.log_lambda_reg.to_static(0.0)
         lens = SersicEllipse(
             R_sersic=0.3,
@@ -58,7 +61,7 @@ def test_direct_curvature_dispatch_stays_close_to_outer_jit(joint, record_proper
         simulator = PixelizedLensOperator(physical, config)
         bbox = tuple(np.float64(value) for value in (-1.2, 1.2, -1.2, 1.2))
         noise = jnp.full(simulator.n_active, 0.08, dtype=jnp.float64)
-        regularizer = FiniteDifferenceRegularization(n, "first-order")
+        regularizer = FiniteDifferenceRegularization(n, "first-order", adaptive_reg_weighting="node")
         reg_data = regularizer.make_reg_data()
         mapping = simulator.precompute_operator_data(*bbox)
         if joint:

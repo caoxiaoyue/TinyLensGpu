@@ -34,9 +34,7 @@ def difference_sum(source, strengths, order):
 @pytest.mark.parametrize("n", [2, 5])
 def test_weighted_pixel_energy(order, n):
     with jax.experimental.enable_x64():
-        prior = FiniteDifferenceRegularization(
-            n, order, adaptive_reg_weighting="derivative"
-        )
+        prior = FiniteDifferenceRegularization(n, order)
         d = np.linspace(1, 4, n**2).reshape(n, n)
         for s in (np.ones_like(d), np.sin(1.3 * d**2)):
             expected = difference_sum(s, d**2, order)

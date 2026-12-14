@@ -158,6 +158,14 @@ def validate_source_record(record):
     """Reject incomplete, altered or pre-versioned records before applying defaults."""
     if not isinstance(record, dict) or record.get("version") != 1:
         raise ValueError("Missing or legacy source record. Regenerate the source fit.")
+    required = {
+        "n", "source_grid_type", "mixture_cdf_config", "interpolation",
+        "regularization_type", "regularization_geometry", "adaptive_reg_weighting",
+        "adaptive_reg_envelope", "adaptive_reg_projection_n",
+    }
+    source = record.get("source")
+    if not isinstance(source, dict) or not required.issubset(source):
+        raise ValueError("Incomplete source record. Regenerate with explicit settings.")
     contents = {k: v for k, v in record.items() if k != "fingerprint"}
     if record.get("fingerprint") != artifact_fingerprint(contents):
         raise ValueError("Incomplete or inconsistent source record.")

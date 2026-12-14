@@ -42,7 +42,7 @@ def test_pixel_units_apply_to_dense_and_matrix_free_precision(reg_type):
     n = 5
     scale = jnp.linspace(1.0, 3.0, n**2)
     source = jnp.linspace(0.0, 1.0, n**2)
-    builder = FiniteDifferenceRegularization(n, reg_type)
+    builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
 
     with pytest.raises(TypeError):
         FiniteDifferenceRegularization(n, reg_type, regularization_units="angular")
@@ -103,7 +103,7 @@ class TestFiniteDifferenceRegularization:
     def test_regularization_matrices_are_valid(self, small_source_grid_shape, regularization_type):
         """Test shape, symmetry, finite values, and PSD stability for all types."""
         n = small_source_grid_shape
-        builder = FiniteDifferenceRegularization(n, regularization_type)
+        builder = FiniteDifferenceRegularization(n, regularization_type, adaptive_reg_weighting="node")
 
         matrix = builder.matrix()
 
@@ -112,7 +112,7 @@ class TestFiniteDifferenceRegularization:
     def test_zero_regularization_is_identity(self, small_source_grid_shape):
         """Test that zero-order regularization defaults to an identity penalty."""
         n = small_source_grid_shape
-        builder = FiniteDifferenceRegularization(n, "zero-order")
+        builder = FiniteDifferenceRegularization(n, "zero-order", adaptive_reg_weighting="node")
 
         matrix = builder.matrix()
 
@@ -126,7 +126,7 @@ def test_adaptive_dense_matrix_is_warning_free_with_x64_enabled(
 ):
     """Adaptive dense matrices should use the scale dtype for weight storage."""
     with jax.experimental.enable_x64():
-        builder = FiniteDifferenceRegularization(5, regularization_type)
+        builder = FiniteDifferenceRegularization(5, regularization_type, adaptive_reg_weighting="node")
         scale = jnp.linspace(0.5, 1.5, 25)
 
         with warnings.catch_warnings():
@@ -143,7 +143,7 @@ def test_adaptive_diagonal_is_warning_free_with_x64_enabled(
 ):
     """Adaptive analytic diagonals should preserve x64 scale weights."""
     with jax.experimental.enable_x64():
-        builder = FiniteDifferenceRegularization(5, regularization_type)
+        builder = FiniteDifferenceRegularization(5, regularization_type, adaptive_reg_weighting="node")
         scale = jnp.linspace(0.5, 1.5, 25)
 
         with warnings.catch_warnings():
@@ -162,7 +162,7 @@ def test_adaptive_block_matrix_is_warning_free_with_x64_enabled(
 ):
     """Adaptive legacy and scan-compatible blocks should be x64-safe."""
     with jax.experimental.enable_x64():
-        builder = FiniteDifferenceRegularization(5, regularization_type)
+        builder = FiniteDifferenceRegularization(5, regularization_type, adaptive_reg_weighting="node")
         scale = jnp.linspace(0.5, 1.5, 25)
 
         with warnings.catch_warnings():
@@ -195,7 +195,7 @@ def test_adaptive_block_logdet_is_warning_free_with_x64_enabled(
 ):
     """Adaptive block log determinants should preserve x64 scale weights."""
     with jax.experimental.enable_x64():
-        builder = FiniteDifferenceRegularization(5, regularization_type)
+        builder = FiniteDifferenceRegularization(5, regularization_type, adaptive_reg_weighting="node")
         scale = jnp.linspace(0.5, 1.5, 25)
 
         with warnings.catch_warnings():
@@ -308,7 +308,7 @@ class TestSlogdetMatchesUnitPrecision:
     @pytest.mark.parametrize("reg_type", ["zero-order", "first-order", "second-order"])
     def test_slogdet_matches_exact_logdet_free(self, small_source_grid_shape, reg_type):
         n = small_source_grid_shape
-        builder = FiniteDifferenceRegularization(n, reg_type)
+        builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
         H = builder.matrix()
         sign_h, logdet_h = jnp.linalg.slogdet(H)
         assert float(sign_h) > 0.0
@@ -384,7 +384,7 @@ class TestFiniteDifferenceRegularizationValidation:
         n = small_source_grid_shape
 
         with pytest.raises(ValueError):
-            FiniteDifferenceRegularization(n, "unsupported")
+            FiniteDifferenceRegularization(n, "unsupported", adaptive_reg_weighting="node")
 
 
 @pytest.mark.unit
@@ -397,7 +397,7 @@ class TestAdaptiveRegUtilities:
     def test_scale_preserves_psd(self, reg_type):
         """Regularisation matrix with non-uniform scale remains PSD."""
         n = 8
-        builder = FiniteDifferenceRegularization(n, reg_type)
+        builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
         bbox = (-1.0, 1.0, -1.0, 1.0)
 
         # Non-uniform scale: alternating bright/dark rows
@@ -417,7 +417,7 @@ class TestAdaptiveRegUtilities:
         from TinyLensGpu.utils.inversion._reg_stencils import make_1d_reg_factor_f64
 
         with jax.experimental.enable_x64():
-            builder = FiniteDifferenceRegularization(grid_n, reg_type)
+            builder = FiniteDifferenceRegularization(grid_n, reg_type, adaptive_reg_weighting="node")
             expected_rows = {
                 "zero-order": grid_n * grid_n,
                 "first-order": 2 * grid_n * (grid_n + 1),
@@ -530,6 +530,7 @@ def _adaptive_source(n=5, *, rho=1.0,
     return PixelizedSourceModel(n=n, log_lambda_reg=log_lambda,
         regularization_type=reg_type,
         adaptive_reg_rho=rho,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
     )
 
 
@@ -728,6 +729,7 @@ class TestRetiredAdaptiveRegPath:
             PixelizedSourceModel(n=5, log_lambda_reg=0.0,
                 regularization_type="first-order",
                 **kwarg,
+                regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
             )
 
     def test_dense_backend_requires_reference_for_adaptive_reg(self):
@@ -755,7 +757,11 @@ class TestAdaptiveRegIntegration:
             prior_settings=[jnp.log(1e-3), jnp.log(1e3)],
         )
         log_lambda.to_dynamic()
-        source = PixelizedSourceModel(n=5, log_lambda_reg=log_lambda)
+        source = PixelizedSourceModel(
+            n=5, log_lambda_reg=log_lambda,
+            regularization_type="second-order", regularization_geometry="pixel",
+            adaptive_reg_weighting="node", strength_prior="historical",
+        )
         phys = PhysicalModel(
             lens_mass=[sie], source_light=[source], lens_light=[],
         )
@@ -818,7 +824,7 @@ def test_operator_regularization_preparation_has_linear_storage(regularization_t
     """Preparing a source prior must not allocate dense source-sized operators."""
     n = 48
     existing = {id(array) for array in jax.live_arrays()}
-    builder = FiniteDifferenceRegularization(n, regularization_type)
+    builder = FiniteDifferenceRegularization(n, regularization_type, adaptive_reg_weighting="node")
     reg_data = builder.make_reg_data()
     jax.block_until_ready(reg_data)
     allocated = sum(
@@ -834,7 +840,7 @@ def test_operator_regularization_preparation_has_linear_storage(regularization_t
 def test_explicit_double_precision_survives_source_prior_preparation(regularization_type):
     """Explicit x64 scale arrays retain their precision in compact priors."""
     with jax.experimental.disable_x64():
-        builder = FiniteDifferenceRegularization(4, regularization_type)
+        builder = FiniteDifferenceRegularization(4, regularization_type, adaptive_reg_weighting="node")
         builder.matrix()
     with jax.experimental.enable_x64():
         scale = jnp.linspace(0.5, 1.75, 16, dtype=jnp.float64)
@@ -855,7 +861,7 @@ def test_explicit_double_precision_survives_source_prior_preparation(regularizat
 @pytest.mark.parametrize("regularization_type", ["first-order", "second-order"])
 def test_first_dense_request_is_jittable_and_differentiable(regularization_type):
     """Lazy constants remain valid across subsequent traces and gradients."""
-    builder = FiniteDifferenceRegularization(3, regularization_type)
+    builder = FiniteDifferenceRegularization(3, regularization_type, adaptive_reg_weighting="node")
     penalty = jax.jit(
         lambda s: jnp.trace(builder.matrix(scale=jnp.full((9,), s)))
     )
@@ -887,7 +893,7 @@ def _pixel_energy(values, order):
 @pytest.mark.parametrize("envelope", [None, "asinh", "pow1"])
 def test_pixel_prior_actions_match_difference_sum(order, n, envelope):
     with jax.experimental.enable_x64():
-        prior = FiniteDifferenceRegularization(n, order)
+        prior = FiniteDifferenceRegularization(n, order, adaptive_reg_weighting="node")
         source = jnp.cos(1.7 * jnp.arange(n * n))
         scale = None
         if envelope:

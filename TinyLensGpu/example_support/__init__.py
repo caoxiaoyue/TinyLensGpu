@@ -25,6 +25,7 @@ from .source import (
 from .stages import (
     StageStorageConfig,
     load_stage,
+    require_stage_source,
     resolve_stage_source_interpolation,
     save_stage,
     stage_from_payload,
@@ -39,6 +40,7 @@ __all__ = [
     "export_source_package",
     "is_square_bbox",
     "load_stage",
+    "require_stage_source",
     "normalize_source_bbox",
     "pixelized_objective_provenance",
     "pixelized_observation_provenance",

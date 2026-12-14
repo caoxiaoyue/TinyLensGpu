@@ -190,7 +190,10 @@ def _small_source_export_model(image_data=None):
     rho = ParamU("adaptive_reg_rho", 0.6, prior_type="uniform", prior_settings=[0.0,3.0], limits=[0.0,3.0])
     lam.to_dynamic()
     rho.to_dynamic()
-    source = PixelizedSourceModel(n=3, log_lambda_reg=lam, regularization_type="first-order", adaptive_reg_rho=rho)
+    source = PixelizedSourceModel(
+        n=3, log_lambda_reg=lam, regularization_type="first-order", adaptive_reg_rho=rho,
+        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+    )
     phys = PhysicalModel(lens_mass=[mass], source_light=[source], lens_light=[])
     psf = jnp.asarray([[1.0]])
     bbox = (-0.4,0.4,-0.4,0.4)

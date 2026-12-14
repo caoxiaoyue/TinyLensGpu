@@ -65,6 +65,7 @@ def main(argv=None):
                 np.ones((3, 3)),
                 lambda bx, by: (jnp.ones_like(bx), -jnp.ones_like(by)),
                 lambda_amplitude=0.4,
+                source_regularization="second-order", regularization_geometry="pixel", adaptive_reg_weighting="node",
             )
             fitted = problem.fit(
                 1.3, 0.3, backend="operator", block_size=args.block_size
@@ -78,6 +79,7 @@ def main(argv=None):
                 np.zeros(renderer.n_source),
                 lambda_amplitude=0.4,
                 source_regularization="zero-order",
+                regularization_geometry="pixel", adaptive_reg_weighting="node",
             )
             # Two current points exercise refreshing data blocks and real PCG
             # increments, rather than stopping at the initial zero-gradient point.

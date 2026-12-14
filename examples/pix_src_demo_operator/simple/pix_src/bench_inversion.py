@@ -76,7 +76,9 @@ sie = SIE(
                     limits=[-0.5, 0.5]),
 )
 
-pix_src = PixelizedSourceModel(n=40,
+pix_src = PixelizedSourceModel(
+    n=40, regularization_geometry="pixel", adaptive_reg_weighting="node",
+    strength_prior="historical",
     regularization_type="first-order",
     log_lambda_reg=ParamU("log_lambda_reg", 0.0,
                       prior_type="uniform", prior_settings=[jnp.log(1e-3), jnp.log(1e4)],
