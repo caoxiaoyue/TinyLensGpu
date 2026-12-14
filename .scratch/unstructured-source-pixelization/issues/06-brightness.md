@@ -5,7 +5,7 @@
 **Blocked by:** [05 Reconstruct with automatic magnification-based placement](05-magnification.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 4, 5, 6, 21
 
@@ -13,3 +13,5 @@
 - [ ] Demonstrate independent seed reference and adapt-image fallback on separated knots and faint emission. Record placement reproducibility and density error.
 
 ## Comments
+
+Claimed on `t3/brightness-pixelization` at integration tip `f6d6f23`.
