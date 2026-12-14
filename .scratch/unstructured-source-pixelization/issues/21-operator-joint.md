@@ -5,7 +5,7 @@
 **Blocked by:** [16 Compare spatial block Jacobi with Jacobi](16-preconditioning.md), [17 Optimize a lens with matrix-free evidence](17-slq.md), [20 Recover foreground light and a scattered source together](20-dense-joint.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 25, 26, 29
 
@@ -13,3 +13,5 @@
 - [ ] Verify preconditioner damping leaves the physical objective and undamped determinant correction unchanged. Exercise joint failure reporting.
 
 ## Comments
+
+Claimed on `t3/joint-operator-pixelization` at integration `33cc6f6b`.
