@@ -55,8 +55,9 @@ class PixelizedSourceModel(ck.Module):
     n_nodes : int, optional
         Total scattered node count in place of n for unstructured grids.
     unstructured_config : UnstructuredConfig, optional
-        Fixed dense fits require explicit mls_order=0 and zero-order metric
-        regularization. Omit interpolation to use normalized Wendland weights.
+        Fixed dense fits require zero-order metric
+        regularization. Linear MLS (default) admits signed weights. Set
+        mls_order=0 for nonnegative normalized Wendland weights.
     log_lambda_reg : float or ParamU or None, optional
         Natural-log of the regularization strength. Stored in
         log-space so that the optimiser works with O(1) values. Wrapped as a
@@ -200,8 +201,8 @@ class PixelizedSourceModel(ck.Module):
         if scattered:
             if n is not None or not isinstance(n_nodes, Integral) or isinstance(n_nodes, bool) or n_nodes < 1:
                 raise ValueError("Supply only a positive integer n_nodes for unstructured grids")
-            if not isinstance(unstructured_config, UnstructuredConfig) or unstructured_config.mls_order != 0:
-                raise ValueError("Fixed dense fits require explicit UnstructuredConfig(mls_order=0)")
+            if not isinstance(unstructured_config, UnstructuredConfig):
+                raise ValueError("Fixed dense fits require an explicit UnstructuredConfig")
             if unstructured_config.placement != "uniform" or interpolation is not None:
                 raise ValueError("Fixed nodes bypass placement and require Wendland interpolation")
             if regularization_type != "zero-order" or regularization_geometry != "metric_energy":
