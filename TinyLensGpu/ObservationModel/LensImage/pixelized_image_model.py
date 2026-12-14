@@ -110,9 +110,14 @@ class PixelizedImageProbModel(ck.Module):
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
         For a fixed unstructured source, supply (x, y) nodes and optional
         positive physical areas. This small dense reference supports source-only
-        Cholesky or NNLS with zero-order regularization. Only order-zero MLS
-        guarantees nonnegative brightness from nonnegative coefficients.
+        Cholesky with either MLS order and zero-order regularization. Fixed
+        nodes also support NNLS. Only order-zero MLS guarantees nonnegative
+        brightness from nonnegative coefficients.
         Mutually exclusive with ``fixed_source_bbox``.
+    image_plane_anchors : array_like, optional
+        Ordered (n_nodes, 2) image-plane (x, y) pairs. Each trial lens
+        back-projects them to an unstructured source grid. To freeze a
+        projection, pass its result.source_grid as fixed_source_grid instead.
     fixed_source_bbox : tuple, optional
         Fixed square ``(xmin, xmax, ymin, ymax)`` for uniform grids. When
         no geometry is supplied, infer a bbox from seed rays (fixed-mass
@@ -165,6 +170,7 @@ class PixelizedImageProbModel(ck.Module):
         source_bbox_outlier_frac: float = 0.0,
         *,
         fixed_source_grid: MixtureCDFGrid | UnstructuredGrid | None = None,
+        image_plane_anchors: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
     ) -> None:
@@ -192,6 +198,7 @@ class PixelizedImageProbModel(ck.Module):
             source_bbox_outlier_frac=source_bbox_outlier_frac,
             source_support_mask=source_support_mask,
             fixed_source_grid=fixed_source_grid,
+            image_plane_anchors=image_plane_anchors,
             adapt_image=adapt_image,
             noise_map=self.noise_map,
         )
@@ -200,7 +207,9 @@ class PixelizedImageProbModel(ck.Module):
         )
         if getattr(self.source_model, "unstructured_config", None) is not None:
             if self.sim_obj.has_lens_light:
-                raise ValueError("Fixed unstructured fits require source-only inversion")
+                raise ValueError("Dense unstructured fits require source-only inversion")
+            if solver_type == "nnls" and fixed_source_grid is None:
+                raise ValueError("Dense unstructured NNLS requires fixed_source_grid")
         self._fixed_source_bbox = self.sim_obj.grid_builder.fixed_bounds(
             self._validate_fixed_source_bbox(fixed_source_bbox)
         )
@@ -283,7 +292,7 @@ class PixelizedImageProbModel(ck.Module):
         return self.phys_model.source_light[0]
 
     def infer_source_bbox(self) -> tuple[float, float, float, float]:
-        """Return the square source bbox implied by the current model.
+        """Return the source extent implied by the current model.
 
         A model constructed with ``fixed_source_bbox`` reports that grid.
         Otherwise the bbox is inferred from the current seed rays, using the

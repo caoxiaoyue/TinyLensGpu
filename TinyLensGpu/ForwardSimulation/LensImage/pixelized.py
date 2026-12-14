@@ -191,12 +191,15 @@ class PixelizedLensSimulator:
         return self._psf_response
 
     def ray_trace_seed(self) -> tuple[Array, Array]:
-        """Ray-trace seed mask pixels to the source plane.
+        """Ray-trace supplied anchors or seed mask pixels to the source plane.
 
-        Returns ``(beta_x_seed, beta_y_seed)`` for all active pixels in the
-        source seed mask.  These are the same coordinates used internally by
+        Returns ``(beta_x_seed, beta_y_seed)`` in anchor or seed pixel order.
+        These are the same coordinates used internally by
         :meth:`design_matrix` for bounding-box inference.
         """
+        anchors = self.grid_builder.anchors
+        if anchors is not None:
+            return self.phys_model.deflection(x=anchors[:, 0], y=anchors[:, 1])
         beta_x_seed, beta_y_seed = self.phys_model.deflection(
             x=self.image_x_seed, y=self.image_y_seed
         )
@@ -365,6 +368,9 @@ class PixelizedLensSimulator:
         if render_allowed is not None:
             weights = jnp.where(render_allowed[:, None], weights, 0.0)
 
+        # Preserve the projected nodes when callers replay a design matrix.
+        if self.grid_builder.anchors is not None:
+            return weights, indices, source_bbox
         return weights, indices, tuple(source_bbox)
 
     def design_matrix(
@@ -453,12 +459,8 @@ class PixelizedLensSimulator:
         if not return_image_2d:
             raise ValueError("Pixelized forward() always returns 2D images")
 
-        # Infer bbox from seed mask first so that mapping_matrix and
-        # simulate use the same source-plane grid.
-        beta_x_seed, beta_y_seed = self.phys_model.deflection(
-            x=self.image_x_seed, y=self.image_y_seed
-        )
-        source_bbox = self.infer_source_bbox(beta_x_seed, beta_y_seed)
+        # Use the same projected geometry for mapping and rendering.
+        source_bbox = self.infer_source_bbox(*self.ray_trace_seed())
 
         mapping_matrix = None
         if source_pixels is None or return_mapping:

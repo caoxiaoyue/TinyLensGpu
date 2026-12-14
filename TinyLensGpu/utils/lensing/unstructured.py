@@ -11,7 +11,7 @@ import jax.numpy as jnp
 
 @dataclass(frozen=True)
 class UnstructuredConfig:
-    """Scattered grid settings for fixed dense fits.
+    """Scattered grid settings for dynamic and fixed dense fits.
 
     The full-node reference uses bandwidth_scale times sqrt(mean area)
     for interpolation. For nodes without areas, the KDE radius is
