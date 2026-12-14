@@ -19,6 +19,7 @@ import jax.scipy.linalg as jsl
 import numpy as np
 from jax import Array
 
+from TinyLensGpu.utils.inversion.spatial_blocks import prior_blocks, spatial_blocks
 from TinyLensGpu.utils.inversion.graph_energy import graph_precision
 from TinyLensGpu.utils.inversion.metric_energy import PrecisionBands
 from TinyLensGpu.utils.inversion.mls_energy import mls_precision
@@ -196,7 +197,7 @@ class PixelizedImageProbModelOperator(ck.Module):
     or first-order (MLS or graph) metric energy via
     ``reconstruct()`` and ``forward_model()``. Pass a fixed UnstructuredGrid,
     image_plane_anchors or the same automatic seed inputs as the dense model.
-    Jacobi PCG reports the recomputed residual norm and iteration count.
+    PCG reports the recomputed residual norm and iteration count.
     Set pcg_max_iter, pcg_backward_max_iter and pcg_rtol before tracing.
     Evidence is unavailable for this grid.
 
@@ -282,7 +283,9 @@ class PixelizedImageProbModelOperator(ck.Module):
         Source tile width for Overlap (default: 10), independent of
         the solver preconditioner block size.
     preconditioner_type : {"gmg", "block", "jacobi"}, optional
-        Unstructured PCG uses Jacobi. Square-grid source-only PCG
+        Unstructured PCG defaults to Jacobi. Select "block" for spatial
+        block Jacobi with up to block_size nodes per Morton-order group,
+        recomputed at each proposal. Square-grid source-only PCG
         supports SLQ with all three preconditioners.
         For Jacobi, metric energy or derivative weighting, SLQ whitens data
         using the proposal's diagonal or cyclic reduction prior factor.
@@ -483,8 +486,16 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
 
         if self._unstructured:
-            if self.has_lens_light or solver_type != "pcg" or preconditioner_type != "jacobi":
-                raise ValueError("Unstructured reconstruction requires source-only Jacobi PCG")
+            if self.has_lens_light or solver_type != "pcg" or preconditioner_type == "gmg":
+                raise ValueError("Unstructured reconstruction requires source-only Jacobi or block PCG")
+            if preconditioner_type == "block":
+                if (
+                    isinstance(block_size, bool)
+                    or not isinstance(block_size, Integral)
+                    or block_size < 1
+                ):
+                    raise ValueError("block_size must be a positive integer")
+                self.block_size = min(int(block_size), self.source_model.n_nodes)
             if evidence_logdet != "slq" or initial_source is not None:
                 raise ValueError("Unstructured PCG does not support block/overlap evidence or initial_source")
             initial = None
@@ -906,6 +917,13 @@ class PixelizedImageProbModelOperator(ck.Module):
         return self._curvature_and_diagonal(bbox, op_data, z_space)
 
     def _curvature_and_diagonal(self, bbox, op_data, z_space):
+        operator = self._source_operator(bbox, op_data, z_space)
+        data = operator.data
+        return operator, self._source_diagonal(
+            op_data, data.regularization, data.lambda_reg, z_space,
+        )
+
+    def _source_operator(self, bbox, op_data, z_space):
         if self._unstructured:
             grid = bbox.grid
             if self.source_model.regularization_type == "zero-order":
@@ -919,10 +937,9 @@ class PixelizedImageProbModelOperator(ck.Module):
             scale = self._get_reg_scale(op_data, bbox)
             reg_data = self._source_prior_data(bbox, scale)
         strength = jnp.exp(self.source_model.log_lambda_reg.value)
-        operator = self.sim_obj.build_source_curvature_operator(
+        return self.sim_obj.build_source_curvature_operator(
             self.noise_1d, *bbox, strength, reg_data, op_data, z_space=z_space,
         )
-        return operator, self._source_diagonal(op_data, reg_data, strength, z_space)
 
     def _regularization_data(
         self, scale: Array | None = None,
@@ -1485,10 +1502,41 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
         return source_preconditioner, block_chols, block_masks
 
+    def _unstructured_system(self, bbox, data):
+        """Build the physical operator and one numerical PCG preconditioner."""
+        if self.preconditioner_type == "jacobi":
+            operator, diagonal = self._curvature_and_diagonal(bbox, data, False)
+            return operator, diagonal, JacobiPreconditioner(diagonal)
+
+        operator = self._source_operator(bbox, data, False)
+        size = self.block_size
+        groups = spatial_blocks(bbox.grid.nodes, size)
+        n = len(bbox.grid.nodes)
+        rank = jnp.zeros(n, jnp.int32).at[groups.ravel()[:n]].set(
+            jnp.arange(n, dtype=jnp.int32)
+        )
+        blocks = self.sim_obj.compute_full_data_diagonal(
+            data, self.noise_1d, rank=rank, block_size=size,
+        )
+        prior = operator.data.regularization.scaled_bands
+        reg_blocks = prior_blocks(prior, rank, size)
+        idx = jnp.arange(size)
+        reg_diag = prior.diagonal.at[groups].get(mode="fill", fill_value=0)
+        reg_blocks = reg_blocks.at[:, idx, idx].set(reg_diag)
+        blocks += operator.data.lambda_reg * reg_blocks
+        diag = blocks[:, idx, idx]
+        diagonal = diag.ravel()[rank]
+        blocks = blocks.at[:, idx, idx].set(jnp.where(groups < n, diag, 1))
+        # Stabilize only the numerical factor for nearly dependent columns.
+        shift = 8 * jnp.finfo(blocks.dtype).eps * diag.max(axis=1)
+        blocks = blocks.at[:, idx, idx].add(shift[:, None])
+        preconditioner = self._wrap_block_preconditioner(jnp.linalg.cholesky(blocks), groups)
+        return operator, diagonal, preconditioner
+
     def _reconstruct_unstructured(self):
         sim = self.sim_obj
         bbox, data, *_ = self._mapping_terms()
-        operator, diagonal = self._curvature_and_diagonal(bbox, data, False)
+        operator, diagonal, preconditioner = self._unstructured_system(bbox, data)
         rhs = sim.build_rhs(self.data_1d, self.noise_1d, *bbox, op_data=data)
         # Unsupported required rays have NaN weights even when the transpose
         # drops their sentinel indices. Prior overflow invalidates the
@@ -1500,7 +1548,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         )
         rhs = jnp.where(valid, rhs, jnp.nan)
         source, info = pcg_solve_with_implicit_grad(
-            operator, rhs, JacobiPreconditioner(diagonal),
+            operator, rhs, preconditioner,
             max_iter=self.pcg_max_iter, rtol=self.pcg_rtol,
             backward_max_iter=self.pcg_backward_max_iter,
             backward_rtol=self.pcg_rtol, check_true_residual=True,
