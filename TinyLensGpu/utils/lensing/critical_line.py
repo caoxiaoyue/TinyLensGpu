@@ -44,7 +44,6 @@ from typing import List, Optional, Tuple, Union
 
 import jax
 import jax.numpy as jnp
-import matplotlib.pyplot as plt
 import numpy as np
 from caskade import Module as ckModule
 from matplotlib.path import Path
@@ -181,6 +180,8 @@ def _extract_contours(
         raise ValueError("z must have the same shape as x_grid/y_grid.")
 
     # Use a temporary figure — the contour engine requires an Axes context.
+    import matplotlib.pyplot as plt
+
     fig = plt.figure()
     try:
         cs = plt.contour(x_grid, y_grid, z, levels=[level])
