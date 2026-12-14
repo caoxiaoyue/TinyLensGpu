@@ -5,7 +5,7 @@
 **Blocked by:** [06 Fit bright knots without losing faint arcs](06-brightness.md), [12 Compare first-order priors on matched reconstructions](12-compare-priors.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 21, 22, 23
 
@@ -13,3 +13,5 @@
 - [ ] Compare multi-node strength aggregation during support changes against the geometric-mean principle. Validate prior action, normalization and derivatives on both candidates.
 
 ## Comments
+
+Claimed on `t3/luminosity-pixelization` from integration `13307db`.
