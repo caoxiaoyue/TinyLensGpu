@@ -824,10 +824,12 @@ def pcg_solve_with_implicit_grad(
     backward_max_iter: int | None = None,
     backward_rtol: float | None = None,
     backward_atol: float = 1e-12,
+    check_true_residual: bool = False,
 ) -> tuple[Array, PCGInfo]:
     """Solve an SPD system with implicit derivatives of its converged solution.
 
-    The forward iterations and diagnostics match :func:`pcg_solve`. Numerical
+    With check_true_residual, recompute ||Ax-b|| after both solves and
+    require the same unscaled tolerance as the iteration. Numerical
     preconditioning and the initial guess do not enter the solution derivative.
     The transpose solve has an independent budget and always starts from zero.
     A failed forward or adjoint solve yields NaN gradients, including with
@@ -839,17 +841,27 @@ def pcg_solve_with_implicit_grad(
     if backward_rtol is None:
         backward_rtol = min(rtol, 1e-7)
 
-    def solve(matvec, rhs):
-        return pcg_solve(
-            operator, rhs, preconditioner, x0=x0,
-            max_iter=max_iter, rtol=rtol, atol=atol,
+    def run(rhs, initial, budget, relative, absolute):
+        x, info = pcg_solve(
+            operator, rhs, preconditioner, x0=initial,
+            max_iter=budget, rtol=relative, atol=absolute,
         )
+        if check_true_residual:
+            residual = jnp.linalg.norm(operator.matvec(x) - rhs)
+            finite = jnp.isfinite(residual)
+            accurate = residual <= relative * jnp.linalg.norm(rhs) + absolute
+            info = info._replace(
+                residual_norm=residual,
+                converged=info.converged & ~info.failed & finite & accurate,
+                failed=info.failed | ~finite,
+            )
+        return x, info
+
+    def solve(matvec, rhs):
+        return run(rhs, x0, max_iter, rtol, atol)
 
     def transpose_solve(matvec, rhs):
-        x, info = pcg_solve(
-            operator, rhs, preconditioner, max_iter=backward_max_iter,
-            rtol=backward_rtol, atol=backward_atol,
-        )
+        x, info = run(rhs, None, backward_max_iter, backward_rtol, backward_atol)
         valid = info.converged & (~info.failed) & jnp.all(jnp.isfinite(x))
         return jnp.where(valid, x, jnp.full_like(x, jnp.nan)), info
 

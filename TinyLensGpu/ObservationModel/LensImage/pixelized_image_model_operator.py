@@ -19,6 +19,8 @@ import jax.scipy.linalg as jsl
 import numpy as np
 from jax import Array
 
+from TinyLensGpu.utils.inversion.metric_energy import PrecisionBands
+from TinyLensGpu.utils.lensing.unstructured import UnstructuredGrid
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFGrid
 from TinyLensGpu.ForwardSimulation.LensImage.config import SimulatorConfig
 from TinyLensGpu.ForwardSimulation.LensImage.pixelized_operator import (
@@ -188,7 +190,14 @@ class PixelizedImageProbModelOperator(ck.Module):
     approximation. PNPG uses diagonal metric equilibration and is preferred for
     ill-conditioned joint source/MGE systems.
 
-    GMG and block preconditioning support all three solvers on fixed and
+    Unstructured grids support source-only zero-order reconstruction via
+    ``reconstruct()`` and ``forward_model()``. Pass a fixed UnstructuredGrid,
+    image_plane_anchors or the same automatic seed inputs as the dense model.
+    Jacobi PCG reports the recomputed residual norm and iteration count.
+    Set pcg_max_iter, pcg_backward_max_iter and pcg_rtol before tracing.
+    Evidence is unavailable for this grid.
+
+    On square grids GMG and block preconditioning support all three solvers on fixed and
     dynamic grids with either regularization geometry and weighting. Joint
     solves scale only the source variables. Block-Schur damping affects the
     preconditioner alone, preserving the full source–lens-light coupling
@@ -270,7 +279,8 @@ class PixelizedImageProbModelOperator(ck.Module):
         Source tile width for Overlap (default: 10), independent of
         the solver preconditioner block size.
     preconditioner_type : {"gmg", "block", "jacobi"}, optional
-        Source-only PCG supports SLQ with all three preconditioners.
+        Unstructured PCG uses Jacobi. Square-grid source-only PCG
+        supports SLQ with all three preconditioners.
         For Jacobi, metric energy or derivative weighting, SLQ whitens data
         using the proposal's diagonal or cyclic reduction prior factor.
         Second-order float32 uses paired SLQ on diagonally equilibrated prior
@@ -293,7 +303,8 @@ class PixelizedImageProbModelOperator(ck.Module):
         second-order regularization.
     slq_seed : int, optional
         Non-negative random seed for signed sublattice probes (default: 42).
-    fixed_source_grid : MixtureCDFGrid, optional
+    fixed_source_grid : MixtureCDFGrid or UnstructuredGrid, optional
+        Fixed scattered nodes replace automatic or supplied image-plane anchors.
         Pass a reference inversion's ``result.source_grid`` to freeze both
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
         Mutually exclusive with ``fixed_source_bbox``.
@@ -369,12 +380,15 @@ class PixelizedImageProbModelOperator(ck.Module):
         pnpg_comp_rel_tol: float = 1e-4,
         *,
         initial_source: Union[np.ndarray, Array, None] = None,
-        fixed_source_grid: MixtureCDFGrid | None = None,
+        fixed_source_grid: MixtureCDFGrid | UnstructuredGrid | None = None,
+        image_plane_anchors: Union[np.ndarray, Array, None] = None,
+        source_seed_image: Union[np.ndarray, Array, None] = None,
+        source_seed_weights: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
         evidence_logdet: str = "slq",
         evidence_block_size: int = 10,
-        preconditioner_type: str = "gmg",
+        preconditioner_type: str | None = None,
         slq_probing_stride: int | None = None,
         slq_lanczos_steps: int | None = None,
         slq_seed: int = 42,
@@ -392,6 +406,12 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
         if evidence_logdet not in ("slq", "overlap", "block"):
             raise ValueError("evidence_logdet must be 'slq', 'overlap', or 'block'.")
+        self._unstructured = any(
+            getattr(source, "unstructured_config", None) is not None
+            for source in phys_model.source_light
+        )
+        if preconditioner_type is None:
+            preconditioner_type = "jacobi" if self._unstructured else "gmg"
         if preconditioner_type not in ("gmg", "block", "jacobi"):
             raise ValueError("preconditioner_type must be 'gmg', 'block' or 'jacobi'.")
         if (
@@ -440,6 +460,9 @@ class PixelizedImageProbModelOperator(ck.Module):
             source_bbox_outlier_frac=source_bbox_outlier_frac,
             source_support_mask=source_support_mask,
             fixed_source_grid=fixed_source_grid,
+            image_plane_anchors=image_plane_anchors,
+            source_seed_image=source_seed_image,
+            source_seed_weights=source_seed_weights,
             adapt_image=adapt_image,
             noise_map=self.noise_map,
         )
@@ -455,6 +478,22 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.data_1d = self.image_data[self.unmask]
         self.noise_1d = self.noise_map[self.unmask]
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
+
+        if self._unstructured:
+            if self.has_lens_light or solver_type != "pcg" or preconditioner_type != "jacobi":
+                raise ValueError("Unstructured reconstruction requires source-only Jacobi PCG")
+            if self.source_model.regularization_type != "zero-order":
+                raise ValueError("Unstructured PCG requires zero-order regularization")
+            if evidence_logdet != "slq" or initial_source is not None:
+                raise ValueError("Unstructured PCG does not support block/overlap evidence or initial_source")
+            initial = None
+            if all(param.value is not None for param in self.get_dynamic_params()):
+                initial = self.grid_diagnostics()
+            object.__setattr__(self, "initial_grid_diagnostics", initial)
+            self.pcg_backward_max_iter = None
+            self.pcg_max_iter = 400
+            self.pcg_rtol = 1e-9 if self.data_1d.dtype == jnp.float64 else 1e-5
+            return
 
         source_n = int(self.source_model.n)
         self._use_jacobi = preconditioner_type == "jacobi"
@@ -794,13 +833,32 @@ class PixelizedImageProbModelOperator(ck.Module):
         ``result.source_grid`` as ``fixed_source_grid`` on a new fit.
         The bbox alone omits both coordinate maps.
         """
-        bbox = self._fixed_source_bbox
+        bbox = self._unstructured_bounds() if self._unstructured else self._fixed_source_bbox
         if bbox is None:
             bbox = self._get_bbox()[:4]
         return tuple(float(np.asarray(value)) for value in bbox)
 
+    @ck.forward
+    def grid_diagnostics(self):
+        """Check unstructured interpolation capacity and coverage without solving."""
+        if not self._unstructured:
+            return None
+        return self.sim_obj.grid_diagnostics(self._unstructured_bounds())
+
+    def _unstructured_bounds(self):
+        if self._fixed_source_bbox is not None:
+            return self._fixed_source_bbox
+        sim = self.sim_obj
+        return sim.grid_builder.infer_bbox(*sim.ray_trace_seed(), padding=0, outlier_frac=0)
+
     def _mapping_terms(self):
         """Return proposal geometry and any invariant data normal terms."""
+        if self._unstructured:
+            bbox = self._unstructured_bounds()
+            sim = self.sim_obj
+            mapping = sim.grid_builder(bbox, sim.ray_trace_seed)
+            data = sim.precompute_operator_data(*bbox, _grid=mapping)
+            return bbox, data, None, None, None, None
         if self._prepared.mapping is not None:
             return self._cached_source_bbox, *self._prepared.mapping
         bbox = self._fixed_source_bbox
@@ -839,8 +897,15 @@ class PixelizedImageProbModelOperator(ck.Module):
     def source_curvature(self, *, z_space=False):
         """Return the matrix-free source curvature and its exact diagonal."""
         bbox, op_data, *_ = self._mapping_terms()
-        scale = self._get_reg_scale(op_data, bbox)
-        reg_data = self._source_prior_data(bbox, scale)
+        return self._curvature_and_diagonal(bbox, op_data, z_space)
+
+    def _curvature_and_diagonal(self, bbox, op_data, z_space):
+        if self._unstructured:
+            areas = bbox.grid.areas
+            reg_data = RegData(scaled_bands=PrecisionBands(areas / areas.sum(), (), ()))
+        else:
+            scale = self._get_reg_scale(op_data, bbox)
+            reg_data = self._source_prior_data(bbox, scale)
         strength = jnp.exp(self.source_model.log_lambda_reg.value)
         operator = self.sim_obj.build_source_curvature_operator(
             self.noise_1d, *bbox, strength, reg_data, op_data, z_space=z_space,
@@ -1408,11 +1473,42 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
         return source_preconditioner, block_chols, block_masks
 
+    def _reconstruct_unstructured(self):
+        sim = self.sim_obj
+        bbox, data, *_ = self._mapping_terms()
+        operator, diagonal = self._curvature_and_diagonal(bbox, data, False)
+        rhs = sim.build_rhs(self.data_1d, self.noise_1d, *bbox, op_data=data)
+        # Unsupported required rays have NaN weights even when the transpose
+        # drops their sentinel indices. Reject them also for a zero RHS.
+        valid = (
+            bbox.grid.valid & jnp.all(jnp.isfinite(data.weights))
+            & jnp.isfinite(operator.data.lambda_reg) & (operator.data.lambda_reg > 0)
+        )
+        rhs = jnp.where(valid, rhs, jnp.nan)
+        source, info = pcg_solve_with_implicit_grad(
+            operator, rhs, JacobiPreconditioner(diagonal),
+            max_iter=self.pcg_max_iter, rtol=self.pcg_rtol,
+            backward_max_iter=self.pcg_backward_max_iter,
+            backward_rtol=self.pcg_rtol, check_true_residual=True,
+        )
+        model = sim.forward_model(source, *bbox, op_data=data)
+        source = jnp.where(info.converged, source, 0)
+        model = jnp.where(info.converged, model, 0)
+        image = jnp.zeros(self.image_data.size, dtype=model.dtype)
+        image = image.at[sim.flat_indices].set(model).reshape(self.image_data.shape)
+        return InversionResult(
+            None, image, source, None, result_bounds(bbox, self.source_model), info,
+        )
+
     def _evaluate(
         self, *, compute_evidence: bool, include_position: bool = False,
         return_details: bool = False, evidence_floor: Array | float | None = None,
     ) -> InversionResult | tuple[InversionResult, _EvaluationDetails]:
         """Prepare, solve and reconstruct once; optionally compute evidence."""
+        if self._unstructured:
+            if compute_evidence:
+                raise NotImplementedError("Use reconstruct() for unstructured PCG without evidence")
+            return self._reconstruct_unstructured()
         log_lambda = jnp.asarray(self.source_model.log_lambda_reg.value)
         lambda_reg = jnp.exp(log_lambda)
         bbox, op_data, source_rhs, data_blocks, d_lfull, d_diag = self._mapping_terms()

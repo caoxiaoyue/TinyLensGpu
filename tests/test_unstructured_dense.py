@@ -217,20 +217,21 @@ def test_incompatible_fit_settings_rejected(options):
         fit(**options)
 
 
-def test_operator_cannot_use_dense_reference_mapping():
+def test_fixed_operator_reconstructs_explicit_system():
     from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
         PixelizedImageProbModelOperator,
     )
 
-    with pytest.raises(ValueError, match="unstructured"):
-        PixelizedImageProbModelOperator(
-            DATA,
-            NOISE,
-            PSF,
-            0.4,
-            physical_model(),
+    with jax.experimental.enable_x64():
+        model = PixelizedImageProbModelOperator(
+            DATA, NOISE, PSF, 0.4, physical_model(), mask=MASK, nsub=2,
             fixed_source_grid=GRID,
         )
+        result = jax.jit(model.reconstruct)()
+        pixels, image, *_ = explicit_system(GRID.areas)
+        assert result.solver_info.converged
+        np.testing.assert_allclose(result.source_pixels, pixels, rtol=1e-5)
+        np.testing.assert_allclose(result.model_image, image, rtol=1e-5)
 
 
 def test_jitted_fit_traces_new_rays_while_nodes_stay_fixed():
