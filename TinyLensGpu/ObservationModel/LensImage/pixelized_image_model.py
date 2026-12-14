@@ -203,8 +203,8 @@ class PixelizedImageProbModel(ck.Module):
             self.phys_model, sim_config,
         )
         if getattr(self.source_model, "unstructured_config", None) is not None:
-            if self.sim_obj.has_lens_light or solver_type != "cholesky":
-                raise ValueError("Dense unstructured fits require source-only Cholesky")
+            if solver_type != "cholesky":
+                raise ValueError("Dense unstructured fits require Cholesky")
         self._fixed_source_bbox = self.sim_obj.grid_builder.fixed_bounds(
             self._validate_fixed_source_bbox(fixed_source_bbox)
         )
