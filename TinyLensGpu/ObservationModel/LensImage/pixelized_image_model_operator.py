@@ -789,9 +789,9 @@ class PixelizedImageProbModelOperator(ck.Module):
         """Return the source bbox implied by the current reference model.
 
         Returns ``fixed_source_bbox`` when supplied, or the square bbox inferred
-        from the current seed rays. For mass-model sampling, omit
-        ``fixed_source_bbox`` and use inferred dynamic source grids with
-        pixel-unit regularization.
+        from the current seed rays. To freeze MixCDF geometry pass the full
+        ``result.source_grid`` as ``fixed_source_grid`` on a new fit.
+        The bbox alone omits both coordinate maps.
         """
         bbox = self._fixed_source_bbox
         if bbox is None:
