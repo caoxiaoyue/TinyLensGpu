@@ -17,6 +17,8 @@ import jax.numpy as jnp
 import jax.scipy.signal as jsp_signal
 from jax import Array
 
+from TinyLensGpu.utils.inversion.spatial_blocks import grouped_gram
+
 from TinyLensGpu.ForwardSimulation.LensImage._source_grid import SourceGridBuilder
 from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import (
     PSFData,
@@ -289,15 +291,16 @@ def _exact_grouped_data_diagonal(
     )
 
 
-@partial(jax.jit, static_argnames=("fft_shape", "n_source"))
-def _full_data_diagonal(w_perm, i_perm, noise_1d, slots, kernel, fft_shape, n_source):
+@partial(jax.jit, static_argnames=("fft_shape", "n_source", "block_size"))
+def _full_data_diagonal(w_perm, i_perm, noise_1d, slots, kernel, fft_shape, n_source,
+                        rank=None, block_size=1):
     height, width = fft_shape
     lookup = jnp.full(height * width, slots.render_slots.size, dtype=jnp.int32)
     lookup = lookup.at[slots.render_slots].set(
         jnp.arange(slots.render_slots.size, dtype=jnp.int32)
     )
     ky, kx = jnp.indices(kernel.shape, dtype=jnp.int32).reshape(2, -1)
-    chunk = max(1, min(slots.fit_slots.size, 65536 // (kernel.size * w_perm.shape[1])))
+    chunk = max(1, min(slots.fit_slots.size, 65536 // (kernel.size * w_perm.shape[1] * block_size)))
     pad = (-slots.fit_slots.size) % chunk
 
     def accumulate(total, inputs):
@@ -308,16 +311,20 @@ def _full_data_diagonal(w_perm, i_perm, noise_1d, slots, kernel, fft_shape, n_so
         weights = w_perm.at[render].get(mode="fill", fill_value=0)
         indices = i_perm.at[render].get(mode="fill", fill_value=n_source)
         weights = weights * kernel.reshape(1, -1, 1)
-        diagonal = _exact_grouped_data_diagonal(
-            weights.reshape(chunk, -1), indices.reshape(chunk, -1),
-            ivar, n_source,
-        )
+        rows = weights.reshape(chunk, -1), indices.reshape(chunk, -1)
+        if rank is None:
+            diagonal = _exact_grouped_data_diagonal(*rows, ivar, n_source)
+        else:
+            diagonal = grouped_gram(*rows, ivar, rank, block_size)
         return total + diagonal, None
 
     inputs = tuple(jnp.pad(v, (0, pad)).reshape(-1, chunk)
                    for v in (slots.fit_slots, 1 / noise_1d**2))
     dtype = jnp.result_type(w_perm, kernel, noise_1d)
-    initial = jnp.zeros(n_source, dtype=dtype)
+    shape = n_source if rank is None else (
+        (n_source + block_size - 1) // block_size, block_size, block_size
+    )
+    initial = jnp.zeros(shape, dtype=dtype)
     return jax.lax.scan(accumulate, initial, inputs)[0]
 
 
@@ -801,8 +808,8 @@ class PixelizedLensOperator:
             contrib, mode="drop",
         )
 
-    def compute_full_data_diagonal(self, op_data, noise_1d):
-        """Exact diag(Fᵀ C⁻¹ F), including cross terms between PSF taps.
+    def compute_full_data_diagonal(self, op_data, noise_1d, *, rank=None, block_size=1):
+        """Exact diagonal or ranked principal blocks of Fᵀ C⁻¹ F including PSF cross terms.
 
         Gather the render stencils contributing to each fitted pixel on the
         same padded canvas as the FFT. Bound temporary storage by processing
@@ -811,7 +818,7 @@ class PixelizedLensOperator:
         response = self.psf_response
         return _full_data_diagonal(
             op_data.w_perm, op_data.i_perm, noise_1d, response.data,
-            response.kernel, response.fft_shape, self.n_source_pixels,
+            response.kernel, response.fft_shape, self.n_source_pixels, rank, block_size,
         )
 
     def compute_data_diagonal(
