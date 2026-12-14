@@ -67,7 +67,9 @@ from ._evidence_floor import (
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
 from ._inversion_score import penalize_invalid_evidence
 from ._overlap_logdet import OverlapLogdet
-from ._source_slq import SourceLogdets, second_order_slq_method, source_slq
+from ._source_slq import (
+    SourceLogdets, scattered_probes, scattered_slq, second_order_slq_method, source_slq,
+)
 from ._slq_exact_small import EXACT_SMALL_GRID_MAX_N
 from ._slq_logdet import ProbingSLQLogdet
 from ._pixelized_regularization import (
@@ -179,6 +181,7 @@ class _EvaluationDetails(NamedTuple):
     bbox: tuple | None = None
     overlap_overflow: Array | None = None
     source_logdets: SourceLogdets | None = None
+    source_energy: Array | None = None
 
 
 class PixelizedImageProbModelOperator(ck.Module):
@@ -198,7 +201,10 @@ class PixelizedImageProbModelOperator(ck.Module):
     image_plane_anchors or the same automatic seed inputs as the dense model.
     Jacobi PCG reports the recomputed residual norm and iteration count.
     Set pcg_max_iter, pcg_backward_max_iter and pcg_rtol before tracing.
-    Evidence is unavailable for this grid.
+    For evidence, call evaluate() or differentiate the scalar model with
+    jax.value_and_grad. Both determinants use paired, diagonally equilibrated
+    SLQ. A nonfinite estimate rejects the score and its gradient while
+    retaining a converged reconstruction in evaluate_with_diagnostics().
 
     On square grids GMG and block preconditioning support all three solvers on fixed and
     dynamic grids with either regularization geometry and weighting. Joint
@@ -295,6 +301,10 @@ class PixelizedImageProbModelOperator(ck.Module):
         automatically uses exact single-block Cholesky on tiny ``n <= 6`` grids
         that fit within ``block_size`` (where GMG has no coarse levels).
         ``"block"`` always uses the block-diagonal Cholesky preconditioner.
+    slq_probe_count : int or None, optional
+        Unstructured grids use fixed randomized Walsh probes (default 16)
+        shared by the prior and curvature. Increase count to reduce trace
+        error and depth to reduce quadrature error. Use stride on square grids.
     slq_probing_stride : int or None, optional
         2D sublattice stride ``p`` for ``evidence_logdet="slq"``. ``None``
         uses 3 (up to 9 probes) for first- and second-order regularization, and
@@ -303,9 +313,10 @@ class PixelizedImageProbModelOperator(ck.Module):
     slq_lanczos_steps : int or None, optional
         Quadrature steps per probe for ``evidence_logdet="slq"``. ``None``
         uses 12 for first- and zero-order regularization and 8 for
-        second-order regularization.
+        second-order regularization on square grids. Unstructured grids
+        default to 24 steps, capped at the node count.
     slq_seed : int, optional
-        Non-negative random seed for signed sublattice probes (default: 42).
+        Non-negative random seed for fixed signed probes (default: 42).
     fixed_source_grid : MixtureCDFGrid or UnstructuredGrid, optional
         Fixed scattered nodes replace automatic or supplied image-plane anchors.
         Pass a reference inversion's ``result.source_grid`` to freeze both
@@ -392,6 +403,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         evidence_logdet: str = "slq",
         evidence_block_size: int = 10,
         preconditioner_type: str | None = None,
+        slq_probe_count: int | None = None,
         slq_probing_stride: int | None = None,
         slq_lanczos_steps: int | None = None,
         slq_seed: int = 42,
@@ -423,6 +435,11 @@ class PixelizedImageProbModelOperator(ck.Module):
             or evidence_block_size < 1
         ):
             raise ValueError("evidence_block_size must be a positive integer.")
+        if slq_probe_count is not None and (
+            not self._unstructured or isinstance(slq_probe_count, bool)
+            or not isinstance(slq_probe_count, Integral) or slq_probe_count < 1
+        ):
+            raise ValueError("slq_probe_count requires a positive integer and unstructured grid")
         if slq_probing_stride is not None and (
             isinstance(slq_probing_stride, bool)
             or not isinstance(slq_probing_stride, Integral)
@@ -482,11 +499,27 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.noise_1d = self.noise_map[self.unmask]
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
 
+        (
+            self._pos_px,
+            self._pos_py,
+            self._pos_thr,
+            self._pos_minl,
+            self._has_pos_penalty,
+        ) = resolve_position_likelihood_attrs(position_likelihood)
+
         if self._unstructured:
+            if slq_probing_stride is not None:
+                raise ValueError("Use slq_probe_count for unstructured grids")
             if self.has_lens_light or solver_type != "pcg" or preconditioner_type != "jacobi":
                 raise ValueError("Unstructured reconstruction requires source-only Jacobi PCG")
             if evidence_logdet != "slq" or initial_source is not None:
                 raise ValueError("Unstructured PCG does not support block/overlap evidence or initial_source")
+            self.reg_type = self.source_model.regularization_type
+            self.slq_probe_count = 16 if slq_probe_count is None else int(slq_probe_count)
+            self.slq_lanczos_steps = 24 if slq_lanczos_steps is None else int(slq_lanczos_steps)
+            self._slq_probes = scattered_probes(
+                self.sim_obj.n_source_pixels, self.slq_probe_count, self.slq_seed,
+            )
             initial = None
             if all(param.value is not None for param in self.get_dynamic_params()):
                 initial = self.grid_diagnostics()
@@ -572,14 +605,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         if not np.isfinite(schur_apg_diag_gap_tol) or schur_apg_diag_gap_tol < 0.0:
             raise ValueError("schur_apg_diag_gap_tol must be finite and non-negative")
         self.schur_apg_diag_gap_tol = float(schur_apg_diag_gap_tol)
-
-        (
-            self._pos_px,
-            self._pos_py,
-            self._pos_thr,
-            self._pos_minl,
-            self._has_pos_penalty,
-        ) = resolve_position_likelihood_attrs(position_likelihood)
 
         self._gmg_hierarchy = (
             StaticGMGHierarchy(source_n, self.reg_type)
@@ -1485,7 +1510,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
         return source_preconditioner, block_chols, block_masks
 
-    def _reconstruct_unstructured(self):
+    def _evaluate_unstructured(self, compute_evidence, include_position, return_details):
         sim = self.sim_obj
         bbox, data, *_ = self._mapping_terms()
         operator, diagonal = self._curvature_and_diagonal(bbox, data, False)
@@ -1510,8 +1535,29 @@ class PixelizedImageProbModelOperator(ck.Module):
         model = jnp.where(info.converged, model, 0)
         image = jnp.zeros(self.image_data.size, dtype=model.dtype)
         image = image.at[sim.flat_indices].set(model).reshape(self.image_data.shape)
-        return InversionResult(
-            None, image, source, None, result_bounds(bbox, self.source_model), info,
+        score = terms = energy = evidence_valid = None
+        if compute_evidence:
+            terms = scattered_slq(operator, diagonal, self._slq_probes, self.slq_lanczos_steps)
+            energy = operator.data.lambda_reg * jnp.dot(
+                source, operator.data.regularization.prior_matvec(source)
+            )
+            chi2 = jnp.sum(((self.data_1d - model) / self.noise_1d) ** 2)
+            score = -0.5 * (
+                chi2 + energy + terms.ratio + self.logdet_C
+                + self.data_1d.size * jnp.log(2 * jnp.pi)
+            )
+            if include_position and self._has_pos_penalty:
+                score += self._position_likelihood_penalty_jax()
+            evidence_valid = info.converged & jnp.isfinite(score)
+            score = penalize_invalid_evidence(score, evidence_valid, jnp.full_like(score, -1e10))
+        result = InversionResult(
+            score, image, source, None, result_bounds(bbox, self.source_model), info,
+        )
+        if not return_details:
+            return result
+        return result, _EvaluationDetails(
+            None, None, operator.data.lambda_reg, model, None, None,
+            evidence_valid, None, bbox, source_logdets=terms, source_energy=energy,
         )
 
     def _evaluate(
@@ -1520,9 +1566,7 @@ class PixelizedImageProbModelOperator(ck.Module):
     ) -> InversionResult | tuple[InversionResult, _EvaluationDetails]:
         """Prepare, solve and reconstruct once; optionally compute evidence."""
         if self._unstructured:
-            if compute_evidence:
-                raise NotImplementedError("Use reconstruct() for unstructured PCG without evidence")
-            return self._reconstruct_unstructured()
+            return self._evaluate_unstructured(compute_evidence, include_position, return_details)
         log_lambda = jnp.asarray(self.source_model.log_lambda_reg.value)
         lambda_reg = jnp.exp(log_lambda)
         bbox, op_data, source_rhs, data_blocks, d_lfull, d_diag = self._mapping_terms()
@@ -1921,8 +1965,21 @@ class PixelizedImageProbModelOperator(ck.Module):
                 scaled_prior_logdet=float(details.source_logdets.prior),
                 scaled_curvature_logdet=float(details.source_logdets.curvature),
             )
+        if self._unstructured:
+            diagnostics = replace(
+                diagnostics,
+                source_regularization_energy=float(details.source_energy),
+                grid_diagnostics=self.sim_obj.grid_diagnostics(details.bbox),
+                gradient_valid=None if diagnostics.evidence_valid else False,
+            )
         if include_effective_dof:
-            if self.has_lens_light:
+            if self._unstructured:
+                diagnostics = replace(
+                    diagnostics,
+                    effective_dof_method="operator_unstructured_unsupported",
+                    effective_dof_reason="Block diagnostics require a square grid.",
+                )
+            elif self.has_lens_light:
                 diagnostics = replace(
                     diagnostics,
                     effective_dof_method="operator_joint_unsupported",

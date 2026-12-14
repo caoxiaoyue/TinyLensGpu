@@ -214,6 +214,6 @@ def make_likelihood(
         
         # Single evaluation (fallback for 1D or non-vectorized)
         res = loglike_fn(theta)
-        return float(res)
+        return res if isinstance(res, jax.core.Tracer) else float(res)
     
     return loglike

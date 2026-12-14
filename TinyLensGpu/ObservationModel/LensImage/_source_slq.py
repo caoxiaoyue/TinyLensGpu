@@ -123,3 +123,49 @@ def _paired_slq(operator, diagonal, probes, steps):
         posterior_correction - prior_correction
     )
     return SourceLogdets(prior, posterior, ratio)
+
+
+def scattered_probes(n, count, seed):
+    """Sample signed Walsh rows without forming the full Hadamard matrix.
+
+    Each randomized block has identity empirical covariance when complete,
+    even after dropping padding columns. Smaller budgets use nested prefixes.
+    """
+    rng = np.random.default_rng(seed)
+    size = 1 << (int(n) - 1).bit_length()
+    columns = np.arange(n, dtype=np.uint64)
+    probes = np.empty((count, n), dtype=np.int8)
+    for start in range(0, count, size):
+        block = probes[start:start + size]
+        signs = rng.choice([-1, 1], n)
+        rows = rng.permutation(size)[:len(block)].astype(np.uint64)
+        bits = rows[:, None] & columns
+        parity = np.zeros_like(block)
+        for _ in range(size.bit_length() - 1):
+            parity ^= (bits & 1).astype(np.int8)
+            bits >>= 1
+        block[:] = signs * (1 - 2 * parity)
+    return probes
+
+
+def scattered_slq(operator, diagonal, probes, steps):
+    """Probe both equilibrated precisions with the same fixed signs."""
+    reg = operator.data.regularization
+    probes = jnp.asarray(probes, dtype=diagonal.dtype)
+
+    def logdet(action, diag):
+        scale = jax.lax.rsqrt(diag)
+        # log(I - residual) rejects nonpositive Ritz values instead of
+        # flooring them. The diagonal contribution is exact.
+        def residual(x):
+            return x - scale * action(scale * x)
+
+        return jnp.sum(jnp.log(diag)) + probing_slq_trace_log(
+            residual, probes, min(steps, diagonal.size),
+            sum_mode=False, log_complement=True,
+        )
+
+    prior = logdet(reg.prior_matvec, reg.prior_diagonal())
+    prior += diagonal.size * jnp.log(operator.data.lambda_reg)
+    curvature = logdet(operator.matvec, diagonal)
+    return SourceLogdets(prior, curvature, curvature - prior)

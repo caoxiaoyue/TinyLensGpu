@@ -103,7 +103,15 @@ def source_fit_record(model, result):
         ),
         evidence_logdet="exact",
     )
-    if operator:
+    if operator and model._unstructured:
+        solver.update({
+            name: getattr(model, name)
+            for name in (
+                "preconditioner_type", "evidence_logdet", "slq_seed",
+                "slq_probe_count", "slq_lanczos_steps", "pcg_max_iter", "pcg_rtol",
+            )
+        })
+    elif operator:
         solver.update({name: getattr(model, name) for name in _OPERATOR_FIELDS})
         if model._initial_linear is not None:
             solver["initial_source"] = np.asarray(model._initial_linear[: source.n**2])
