@@ -5,7 +5,7 @@
 **Blocked by:** [18 Fit luminosity-weighted operator models](18-operator-luminosity.md), [22 Constrain source and foreground amplitudes](22-joint-positive.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 11, 29, 30, 31, 32
 
@@ -13,3 +13,5 @@
 - [ ] Report component and norm errors, near-zero and invalid cases, support and bin crossings and coincident-node approaches. Separate SLQ bias from AD error.
 
 ## Comments
+
+Claimed on `t3/implement-gradient-verification` from integration `0285ca5`. The approved verification interfaces are the compiled public scalar likelihood (total derivative) and evaluate() (geometry, solver validity and active sets). Matched dense scores isolate determinant approximation error.
