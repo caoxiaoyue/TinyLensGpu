@@ -32,13 +32,28 @@ def test_calibrated_strength_uses_natural_log_support(geometry, order, limits):
 
 
 def test_transferred_strength_keeps_its_prior_and_fixed_log_value():
-    from TinyLensGpu.Inference import StagePosterior
+    from TinyLensGpu.Inference import ParamU, StagePosterior
+    from TinyLensGpu.ObservationModel import PixelizedImageProbModel
+    from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
 
-    stage = StagePosterior(
-        np.array([[-12.0], [-11.0]]), np.array([0.5, 0.5]), ["strength"]
-    )
     settings = dict(
         strength_prior="calibrated", regularization_geometry="metric_energy"
+    )
+    strength = ParamU(
+        "strength", -12.0, prior_type="uniform",
+        prior_settings=[-20.0, 0.0], limits=[-20.0, 0.0],
+    )
+    strength.to_dynamic()
+    original = PixelizedSourceModel(8, log_lambda_reg=strength, **settings)
+    fit = PixelizedImageProbModel(
+        np.zeros((8, 8)),
+        np.ones((8, 8)),
+        np.ones((1, 1)),
+        0.2,
+        PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[original]),
+    )
+    stage = StagePosterior.from_likelihood(
+        fit, np.array([[-12.0], [-11.0]]), np.array([0.5, 0.5])
     )
     inherited = stage.gaussian(
         "strength",
