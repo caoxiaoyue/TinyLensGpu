@@ -1,8 +1,9 @@
 # Dynamic source grid resource measurements
 
-**CPU controls only, 2026-12-14. GPU qualification remains open.** These
-measurements exercise the dynamic grid and prior on a synthetic detector.
-They do not establish speed, precision or memory requirements on CUDA.
+The [RTX 3090 measurements](adaptive-source-gpu.jsonl) and
+[CPU controls](adaptive-source-cpu.jsonl) exercise dynamic source grids
+and priors on a synthetic detector. See the [GPU results](#gpu-results)
+for the trade-off between batch size, solver cost and evidence accuracy.
 
 ## Reproduce
 
@@ -13,8 +14,18 @@ full UUID, or use the default visible index 0.
 
 ```bash
 source ~/anaconda3/bin/activate && conda activate tinylens_gpu
-nvidia-smi -L
-CUDA_VISIBLE_DEVICES=0 benchmarks/adaptive_source_sweep.sh gpu > gpu.jsonl
+nvidia-smi --query-gpu=index,uuid,name,memory.free,utilization.gpu --format=csv
+# Replace 3 with the idle device index on this host.
+export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 3 --query-gpu=uuid --format=csv,noheader)"
+export XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PLATFORMS=cuda
+python - <<'PY'
+import jax
+import jax.numpy as jnp
+x = jax.jit(lambda a: a @ a)(jnp.ones((512, 512))).block_until_ready()
+print(x.devices(), x[0, 0])
+assert x.device.platform == "gpu" and x[0, 0] == 512
+PY
+benchmarks/adaptive_source_sweep.sh gpu > gpu.jsonl
 ```
 
 The sweep forces the CUDA backend and the
@@ -32,10 +43,10 @@ pytest -q test_adaptive_source_resources.py
 ```
 
 Change the affinity range on hosts with different CPU availability.
-For a single GPU measurement, for example a longer SLQ run, use
+From the root with the selected UUID still exported, a longer SLQ run uses
 
 ```bash
-PYTHONPATH="$PWD:$PYTHONPATH" CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda \
+PYTHONPATH="$PWD:$PYTHONPATH" JAX_PLATFORMS=cuda \
   XLA_PYTHON_CLIENT_PREALLOCATE=false OPENBLAS_NUM_THREADS=1 \
   python benchmarks/adaptive_source_resources.py --platform gpu \
   --grid 32 --batch 4 --projection 8 --precision float64 --estimator slq \
@@ -44,33 +55,19 @@ PYTHONPATH="$PWD:$PYTHONPATH" CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda \
 
 ## Host and CUDA check
 
-The CPU was an Intel Xeon Platinum 8350C. Python 3.11.18, JAX, jaxlib,
-jax-cuda12-plugin and jax-cuda12-pjrt 0.7.1, NumPy 1.26.4, Caskade 1.1.5,
-pip CUDA runtime 12.9.79. Linux 6.8.0-40, NVIDIA kernel module and loaded
-system libcuda 550.107.02. Three GeForce RTX 3090 devices on PCI buses
-01–03 each reported 24243 MiB free. NVML could not obtain a handle for
-0000:04:00.0. The cause of the initialization failure is unconfirmed.
+The 2026-12-14 GPU sweep used revision `f45ecb0` with
+benchmark `cc74875` in the tinylens_gpu environment. The selected
+GeForce RTX 3090 (24 GiB, UUID `GPU-6decf90f-efc9-95e1-752c-73a9dd583f9a`)
+reported 24243 MiB free and 0% utilization at selection. Only this UUID
+was visible to JAX. The synchronized JIT check returned 512 on CUDA
+device 0. Each row records the host inventory separately from the selected
+UUID. The earlier CPU control run encountered CUDA initialization error
+3, as recorded in [ticket 22](../../.scratch/adaptive-source-pixelization/issues/22-gpu-qualification.md).
 
-The normal environment and a clean library path both failed before
-execution. Direct driver initialization returned 3 with unrestricted
-visibility, each listed index or UUID, all pairs of indices and the three together. JAX failed even
-with PCI ordering and individual UUIDs. Lazy module loading with devices
-0,1,2 also failed. To repeat these process-local checks run
-
-```bash
-nvidia-smi -i 0,1,2 --query-gpu=name,uuid,pci.bus_id,driver_version,memory.free --format=csv
-for dev in 0 1 2 0,1 0,2 1,2 0,1,2 $(nvidia-smi -i 0,1,2 --query-gpu=uuid --format=csv,noheader); do
-  echo "$dev"
-  CUDA_VISIBLE_DEVICES="$dev" python -c 'import ctypes; print(ctypes.CDLL("libcuda.so.1").cuInit(0))'
-  env -u LD_LIBRARY_PATH CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$dev" \
-    JAX_PLATFORMS=cuda XLA_PYTHON_CLIENT_PREALLOCATE=false python - <<'PY'
-import jax
-y = jax.jit(lambda x: (x*x).sum())(jax.numpy.arange(10)).block_until_ready()
-print(y.device, int(y))
-assert y.device.platform == "gpu" and int(y) == 285
-PY
-done
-```
+The host used an Intel Xeon Platinum 8350C, Linux 6.8.0-40 and NVIDIA
+driver 550.107.02. Python 3.11.18, JAX, jaxlib, jax-cuda12-plugin and
+jax-cuda12-pjrt 0.7.1, NumPy 1.26.4, Caskade 1.1.5 and pip CUDA runtime
+12.9.79 were installed. PJRT reported CUDA 12090.
 
 ## Workload and measurement boundaries
 
@@ -111,6 +108,124 @@ done
   through full operator evaluation before the isolated stages or dense
   reference. CPU allocator peaks are unavailable. Timings are indicative
   on a shared machine. No timing thresholds apply across machines.
+
+## GPU results
+
+All 38 trials in the 20 corrected configurations returned valid scores
+and converged in 9–63 PCG iterations, matching the corresponding CPU
+iteration counts. The largest absolute SLQ score difference between
+devices was 0.00120 or less. Each of the 92 measured stages has ten
+synchronized samples. The corrected sweep stopped after row 14 with
+SIGTERM and resumed at row 15 using the same UUID and settings. Each
+configuration runs independently in a new process.
+
+### Fixed-seed regression
+
+The [initial sweep at `9b088cf`](adaptive-source-gpu-before.jsonl) is
+historical. All PCG fits converged, yet the 8×8 float64 MixCDF score at
+lambda 3.7 with four probes differed from the CPU score by 1.94043.
+Using all 64 probes hid the problem. On the same low-budget case,
+disabling XLA constant folding restored agreement. The original GPU
+result was consistent with reading the four signed probe rows as
+interleaved entries. This changed which physical nodes shared a probe.
+
+The [source SLQ implementation](../../TinyLensGpu/ObservationModel/LensImage/_source_slq.py)
+now pads and permutes the static NumPy probes into contiguous rows
+before conversion to JAX. Mass-dependent factors and solves remain on
+device. Both sweeps used standard compiler settings. To repeat the
+[regression](../../tests/test_dynamic_slq.py) on the selected GPU, run
+from the root after the CUDA setup above.
+
+```bash
+export PYTHONPATH="$PWD:$PYTHONPATH" OPENBLAS_NUM_THREADS=1
+cd tests
+pytest -q test_dynamic_slq.py::test_accelerated_prior_and_budget_error
+```
+
+On this separate seed-71 fixture, four probes and four Lanczos steps
+gave absolute batched JIT versus eager score differences of 0.253 and
+2.016 before the fix for first and second order respectively. Both
+passed on GPU and CPU after the fix. The 1e-8 absolute tolerance allows
+roundoff above the 1e-10 PCG target when comparing the same float64
+estimator. Accuracy against dense Cholesky depends on the probe budget.
+
+### Block evidence and batch scaling
+
+These float32 MixCDF runs use lambda 3.7 and 8×8 projection. Compile time
+covers evaluation after lowering. Other times are synchronized medians per
+batch. Buffers are XLA's evaluation estimate. Peak is the JAX allocator's
+high-water mark, excluding CUDA context and other non-allocator memory.
+The last column compares valid trials per second with the corresponding
+[CPU control on logical CPUs 0–7](#cpu-controls) on this host.
+
+| Axis nodes | Batch | Compile s | Mapping ms | Projection ms | Solve and render ms | Evaluate ms | Buffers MiB | Peak MiB | Valid trials/s | PCG iterations | GPU/CPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 1 | 4.69 | 0.910 | 0.112 | 2.157 | 2.217 | 0.174 | 0.267 | 451 | 10 | 0.48 |
+| 8 | 4 | 3.16 | 0.867 | 0.117 | 2.031 | 2.255 | 0.679 | 0.784 | 1774 | 10 | 0.93 |
+| 32 | 1 | 3.99 | 0.780 | 0.111 | 3.546 | 4.923 | 0.476 | 0.574 | 203 | 18 | 0.35 |
+| 32 | 4 | 3.41 | 0.864 | 0.114 | 3.081 | 5.164 | 1.588 | 2.006 | 775 | 18 | 1.07 |
+| 64 | 1 | 3.63 | 0.901 | 0.110 | 6.700 | 13.226 | 1.528 | 2.001 | 76 | 32 | 0.40 |
+| 64 | 4 | 3.61 | 0.845 | 0.111 | 5.841 | 13.197 | 5.539 | 8.259 | 303 | 32 | 1.29 |
+| 128 | 1 | 4.44 | 0.767 | 0.119 | 17.566 | 35.279 | 5.764 | 8.229 | 28 | 62 | 0.65 |
+| 128 | 4 | 3.65 | 0.909 | 0.109 | 15.334 | 49.196 | 22.409 | 32.639 | 81 | 62–63 | 2.15 |
+
+For a single trial the CPU was faster at every grid size. At batch four,
+the 32×32 throughput difference was small. The clearest GPU advantage was
+at 128×128, where batching raised GPU throughput 2.87×. The extra score
+work there cost 33.86 ms per batch, about 69% of evaluation time. Mapping
+and projection each stayed below 1 ms at this size. All 20 block trials
+matched CPU iteration counts. The largest absolute GPU–CPU score difference
+was 0.00882 at 128×128. Both backends use approximate block determinants.
+
+Quadrupling the source unknowns from 64² to 128² increased peak allocation
+4.11× at batch one and 3.95× at batch four. The respective buffer estimates
+grew 3.77× and 4.05×. Even the four-trial peak was below the 1024 MiB for
+one dense float32 curvature matrix at 128². This is consistent with linear
+storage in the number of nodes for these two sizes, fixed detector and
+block width. Other determinant estimators can require larger workspaces.
+
+### GPU precision and evidence cost
+
+For the single 8×8 MixCDF trial, each score error is relative to float64
+dense Cholesky. The source column gives the larger relative error across
+the two SLQ budgets. Increments are milliseconds per batch above the
+median solve and render time.
+
+| Precision | Lambda | PCG iterations | Relative source error | 4 probes × 8 steps | Increment ms | 64 probes × 32 steps | Increment ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| float32 | 3.7 | 10 | 9.01e-6 | +2.36655 | 1.27 | +4.63e-4 | 5.52 |
+| float32 | 3700 | 13 | 9.45e-7 | +0.04497 | 1.20 | +5.38e-4 | 5.42 |
+| float64 | 3.7 | 19 | 1.14e-10 | +2.36650 | 2.89 | −1.14e-13 | 11.99 |
+| float64 | 3700 | 22 | 1.89e-12 | +0.04448 | 2.79 | 0 | 12.07 |
+
+Both full-probe float32 fits met the [control tolerances](#estimator-and-precision-controls)
+of 0.001 relative source error and 0.01 absolute score error. Four probes
+missed the score target even in float64. At lambda 3700 the larger budget
+cost 5.42 ms extra on GPU versus 40.52 ms on CPU in float32, and 12.07
+versus 57.04 ms in float64. Dense evaluation at this small size took just
+1.01 ms in float32 and 2.40 ms in float64 on GPU. For small grids where
+score accuracy matters, dense Cholesky was the faster reference.
+
+The full-probe float32 runs peaked at 64.09 MiB despite an executable
+estimate of 0.89 MiB. Float64 peaked at 3.04 MiB with a 1.66 MiB estimate.
+Use measured peaks when sizing these runs. The measurements do not
+isolate the libraries or allocations responsible for the difference.
+
+At lambda 3.7 the 8×8 float32 MixCDF block and Overlap score errors
+were +8.485 and +0.413 respectively. Overlap added 0.74 ms. With four
+SLQ probes, uniform mapping took 0.218 ms against 0.925 ms for MixCDF.
+The uniform score differed from its own dense reference by +0.265.
+Across all 8×8 trials, the maximum relative source error was 2.95e-4
+or less against same-precision Cholesky and 9.09e-6 or less against
+float64 Cholesky. The reference precision matters in this comparison.
+
+At 32×32 and batch four, low-budget SLQ added 3.49 ms with 8×8 projection
+and 3.61 ms with 32×32 projection. Both isolated projections took about
+0.112 ms. The corresponding CPU increments were 14.74 and 15.82 ms.
+PCG took 18 and 21 iterations. Valid throughput was 609 and 580 trials/s
+respectively, about three times the CPU controls. Both peaked at 64.10 MiB.
+Large grids lack a dense reference in this sweep. Their convergence and
+cross-device agreement cannot bound the error of the evidence estimator.
 
 ## CPU controls
 
@@ -178,7 +293,7 @@ projection and 15.82 ms with 32×32 projection. Projection alone took
 stencil. PCG took 18 and 21 iterations respectively. Projection changes
 the prior as well as the work per evaluation.
 
-Measurements used the library at `f274ce8` and benchmark implementation
+CPU measurements used the library at `f274ce8` and benchmark implementation
 `cc74875`. The first three rows had their 400-iteration limit added to
 the JSON from the sweep default after collection. All 20 rows ran on
 CPU. CUDA plugin discovery also logged a no-device diagnostic when
