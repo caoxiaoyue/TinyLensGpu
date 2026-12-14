@@ -71,7 +71,18 @@ def mock(family, scene):
     return convolve2d(image.reshape(20, 2, 20, 2).mean((1, 3)), PSF, mode="same")
 
 
-def build(family, scene, side, sigma, seed, method, placement, weighting="derivative"):
+def build(
+    family,
+    scene,
+    side,
+    sigma,
+    seed,
+    method,
+    placement,
+    weighting="derivative",
+    *,
+    defaults=False,
+):
     image = mock(family, scene) + sigma * np.random.default_rng(seed).normal(
         size=(20, 20)
     )
@@ -101,6 +112,10 @@ def build(family, scene, side, sigma, seed, method, placement, weighting="deriva
                 max_reg_neighbors=side**2,
             ),
         }
+        if defaults:
+            grid["unstructured_config"] = UnstructuredConfig(
+                placement=placement, first_order_method=method
+            )
     else:
         grid = {"n": side, "source_grid_type": method, "interpolation": "cubic_hermite"}
     source = PixelizedSourceModel(
@@ -289,12 +304,12 @@ def aggregation_control():
             yield case
 
 
-def run(cases):
+def run(cases, *, defaults=False):
     key = obs = None
     for case in cases:
         if obs != case[:-2]:
             obs = case[:-2]
-            model = build(*obs)
+            model = build(*obs, defaults=defaults)
         group = case.side, case.method, case.weighting
         if group != key:
             key = group

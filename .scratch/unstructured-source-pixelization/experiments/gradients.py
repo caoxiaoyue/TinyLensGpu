@@ -60,6 +60,8 @@ def build_geometry_case(case, method, opts):
         max_reg_neighbors=16,
         chunk_size=16,
     )
+    if case.endswith("defaults"):
+        config = UnstructuredConfig(first_order_method=method)
     src = PixelizedSourceModel(
         source_grid_type="unstructured",
         n_nodes=len(anchors),

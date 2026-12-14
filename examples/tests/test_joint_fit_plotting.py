@@ -2,18 +2,17 @@
 
 import ast
 
+import pytest
+
 from TinyLensGpu import example_support
+from TinyLensGpu.ObservationModel.LensImage.inversion_result import (
+    InvalidReconstructionError,
+)
 
 # Script blocks execute in isolated namespaces; supply their shared imports.
 _SUPPORT_IMPORTS = {
     name: getattr(example_support, name) for name in example_support.__all__
 }
-
-import pytest
-
-from TinyLensGpu.ObservationModel.LensImage.inversion_result import (
-    InvalidReconstructionError,
-)
 
 
 _JOINT_FIT_FILES = (
@@ -570,7 +569,7 @@ def test_dense_stage_propagates_invalid_reconstruction_and_keeps_posterior(
     selected_names = {
         "_run_sampler", "_dump_stage", "_load_stage", "_posterior_median",
         "_print_summary", "_epl_mass_from_stage_a",
-        "build_stage_m_likelihood", "_plot_pix_stage", "run_stage_m",
+        "_pixelized_source", "build_stage_m_likelihood", "_plot_pix_stage", "run_stage_m",
     }
     selected = [
         node for node in ast.parse(path.read_text(), filename=str(path)).body

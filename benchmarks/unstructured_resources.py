@@ -65,6 +65,13 @@ def scene(args, report):
         max_reg_neighbors=args.reg_width,
         chunk_size=args.chunk,
     )
+    if args.defaults:
+        config = UnstructuredConfig(first_order_method=args.prior)
+        report.update(
+            width=config.max_neighbors,
+            reg_width=config.max_reg_neighbors,
+            chunk=config.chunk_size,
+        )
     report["grid"] = asdict(config)
     source = PixelizedSourceModel(
         source_grid_type="unstructured",
@@ -74,7 +81,18 @@ def scene(args, report):
         log_lambda_reg=np.log(100.0),
     )
     source.log_lambda_reg.to_dynamic()
-    return PixelizedImageProbModelOperator(
+    options = (
+        {}
+        if args.defaults
+        else dict(
+            preconditioner_type=args.preconditioner,
+            block_size=8,
+            slq_seed=27,
+            slq_probe_count=args.probes,
+            slq_lanczos_steps=args.steps,
+        )
+    )
+    model = PixelizedImageProbModelOperator(
         image,
         np.full_like(image, 0.05),
         PSF,
@@ -83,12 +101,15 @@ def scene(args, report):
         mask=~fit,
         image_plane_anchors=anchors,
         nsub=args.nsub,
-        preconditioner_type=args.preconditioner,
-        block_size=8,
-        slq_seed=27,
-        slq_probe_count=args.probes,
-        slq_lanczos_steps=args.steps,
+        **options,
     )
+    report.update(
+        probes=model.slq_probe_count,
+        steps=model.slq_lanczos_steps,
+        seed=model.slq_seed,
+        preconditioner=model.preconditioner_type,
+    )
+    return model
 
 
 def measure(args, report):
@@ -135,10 +156,7 @@ def measure(args, report):
             temp_bytes=run.memory_analysis().temp_size_in_bytes,
         )
         print(name, stats, flush=True, file=sys.stderr)
-        if (
-            args.side == 4096
-            and stats["temp_bytes"] > device.memory_stats()["bytes_limit"]
-        ):
+        if stats["temp_bytes"] > device.memory_stats()["bytes_limit"]:
             report["limit"] = f"{name} temporaries exceed the JAX allocator limit"
             report["allocator_limit_bytes"] = device.memory_stats()["bytes_limit"]
             return None
@@ -200,6 +218,11 @@ if __name__ == "__main__":
         "steps": 12,
     }.items():
         parser.add_argument("--" + key, type=int, default=default)
+    parser.add_argument(
+        "--defaults",
+        action="store_true",
+        help="Use library grid and operator settings, overriding all but side, prior and nsub",
+    )
     args = parser.parse_args()
     report = dict(vars(args))
     gpu = os.environ["CUDA_VISIBLE_DEVICES"]
