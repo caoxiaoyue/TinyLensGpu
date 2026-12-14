@@ -659,7 +659,7 @@ class PixelizedImageProbModel(ck.Module):
             if source.regularization_type == "first-order":
                 config = source.unstructured_config
                 build_precision = {"mls": mls_precision, "graph": graph_precision}
-                prior = build_precision[config.first_order_method](source_bbox.grid, config)
+                prior = build_precision[config.first_order_method](source_bbox.grid, config, scale=scale)
                 return prior.matrix().astype(dtype)
             areas = source_bbox.grid.areas.astype(dtype)
             return jnp.diag(area_precision_diagonal(areas))

@@ -2,11 +2,13 @@
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from numbers import Integral
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.ad_checkpoint import checkpoint_name
 
 
 @dataclass(frozen=True)
@@ -283,7 +285,10 @@ def _local_queries(nodes, rays, radius, width, chunk_size, evaluate, *, adaptive
     permutation = jnp.lexsort(cells.T).astype(jnp.int32)
     cells = cells[permutation]
 
-    @jax.checkpoint
+    @partial(
+        jax.checkpoint,
+        policy=jax.checkpoint_policies.save_only_these_names("regularization_indices"),
+    )
     def query(points):
         starts, lengths = _row_spans(cells, bins(points))
         ends = jnp.cumsum(lengths, axis=1, dtype=jnp.int32)
@@ -311,6 +316,10 @@ def _local_queries(nodes, rays, radius, width, chunk_size, evaluate, *, adaptive
         overflow = candidate_overflow | (count > width)
         # Keep original coefficient order across changes in bin membership.
         selected = -jax.lax.top_k(jnp.where(inside, -ids, -n), width)[0]
+        # Recomputing a boundary comparison in reverse mode can round the
+        # radius differently and permute cotangents onto the wrong nodes.
+        if not adaptive:
+            selected = checkpoint_name(selected, "regularization_indices")
         active = (selected < n) & ~overflow[:, None]
         indices = jnp.where(active, selected, 0)
         delta = jnp.where(active[..., None], points[:, None] - nodes[indices], 0)
