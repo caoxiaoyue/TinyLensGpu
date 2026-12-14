@@ -16,7 +16,7 @@ class UnstructuredConfig:
     The full-node reference uses bandwidth_scale times sqrt(mean area)
     for interpolation. For nodes without areas, the KDE radius is
     reg_bandwidth_scale times centered RMS radius divided by sqrt(N).
-    Placement and sparse storage parameters are reserved for later paths.
+    Uniform placement uses seed to initialize image-plane anchors once.
     """
 
     placement: str = "uniform"

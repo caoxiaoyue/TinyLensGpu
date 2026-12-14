@@ -9,6 +9,7 @@ from ...utils.lensing.mixture_cdf import MarginalCDF, MixtureCDFBounds, MixtureC
 from ...utils.lensing.unstructured import (
     FixedWendlandMapping, UnstructuredBounds, UnstructuredGrid,
 )
+from ._anchor_placement import uniform_anchors
 
 
 class SourceGridBuilder:
@@ -36,8 +37,21 @@ class SourceGridBuilder:
             self.anchors = anchors.astype(jnp.result_type(anchors, 1.0))
             return
         if self.config is not None:
+            if grid is None:
+                if sim_config.source_bbox_padding or sim_config.source_bbox_outlier_frac:
+                    raise ValueError("Bounding box options cannot change automatic anchors")
+                if sim_config.source_seed_mask.shape != sim_config.mask.shape:
+                    raise ValueError("source_seed_mask shape must match mask")
+                anchors = uniform_anchors(
+                    sim_config.source_seed_mask,
+                    sim_config.dpix,
+                    source.n_nodes,
+                    self.config.seed,
+                )
+                self.anchors = jnp.asarray(anchors)
+                return
             if not isinstance(grid, UnstructuredGrid):
-                raise ValueError("Supply image_plane_anchors or fixed_source_grid=UnstructuredGrid(...)")
+                raise ValueError("fixed_source_grid requires an UnstructuredGrid")
             nodes = jnp.asarray(grid.nodes)
             if nodes.shape != (source.n_nodes, 2) or jnp.iscomplexobj(nodes):
                 raise ValueError("fixed_source_grid requires real nodes of shape (n_nodes, 2)")

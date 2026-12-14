@@ -118,6 +118,11 @@ class PixelizedImageProbModel(ck.Module):
         Ordered (n_nodes, 2) image-plane (x, y) pairs. Each trial lens
         back-projects them to an unstructured source grid. To freeze a
         projection, pass its result.source_grid as fixed_source_grid instead.
+        With neither input, unstructured fits place n_nodes anchors once
+        by uniform image-plane centroidal Voronoi relaxation on unmasked
+        source_seed_mask pixels (the fitted pixels by default). The seed
+        in UnstructuredConfig controls initialization. Noise, adapt_image,
+        PSF halo and nsub do not affect this placement.
     fixed_source_bbox : tuple, optional
         Fixed square ``(xmin, xmax, ymin, ymax)`` for uniform grids. When
         no geometry is supplied, infer a bbox from seed rays (fixed-mass

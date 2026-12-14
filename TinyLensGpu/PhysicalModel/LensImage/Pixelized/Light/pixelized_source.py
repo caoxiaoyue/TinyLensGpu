@@ -204,7 +204,7 @@ class PixelizedSourceModel(ck.Module):
             if not isinstance(unstructured_config, UnstructuredConfig):
                 raise ValueError("Dense unstructured fits require an explicit UnstructuredConfig")
             if unstructured_config.placement != "uniform" or interpolation is not None:
-                raise ValueError("Supplied anchors and nodes bypass placement and require Wendland interpolation")
+                raise ValueError("Unstructured fits require uniform placement and Wendland interpolation")
             if regularization_type != "zero-order" or regularization_geometry != "metric_energy":
                 raise ValueError("Dense unstructured fits require zero-order metric_energy regularization")
             if isinstance(adaptive_reg_rho, ParamU) or adaptive_reg_rho != 0 or adaptive_reg_projection_n is not None:

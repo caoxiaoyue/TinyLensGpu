@@ -162,7 +162,7 @@ class SimulatorConfig:
         mask : array_like, optional
             Boolean mask array. True values are masked out. Default: no mask.
         source_seed_mask : array_like, optional
-            Boolean mask array used to infer the source-plane bounding box.
+            Boolean mask for automatic anchors or source bounding box inference.
             True values are masked out. If None, defaults to ``mask``.
             This mask should be a subset of ``mask`` (i.e. have the same or
             fewer unmasked pixels) and only cover the lensed arc region.
