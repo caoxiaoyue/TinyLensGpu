@@ -28,7 +28,7 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
     )
     reason = None
     if result.solver_info is not None and not bool(result.solver_info.converged):
-        reason = f"Operator reconstruction did not converge: {result.solver_info}"
+        reason = f"Reconstruction did not converge: {result.solver_info}"
     if not source_grid_valid(result.source_bbox):
         reason = "MixCDF axes must be finite, strictly increasing and span their bounds"
     if not finite:
