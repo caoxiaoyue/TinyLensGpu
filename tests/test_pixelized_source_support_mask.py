@@ -381,6 +381,13 @@ def test_legacy_m1_producer_recovery_rejects_stale_native_seed_bbox():
     padded_pkg["log_lambda_best"] = 1.0
     padded_pkg["lambda_best"] = float(np.exp(1.0))
     padded_ckpt = {"extra": {"s1": padded_pkg}}
+    # Current producer metadata fingerprints the padding before checking bounds.
+    with pytest.raises(ValueError, match="different source model settings"):
+        recover_pixelized_producer(current, padded_ckpt, "s1", medians, names)
+    # A stale box must still be rejected if the recorded settings match.
+    padded_pkg["reference_provenance"]["producer_source"] = (
+        matching_pkg["reference_provenance"]["producer_source"]
+    )
     with pytest.raises(ValueError, match="Source grid does not match"):
         recover_pixelized_producer(current, padded_ckpt, "s1", medians, names)
 

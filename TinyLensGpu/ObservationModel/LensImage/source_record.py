@@ -36,7 +36,8 @@ _OPERATOR_FIELDS = (
 
 def _strength(parameter, *, fitted=True):
     if not isinstance(parameter, ParamU):
-        return {"value": float(parameter)}
+        # A linked Caskade parameter resolves inside the active fit context.
+        return {"value": float(getattr(parameter, "value", parameter))}
     return {
         "value": float(parameter.value) if fitted or not parameter.dynamic else None,
         "name": parameter.name,

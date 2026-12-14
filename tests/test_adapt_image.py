@@ -337,6 +337,8 @@ def test_adapt_image_updates_registered_dependencies_across_batches(model_type, 
             expected_scale = _expected_scale(brightness, current_rho)
             _, diagnostics = model.evaluate_with_diagnostics(proposal)
             assert diagnostics.valid
+            recorded = diagnostics.source_record["strengths"]["adaptive_reg_rho"]
+            assert recorded["value"] == current_rho
             np.testing.assert_allclose(
                 diagnostics.regularization_scale.ravel(), expected_scale, rtol=1e-9,
             )
