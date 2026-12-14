@@ -5,7 +5,7 @@
 **Blocked by:** [07 Reproduce dense fits with bounded local mapping](07-sparse-mapping.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 18, 19, 20
 
@@ -13,3 +13,5 @@
 - [ ] Dilation by κ scales areas by κ². Verify constant energy, prior action, mass gradients and determinant invariance against the spec.
 
 ## Comments
+
+Claimed on `t3/sparse-kde-area-prior` at integration tip `3f263cf`.
