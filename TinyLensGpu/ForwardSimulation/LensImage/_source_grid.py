@@ -15,10 +15,29 @@ class SourceGridBuilder:
     """Reuse a reference map or prepare seeds to trace at the current mass."""
 
     def __init__(self, source, sim_config):
-        if getattr(source, "unstructured_config", None) is not None:
-            grid = sim_config.fixed_source_grid
+        self.anchors = None
+        self.fixed = None
+        grid = sim_config.fixed_source_grid
+        self.config = getattr(source, "unstructured_config", None)
+        if sim_config.image_plane_anchors is not None:
+            if self.config is None:
+                raise ValueError("image_plane_anchors require an unstructured source")
+            if grid is not None:
+                raise ValueError("image_plane_anchors conflict with fixed_source_grid")
+            if sim_config.source_bbox_padding or sim_config.source_bbox_outlier_frac:
+                raise ValueError("Bounding box options cannot change image_plane_anchors")
+            anchors = jnp.asarray(sim_config.image_plane_anchors)
+            if (
+                anchors.shape != (source.n_nodes, 2)
+                or jnp.iscomplexobj(anchors)
+                or not jnp.all(jnp.isfinite(anchors))
+            ):
+                raise ValueError("image_plane_anchors require finite real (n_nodes, 2) coordinates")
+            self.anchors = anchors.astype(jnp.result_type(anchors, 1.0))
+            return
+        if self.config is not None:
             if not isinstance(grid, UnstructuredGrid):
-                raise ValueError("Unstructured fits require fixed_source_grid=UnstructuredGrid(...)")
+                raise ValueError("Supply image_plane_anchors or fixed_source_grid=UnstructuredGrid(...)")
             nodes = jnp.asarray(grid.nodes)
             if nodes.shape != (source.n_nodes, 2) or jnp.iscomplexobj(nodes):
                 raise ValueError("fixed_source_grid requires real nodes of shape (n_nodes, 2)")
@@ -32,12 +51,9 @@ class SourceGridBuilder:
             if sim_config.source_bbox_padding or sim_config.source_bbox_outlier_frac:
                 raise ValueError("Bounding box options cannot change fixed unstructured nodes")
             self.fixed = UnstructuredBounds.from_grid(grid)
-            self.config = source.unstructured_config
             return
         self.n = int(source.n)
         self.config = getattr(source, "mixture_cdf_config", None)
-        self.fixed = None
-        grid = sim_config.fixed_source_grid
         if grid is not None:
             if self.config is None or not isinstance(grid, MixtureCDFGrid):
                 raise ValueError(
@@ -95,6 +111,8 @@ class SourceGridBuilder:
         if self.config is None:
             return bbox
         if bbox is not None:
+            if self.anchors is not None:
+                raise ValueError("fixed_source_bbox conflicts with image_plane_anchors")
             if isinstance(self.fixed, UnstructuredBounds):
                 raise ValueError("fixed_source_bbox conflicts with fixed unstructured nodes")
             raise ValueError(
@@ -105,6 +123,9 @@ class SourceGridBuilder:
     def infer_bbox(self, x, y, *, padding, outlier_frac):
         if self.fixed is not None:
             return self.fixed
+        if self.anchors is not None:
+            grid = UnstructuredGrid(jnp.stack((x, y), axis=-1))
+            return UnstructuredBounds.from_grid(grid.with_areas(self.config))
         bbox = infer_source_bbox(x, y, padding=padding, outlier_frac=outlier_frac)
         if self.config is None:
             return bbox
@@ -126,11 +147,15 @@ class SourceGridBuilder:
         """Retain the fitted map for interpolation and reconstruction outputs."""
         if self.fixed is not None:
             return self.fixed
-        if self.config is None:
+        if self.config is None or self.anchors is not None:
             return bbox
         return MixtureCDFBounds(self.config.grid(self.n, bbox, x, y, self.weights))
 
     def __call__(self, bbox, trace_seed):
+        if self.anchors is not None:
+            if not isinstance(bbox, UnstructuredBounds):
+                raise ValueError("A source_bbox alone cannot replace projected image_plane_anchors")
+            return FixedWendlandMapping(bbox.grid, self.config)
         if isinstance(self.fixed, UnstructuredBounds):
             return FixedWendlandMapping(self.fixed.grid, self.config)
         if self.config is None:

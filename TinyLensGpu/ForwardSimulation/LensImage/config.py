@@ -144,6 +144,7 @@ class SimulatorConfig:
         adapt_image: Optional[Array] = None,
         noise_map: Optional[Array] = None,
         fixed_source_grid: Optional[MixtureCDFGrid | UnstructuredGrid] = None,
+        image_plane_anchors: Optional[Array] = None,
     ) -> None:
         """
         Initialize a `SimulatorConfig` instance with validated configuration.
@@ -182,7 +183,10 @@ class SimulatorConfig:
             even when luminosity-weighted regularization is disabled.
         fixed_source_grid : MixtureCDFGrid or UnstructuredGrid, optional
             Reference axes and maps or scattered nodes to reuse for all trial lenses.
+        image_plane_anchors : array_like, optional
+            Ordered (x, y) pairs to project through each trial lens.
         """
+        self.image_plane_anchors = image_plane_anchors
         self.fixed_source_grid = fixed_source_grid
         self.adapt_image = adapt_image
         self.noise_map = noise_map
