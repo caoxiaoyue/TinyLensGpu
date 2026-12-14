@@ -59,9 +59,9 @@ def test_scattered_queries_match_detector_including_points_outside_node_extent(o
         assert valid.all()
         np.testing.assert_allclose(values, result.model_image, atol=1e-10, rtol=0)
         dark = result._replace(source_pixels=jnp.zeros(3))
-        values, valid = dark.evaluate_source([0.0, 1.95], 0.0)
-        np.testing.assert_array_equal(valid, [True, False])
-        np.testing.assert_array_equal(values, [0.0, np.nan])
+        values, valid = dark.evaluate_source([0.0, 1.95, 2.25], 0.0)
+        np.testing.assert_array_equal(valid, [True, True, False])
+        np.testing.assert_array_equal(values, [0.0, 0.0, np.nan])
 
 
 @pytest.mark.parametrize("family", ["uniform", "mixture_cdf"])

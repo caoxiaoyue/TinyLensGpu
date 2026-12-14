@@ -188,6 +188,9 @@ class InversionDiagnostics:
     Dense NNLS labels its full Gaussian determinant approximation in
     ``evidence_approximation``. For unstructured NNLS, ``gradient_valid``
     requires valid evidence and a stable active set. None means unchecked.
+    For dense scattered fits with valid node geometry, grid_diagnostics
+    reports required and uncovered subray counts, maximum candidate and
+    active counts, and separate candidate and active overflow flags.
     """
 
     valid: bool
@@ -220,6 +223,7 @@ class InversionDiagnostics:
     source_record: dict | None = None
     evidence_approximation: str | None = None
     gradient_valid: bool | None = None
+    grid_diagnostics: dict[str, Array] | None = None
 
 
 __all__ = [
