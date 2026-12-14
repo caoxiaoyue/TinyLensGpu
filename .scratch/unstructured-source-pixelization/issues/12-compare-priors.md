@@ -5,7 +5,7 @@
 **Blocked by:** [10 Fit with integrated MLS gradient energy](10-mls-energy.md), [11 Fit with weighted graph differences](11-graph-energy.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 18, 19, 20, 38
 
@@ -13,3 +13,5 @@
 - [ ] Document a provisional choice and failure cases. Carry both candidates to final validation without promising two public defaults.
 
 ## Comments
+
+Claimed on `t3/compare-source-priors` from integration `77900fe`.
