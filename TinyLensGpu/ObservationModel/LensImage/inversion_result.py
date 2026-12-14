@@ -14,7 +14,7 @@ from TinyLensGpu.utils.cg_solver import PCGInfo
 from TinyLensGpu.utils.lensing.mapping import UniformSourceGrid
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFBounds, MixtureCDFGrid
 from TinyLensGpu.utils.lensing.unstructured import (
-    FixedWendlandMapping,
+    SparseWendlandMapping,
     UnstructuredBounds,
     UnstructuredConfig,
     UnstructuredGrid,
@@ -108,32 +108,15 @@ class InversionResult(NamedTuple):
         mapping = self.source_grid
         interpolation = getattr(self.source_bbox, "interpolation", "bilinear")
         if isinstance(mapping, UnstructuredGrid):
-            mapping = FixedWendlandMapping(mapping, self.source_bbox.config)
-            interpolation = "wendland"
-
-        def sample(points):
-            weights, indices, supported = mapping.stencil(
-                *points, interpolation=interpolation
+            mapping = SparseWendlandMapping(mapping, self.source_bbox.config)
+            values, valid = mapping.sample(x.ravel(), y.ravel(), self.source_pixels)
+        else:
+            weights, indices, valid = mapping.stencil(
+                x.ravel(), y.ravel(), interpolation=interpolation
             )
             values = jnp.sum(
                 weights * jnp.asarray(self.source_pixels)[indices], axis=-1
             )
-            return values, supported
-
-        # Bound the full-node reference's temporary storage on large rasters.
-        if (
-            isinstance(mapping, FixedWendlandMapping)
-            and x.size > mapping.config.chunk_size
-        ):
-            size = mapping.config.chunk_size
-
-            def blocks(axis):
-                return jnp.pad(axis.ravel(), (0, -axis.size % size)).reshape(-1, size)
-
-            values, valid = jax.lax.map(sample, (blocks(x), blocks(y)))
-            values, valid = values.ravel()[: x.size], valid.ravel()[: x.size]
-        else:
-            values, valid = sample((x.ravel(), y.ravel()))
         valid = valid & jnp.isfinite(values)
         return jnp.where(valid, values, jnp.nan).reshape(x.shape), valid.reshape(
             x.shape

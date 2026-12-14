@@ -211,3 +211,23 @@ def test_runtime_overflow_is_not_reported_as_a_gap_in_coverage():
         _, diagnostics = model.evaluate_with_diagnostics()
         assert not diagnostics.valid and not diagnostics.evidence_valid
         assert "overflow" in diagnostics.invalid_reason.lower()
+
+
+def test_result_queries_respect_stored_capacity_on_a_partial_chunk():
+    from TinyLensGpu.ObservationModel import InversionResult
+
+    grid = UnstructuredGrid(
+        jnp.array([[0.0, 0.0], [0.0, 0.0], [5.0, 0.0]]), jnp.ones(3)
+    )
+    result = InversionResult.from_unstructured(
+        None,
+        jnp.zeros((2, 2)),
+        jnp.array([1.0, 2.0, 3.0]),
+        None,
+        grid,
+        None,
+        config=UnstructuredConfig(max_neighbors=1, chunk_size=2, bandwidth_scale=1),
+    )
+    values, valid = result.evaluate_source([5, 0, 5], 0)
+    np.testing.assert_array_equal(valid, [True, False, True])
+    np.testing.assert_allclose(values, [3, np.nan, 3])

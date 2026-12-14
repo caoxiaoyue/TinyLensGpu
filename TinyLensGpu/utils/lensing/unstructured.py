@@ -256,11 +256,21 @@ class SparseWendlandMapping:
 
     def stencil_with_overflow(self, x, y):
         """Return the usual stencil plus a per-ray capacity failure flag."""
+        return self._query(x, y, None)
+
+    def sample(self, x, y, pixels):
+        """Gather within chunks to avoid retaining whole-raster stencils."""
+        samples, _ = self._query(x, y, jnp.asarray(pixels))
+        return samples
+
+    def _query(self, x, y, pixels):
         config = self.config
         radius = config.bandwidth_scale * jnp.sqrt(jnp.mean(self.grid.areas))
 
         def interpolate(delta, kernel, indices):
             weights, valid = _mls(delta, radius, kernel, config.mls_order)
+            if pixels is not None:
+                return jnp.sum(weights * pixels[indices], axis=-1), valid[:, 0]
             return weights, indices, valid[:, 0]
 
         return _local_queries(
