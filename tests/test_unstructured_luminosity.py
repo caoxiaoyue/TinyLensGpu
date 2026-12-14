@@ -264,6 +264,9 @@ def test_changing_support_action_and_normalization(method):
                     rtol=1e-9,
                 )
                 matrices.append(np.asarray(prior.matrix()))
+                np.testing.assert_allclose(
+                    prior.diagonal, np.diag(expected), atol=1e-9, rtol=1e-9
+                )
                 np.testing.assert_allclose(matrices[-1], expected, atol=1e-9, rtol=1e-9)
                 assert np.linalg.slogdet(matrices[-1])[1] == pytest.approx(
                     np.linalg.slogdet(expected)[1], abs=1e-8
