@@ -7,7 +7,7 @@ import numpy as np
 from ...utils.lensing.mapping import UniformSourceGrid, infer_source_bbox
 from ...utils.lensing.mixture_cdf import MarginalCDF, MixtureCDFBounds, MixtureCDFGrid
 from ...utils.lensing.unstructured import (
-    FixedWendlandMapping, UnstructuredBounds, UnstructuredGrid,
+    SparseWendlandMapping, UnstructuredBounds, UnstructuredGrid,
 )
 
 
@@ -155,9 +155,9 @@ class SourceGridBuilder:
         if self.anchors is not None:
             if not isinstance(bbox, UnstructuredBounds):
                 raise ValueError("A source_bbox alone cannot replace projected image_plane_anchors")
-            return FixedWendlandMapping(bbox.grid, self.config)
+            return SparseWendlandMapping(bbox.grid, self.config)
         if isinstance(self.fixed, UnstructuredBounds):
-            return FixedWendlandMapping(self.fixed.grid, self.config)
+            return SparseWendlandMapping(self.fixed.grid, self.config)
         if self.config is None:
             return UniformSourceGrid.from_bbox(self.n, bbox)
         if self.fixed is not None:

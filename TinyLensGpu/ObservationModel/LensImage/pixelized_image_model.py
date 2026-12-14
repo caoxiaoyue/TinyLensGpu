@@ -707,12 +707,9 @@ class PixelizedImageProbModel(ck.Module):
         ):
             # Check the render rays only on failure. A nonfinite solve alone
             # does not imply a gap in interpolation support.
-            weights, _, _ = self.sim_obj.source_stencil(result.source_bbox)
-            if jnp.any(jnp.isnan(weights)):
-                diagnostics = replace(
-                    diagnostics,
-                    invalid_reason="Insufficient coverage for unstructured source interpolation.",
-                )
+            failure = self.sim_obj.unstructured_interpolation_failure(result.source_bbox)
+            if failure is not None:
+                diagnostics = replace(diagnostics, invalid_reason=failure)
         if not 0 <= diagnostics.adaptive_reg_rho < np.inf:
             diagnostics = replace(
                 diagnostics,
