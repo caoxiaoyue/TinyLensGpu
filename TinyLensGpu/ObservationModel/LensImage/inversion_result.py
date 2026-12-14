@@ -21,6 +21,7 @@ from TinyLensGpu.utils.lensing.unstructured import (
 )
 from TinyLensGpu.utils.pnpg_solver import PNPGInfo
 from TinyLensGpu.utils.schur_apg_solver import SchurAPGInfo
+from ._dense_nnls import DenseNNLSInfo
 
 
 class InvalidReconstructionError(RuntimeError):
@@ -58,10 +59,9 @@ def result_bounds(bbox, source_model):
 class InversionResult(NamedTuple):
     """One inversion's evidence and reconstruction on the returned source grid.
 
-    ``solver_info`` contains PCG/PNPG diagnostics for the operator backend;
-    it is ``None`` for the dense backend, whose current solvers expose no
-    convergence status. Operator solve failures zero the reconstruction;
-    dense reconstruction retains its existing numerical-failure behavior.
+    ``solver_info`` reports convergence for operator and dense unstructured
+    NNLS fits. Other dense fits return None. Operator failures zero the reconstruction.
+    Dense reconstruction retains its existing numerical-failure behavior.
     ``log_evidence`` is ``None`` when only reconstruction was requested.
     """
 
@@ -70,7 +70,7 @@ class InversionResult(NamedTuple):
     source_pixels: Array
     lens_amplitudes: Array | None
     source_bbox: tuple[Array, Array, Array, Array]
-    solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None
+    solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | DenseNNLSInfo | None
 
     @classmethod
     def from_unstructured(
@@ -80,7 +80,7 @@ class InversionResult(NamedTuple):
         source_pixels: Array,
         lens_amplitudes: Array | None,
         source_grid: UnstructuredGrid,
-        solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None,
+        solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | DenseNNLSInfo | None,
         *,
         config: UnstructuredConfig = UnstructuredConfig(),
     ) -> InversionResult:
@@ -192,7 +192,7 @@ class PositionDiagnostics:
 class InversionDiagnostics:
     """Host-side diagnostics from one pixelized-source inversion.
 
-    ``valid`` is False when the operator solve did not converge or the
+    ``valid`` is False when the solve did not converge or the
     reconstruction contains nonfinite values; ``invalid_reason`` explains it.
     ``chi2`` is the chi-square over active pixels only, while
     ``normalized_residuals`` is the full image in the established plot
@@ -202,6 +202,9 @@ class InversionDiagnostics:
     reconstruction keeps the three statistics ``None`` and explains why in
     ``effective_dof_reason``. Both backends report score validity and
     any evidence failure separately from reconstruction validity.
+    Dense NNLS labels its full Gaussian determinant approximation in
+    ``evidence_approximation``. For unstructured NNLS, ``gradient_valid``
+    requires valid evidence and a stable active set. None means unchecked.
     """
 
     valid: bool
@@ -232,6 +235,8 @@ class InversionDiagnostics:
     lens_light_regularization_energy: float | None = None
     # Host-only fitted point and inputs for replay_source_fit.
     source_record: dict | None = None
+    evidence_approximation: str | None = None
+    gradient_valid: bool | None = None
 
 
 __all__ = [

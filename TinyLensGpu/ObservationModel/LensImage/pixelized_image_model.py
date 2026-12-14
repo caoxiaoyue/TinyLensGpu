@@ -30,6 +30,7 @@ from TinyLensGpu.utils.inversion.regularization import (
 from TinyLensGpu.utils.linear_solver import fnnls_jax
 from .inversion_result import InversionDiagnostics, InversionResult, result_bounds
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
+from ._dense_nnls import refine_nnls
 from ._inversion_score import penalize_invalid_evidence
 from ._pixelized_regularization import (
     source_grid_valid,
@@ -109,7 +110,9 @@ class PixelizedImageProbModel(ck.Module):
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
         For a fixed unstructured source, supply (x, y) nodes and optional
         positive physical areas. This small dense reference supports source-only
-        Cholesky with linear or zeroth-order MLS and zero-order regularization.
+        Cholesky with either MLS order and zero-order regularization. Fixed
+        nodes also support NNLS. Only order-zero MLS guarantees nonnegative
+        brightness from nonnegative coefficients.
         Mutually exclusive with ``fixed_source_bbox``.
     image_plane_anchors : array_like, optional
         Ordered (n_nodes, 2) image-plane (x, y) pairs. Each trial lens
@@ -203,8 +206,10 @@ class PixelizedImageProbModel(ck.Module):
             self.phys_model, sim_config,
         )
         if getattr(self.source_model, "unstructured_config", None) is not None:
-            if self.sim_obj.has_lens_light or solver_type != "cholesky":
-                raise ValueError("Dense unstructured fits require source-only Cholesky")
+            if self.sim_obj.has_lens_light:
+                raise ValueError("Dense unstructured fits require source-only inversion")
+            if solver_type == "nnls" and fixed_source_grid is None:
+                raise ValueError("Dense unstructured NNLS requires fixed_source_grid")
         self._fixed_source_bbox = self.sim_obj.grid_builder.fixed_bounds(
             self._validate_fixed_source_bbox(fixed_source_bbox)
         )
@@ -479,10 +484,13 @@ class PixelizedImageProbModel(ck.Module):
 
         chol = jnp.linalg.cholesky(curvature)
 
+        solver_info = None
         if self.solver_type == "nnls":
             Z_aug = chol.T  # L^T
             x_aug = jsl.solve_triangular(chol, rhs_work, lower=True)
             linear_z, _ = fnnls_jax(Z_aug, x_aug)
+            if getattr(self.source_model, "unstructured_config", None) is not None:
+                linear_z, solver_info = refine_nnls(curvature, rhs_work, linear_z)
         else:
             linear_z = jsl.cho_solve((chol, True), rhs_work)
 
@@ -497,7 +505,7 @@ class PixelizedImageProbModel(ck.Module):
             linear_params = linear_z
 
         if return_z:
-            return linear_params, chol, curvature, z_pixels
+            return linear_params, chol, curvature, z_pixels, solver_info
         return linear_params, chol, curvature
 
     def _image_from_active(self, values: Array) -> Array:
@@ -525,8 +533,9 @@ class PixelizedImageProbModel(ck.Module):
             return_z=True,
         )
         n_source = self.sim_obj.n_source_pixels
-        if isinstance(solved, tuple) and len(solved) == 4:
-            linear_params, chol, curvature, z_pixels = solved
+        solver_info = None
+        if len(solved) == 5:
+            linear_params, chol, curvature, z_pixels, solver_info = solved
         else:
             linear_params, chol, curvature = solved
             s_raw = linear_params[:n_source]
@@ -565,6 +574,8 @@ class PixelizedImageProbModel(ck.Module):
                 & jnp.isfinite(rho)
                 & (rho >= 0)
             )
+            if solver_info is not None:
+                primary_valid &= solver_info.converged
             evidence_valid = primary_valid & jnp.isfinite(log_evidence)
             penalty = jnp.full_like(log_evidence, -1.0e10)
             if include_position and self._has_pos_penalty:
@@ -576,9 +587,14 @@ class PixelizedImageProbModel(ck.Module):
                     ~primary_valid & jnp.isfinite(primary_penalty), primary_penalty, penalty,
                 )
             log_evidence = penalize_invalid_evidence(log_evidence, evidence_valid, penalty)
+            if solver_info is not None:
+                # Keep the score at active-set transitions but reject its tangent.
+                log_evidence = penalize_invalid_evidence(
+                    log_evidence, solver_info.gradient_valid, log_evidence,
+                )
         result = InversionResult(
             log_evidence, self._image_from_active(model_1d), source_pixels,
-            lens_amplitudes, result_bounds(source_bbox, self.source_model), None,
+            lens_amplitudes, result_bounds(source_bbox, self.source_model), solver_info,
         )
         if return_details:
             return result, (
@@ -669,6 +685,9 @@ class PixelizedImageProbModel(ck.Module):
         The source energy is the full quadratic form. Both scaled log
         determinants include strength. Reject trials with false evidence_valid
         before using raw terms or gradients, which may be nonfinite.
+        For unstructured NNLS also check result.solver_info.gradient_valid
+        before differentiating raw terms or reconstructions. The scalar score
+        retains its value but returns NaN derivatives at unstable active sets.
         """
         result, details = self._evaluate(
             compute_evidence=True, include_position=True, return_details=True,
@@ -722,6 +741,13 @@ class PixelizedImageProbModel(ck.Module):
         diagnostics = replace(
             diagnostics,
             source_regularization_energy=float(energy),
+            gradient_valid=(
+                bool(evidence_valid & result.solver_info.gradient_valid)
+                if result.solver_info is not None else None
+            ),
+            evidence_approximation=(
+                "unconstrained_curvature" if self.solver_type == "nnls" else None
+            ),
             lens_light_regularization_energy=float(lens_energy),
             scaled_prior_logdet=float(prior_logdet),
             scaled_curvature_logdet=float(curvature_logdet),
