@@ -1,9 +1,10 @@
 """Issue 29 reproduction checks, separate from maintained library tests."""
 
-import numpy as np
-import pytest
 import jax
 import jax.numpy as jnp
+import numpy as np
+import pytest
+
 import mass_study as study
 
 
@@ -59,9 +60,9 @@ def test_paired_errors_use_best_score_not_nearest_truth_and_cluster_by_seed():
 
     best = report.select(
         [
-            dict(state="stationary", score=20, radius=0.54),
-            dict(state="recovered", score=10, radius=0.55),
-            dict(state="miss", score=15, radius=0.59),
+            {"state": "stationary", "score": 20, "radius": 0.54},
+            {"state": "recovered", "score": 10, "radius": 0.55},
+            {"state": "miss", "score": 15, "radius": 0.59},
         ]
     )
     assert best["radius"] == 0.59
@@ -78,3 +79,83 @@ def test_brightness_pilot_covers_sis_at_injected_radius():
             ]
             == 0
         )
+
+
+def test_summary_counts_failed_starts_without_biasing_mass_statistics():
+    import mass_report as report
+
+    rows = [
+        {
+            "state": "recovered",
+            "radius": 0.56,
+            "slope": 2.04,
+            "strength": study.LIMITS[0],
+            "score": 20,
+            "initial": 10,
+            "truth": 12,
+        },
+        {"state": "coverage"},
+        {"state": "stationary"},
+        {"state": "optimizer"},
+    ]
+    stats = report.summary(rows, [rows[0]])
+    assert stats["bias_R"] == pytest.approx(0.01)
+    assert stats["bias_slope"] == pytest.approx(-0.04)
+    assert (
+        stats["low"]
+        == stats["coverage"]
+        == stats["stationary"]
+        == stats["optimizer"]
+        == 1
+    )
+
+
+def test_evidence_drift_compares_the_same_noise_and_scene():
+    import mass_report as report
+
+    values = {}
+    for seed in [29, 30, 31]:
+        for side in [6, 8]:
+            values[("EPL", "pair", side, 0.02, seed)] = {
+                "score": 100 * seed + side,
+                "truth": side * 2,
+                "slope": 2.0,
+                "radius": 0.55,
+            }
+    result = report.contrast(values, values, resolution=True)
+    assert result["pairs"] == 3
+    assert result["score"] == 2
+    assert result["truth"] == 4
+    assert result["score_se"] == 0
+
+
+def test_report_rejects_duplicate_or_missing_starts():
+    import mass_report as report
+
+    cases = list(study.design("SIS"))[:2]
+    row = cases[0]._asdict() | {"state": "coverage", "uncovered": 1}
+    with pytest.raises(ValueError):
+        report.verify([row, row], cases)
+    with pytest.raises(ValueError):
+        report.verify([row], cases)
+
+
+def test_replay_of_paired_fit_retains_missing_partners(tmp_path):
+    import mass_report as report
+
+    rows = [
+        case._asdict() | {"state": "coverage", "uncovered": 1}
+        for case in study.design("SIS")
+        if case.method == "graph"
+    ]
+    report.tables(rows, tmp_path)
+    assert "graph-uniform-off" in (tmp_path / "summary.csv").read_text()
+    assert "resolution" in (tmp_path / "pairs.csv").read_text()
+
+
+def test_solver_breakdowns_do_not_count_as_likelihood_or_coverage_failures():
+    import mass_report as report
+
+    counts = report.summary([{"state": "solver"}, {"state": "evidence"}], [])
+    assert counts["solver"] == counts["evidence"] == 1
+    assert counts["coverage"] == 0

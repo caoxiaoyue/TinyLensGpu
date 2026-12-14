@@ -1,25 +1,24 @@
 """Paired FP64 dense mass recovery for issue 29."""
 
 import json
+from functools import lru_cache
 from itertools import product
 from typing import NamedTuple
-from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from scipy.optimize import minimize
 from scipy.signal import convolve2d
-
 from TinyLensGpu.Inference import ParamU
 from TinyLensGpu.ObservationModel import PixelizedImageProbModel
 from TinyLensGpu.PhysicalModel import (
-    SIS,
-    SIE,
     EPL,
-    Shear,
+    SIE,
+    SIS,
     GaussianEllipse,
     PhysicalModel,
+    Shear,
 )
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceModel
 from TinyLensGpu.utils.lensing import UnstructuredConfig
@@ -46,7 +45,13 @@ SCENES = {
 def lens(family):
     if family == "SIS":
         return [SIS(RADIUS, 0.0, 0.0)]
-    shape = dict(theta_E=RADIUS, e1=0.13, e2=-0.065, center_x=0.0, center_y=0.0)
+    shape = {
+        "theta_E": RADIUS,
+        "e1": 0.13,
+        "e2": -0.065,
+        "center_x": 0.0,
+        "center_y": 0.0,
+    }
     mass = SIE(**shape) if family == "SIE" else EPL(gamma=SLOPE, **shape)
     return [mass, Shear(0.025, 0.035)]
 
@@ -79,10 +84,10 @@ def build(family, scene, side, sigma, seed, method, placement, weighting="deriva
         masses[0].gamma.to_dynamic()
         light = [GaussianEllipse(1.0, 0.16, 0.0, 0.0, 0.0, 0.0)]
     if method in ("graph", "mls"):
-        grid = dict(
-            source_grid_type="unstructured",
-            n_nodes=side**2,
-            unstructured_config=UnstructuredConfig(
+        grid = {
+            "source_grid_type": "unstructured",
+            "n_nodes": side**2,
+            "unstructured_config": UnstructuredConfig(
                 placement=placement,
                 seed=41,
                 power=1,
@@ -95,9 +100,9 @@ def build(family, scene, side, sigma, seed, method, placement, weighting="deriva
                 max_neighbors=side**2,
                 max_reg_neighbors=side**2,
             ),
-        )
+        }
     else:
-        grid = dict(n=side, source_grid_type=method, interpolation="cubic_hermite")
+        grid = {"n": side, "source_grid_type": method, "interpolation": "cubic_hermite"}
     source = PixelizedSourceModel(
         **grid,
         regularization_type="first-order",
@@ -150,10 +155,13 @@ def compile_fit(model, *, coverage=False):
     builder = model.sim_obj.grid_builder
 
     def score(theta, data, noise, logdet, brightness, anchors, weights):
-        fields = dict(
-            data_1d=data, noise_1d=noise, logdet_C=logdet, _adapt_brightness=brightness
-        )
-        geometry = dict(anchors=anchors)
+        fields = {
+            "data_1d": data,
+            "noise_1d": noise,
+            "logdet_C": logdet,
+            "_adapt_brightness": brightness,
+        }
+        geometry = {"anchors": anchors}
         if weights is not None:
             geometry["weights"] = weights
         saved = {key: getattr(model, key) for key in fields}
@@ -201,8 +209,9 @@ def fit(model, evaluate, family, rho, sign, uncovered=None):
                 failed.update(uncovered=count)
             else:
                 _, diag = model.evaluate_with_diagnostics(jnp.asarray(theta))
-                reason = (
-                    diag.invalid_reason or diag.evidence_invalid_reason or "invalid"
+                reason = "solver" if not diag.valid else "evidence"
+                failed.update(
+                    detail=diag.invalid_reason or diag.evidence_invalid_reason
                 )
             failed.update(state=reason, failed_theta=theta.tolist())
             raise FloatingPointError
@@ -218,22 +227,22 @@ def fit(model, evaluate, family, rho, sign, uncovered=None):
             method="L-BFGS-B",
             jac=True,
             bounds=(np.array(bounds) - truth[:, None]) / scale[:, None],
-            options=dict(maxiter=80, ftol=1e-10),
+            options={"maxiter": 80, "ftol": 1e-10},
         )
         end = truth + opt.x * scale
         score = -objective(opt.x)[0]
-        return dict(
-            state=outcome(truth + scale * z0, end, score - initial, opt.success),
-            radius=end[0],
-            slope=end[1] if epl else None,
-            strength=end[-1],
-            initial=initial,
-            score=score,
-            truth=ref,
-            iterations=opt.nit,
-            status=int(opt.status),
-            message=str(opt.message),
-        )
+        return {
+            "state": outcome(truth + scale * z0, end, score - initial, opt.success),
+            "radius": end[0],
+            "slope": end[1] if epl else None,
+            "strength": end[-1],
+            "initial": initial,
+            "score": score,
+            "truth": ref,
+            "iterations": opt.nit,
+            "status": int(opt.status),
+            "message": str(opt.message),
+        }
     except FloatingPointError:
         if not failed:
             raise
