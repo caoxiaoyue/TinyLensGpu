@@ -9,7 +9,7 @@ from ...utils.lensing.mixture_cdf import MarginalCDF, MixtureCDFBounds, MixtureC
 from ...utils.lensing.unstructured import (
     SparseWendlandMapping, UnstructuredBounds, UnstructuredGrid,
 )
-from ._anchor_placement import uniform_anchors
+from ._anchor_placement import automatic_anchors
 
 
 class SourceGridBuilder:
@@ -42,11 +42,8 @@ class SourceGridBuilder:
                     raise ValueError("Bounding box options cannot change automatic anchors")
                 if sim_config.source_seed_mask.shape != sim_config.mask.shape:
                     raise ValueError("source_seed_mask shape must match mask")
-                anchors = uniform_anchors(
-                    sim_config.source_seed_mask,
-                    sim_config.dpix,
-                    source.n_nodes,
-                    self.config.seed,
+                anchors = automatic_anchors(
+                    sim_config, source.n_nodes, self.config,
                 )
                 self.anchors = jnp.asarray(anchors)
                 return
