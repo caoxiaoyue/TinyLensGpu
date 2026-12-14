@@ -39,8 +39,15 @@ class UnstructuredConfig:
     max_neighbors: int = 64
     max_reg_neighbors: int = 64
     chunk_size: int = 1024
+    first_order_method: str | None = None
+    first_order_damping: float = 1e-3
 
     def __post_init__(self):
+        if self.first_order_method not in (None, "graph", "mls"):
+            raise ValueError("Unknown first_order_method")
+        damping = self.first_order_damping
+        if isinstance(damping, bool) or not math.isfinite(damping) or damping <= 0:
+            raise ValueError("first_order_damping must be finite and positive")
         if self.placement not in ("uniform", "brightness", "snr", "custom"):
             raise ValueError("Unknown unstructured placement")
         if not 0 <= self.mixing_fraction <= 1 or not math.isfinite(self.snr_threshold):

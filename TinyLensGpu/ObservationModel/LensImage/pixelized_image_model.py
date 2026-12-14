@@ -25,6 +25,7 @@ from TinyLensGpu.ForwardSimulation.LensImage.pixelized import (
 )
 from TinyLensGpu.PhysicalModel.LensImage.composite import PhysicalModel
 from TinyLensGpu.utils.inversion.metric_energy import area_precision_diagonal
+from TinyLensGpu.utils.inversion.graph_energy import graph_precision
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
 )
@@ -636,6 +637,8 @@ class PixelizedImageProbModel(ck.Module):
         )
         source = self.source_model
         if isinstance(getattr(source_bbox, "grid", None), UnstructuredGrid):
+            if source.regularization_type == "first-order":
+                return graph_precision(source_bbox.grid, source.unstructured_config).matrix().astype(dtype)
             areas = source_bbox.grid.areas.astype(dtype)
             return jnp.diag(area_precision_diagonal(areas))
         if self.reg_builder is not None:

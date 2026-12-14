@@ -55,8 +55,8 @@ class PixelizedSourceModel(ck.Module):
     n_nodes : int, optional
         Total scattered node count in place of n for unstructured grids.
     unstructured_config : UnstructuredConfig, optional
-        Dense unstructured fits require zero-order metric
-        regularization. Linear MLS (default) admits signed weights. Set
+        Dense unstructured fits support zero-order metric regularization
+        or first order with an explicit graph candidate. Linear MLS (default) admits signed weights. Set
         mls_order=0 for nonnegative normalized Wendland weights.
     log_lambda_reg : float or ParamU or None, optional
         Natural-log of the regularization strength. Stored in
@@ -205,8 +205,10 @@ class PixelizedSourceModel(ck.Module):
                 raise ValueError("Dense unstructured fits require an explicit UnstructuredConfig")
             if interpolation is not None:
                 raise ValueError("Unstructured fits require Wendland interpolation")
-            if regularization_type != "zero-order" or regularization_geometry != "metric_energy":
-                raise ValueError("Dense unstructured fits require zero-order metric_energy regularization")
+            if regularization_type not in ("zero-order", "first-order") or regularization_geometry != "metric_energy":
+                raise ValueError("Unstructured fits require zero- or first-order metric_energy")
+            if regularization_type == "first-order" and unstructured_config.first_order_method != "graph":
+                raise ValueError("Select first_order_method='graph' for unstructured first order")
             if isinstance(adaptive_reg_rho, ParamU) or adaptive_reg_rho != 0 or adaptive_reg_projection_n is not None:
                 raise ValueError("Unstructured luminosity weighting is not supported")
             n_int = None
