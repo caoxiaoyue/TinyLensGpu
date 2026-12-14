@@ -397,8 +397,10 @@ class PixelizedImageProbModel(ck.Module):
     def _normal_terms(self, design_matrix: Array) -> tuple[Array, Array, Array]:
         """Return the design matrix and the data-only normal-equation terms."""
         weighted = design_matrix / self.noise_1d[:, None]
-        gram = weighted.T @ weighted
-        rhs = weighted.T @ (self.data_1d / self.noise_1d)
+        # Preserve float32 inputs on tensor cores when forming normal equations.
+        with jax.default_matmul_precision("highest"):
+            gram = weighted.T @ weighted
+            rhs = weighted.T @ (self.data_1d / self.noise_1d)
         return design_matrix, gram, rhs
 
     def _design_terms(self, source_bbox) -> tuple[Array, Array, Array, tuple | None]:
@@ -490,6 +492,9 @@ class PixelizedImageProbModel(ck.Module):
         image = jnp.zeros(self.image_data.size, dtype=values.dtype)
         return image.at[self.sim_obj.flat_indices].set(values).reshape(self.image_data.shape)
 
+    # Batched Jacobians turn even matrix-vector products into tensor-core
+    # contractions. Preserve full input precision in the dense reference.
+    @jax.default_matmul_precision("highest")
     def _evaluate(
         self, *, compute_evidence: bool, include_position: bool = False,
         return_details: bool = False,
