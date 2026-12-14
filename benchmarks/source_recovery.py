@@ -267,7 +267,7 @@ VARIANTS = {
 }
 
 
-def study():
+def study(runtime=False):
     import csv
     import sys
     from itertools import product
@@ -299,8 +299,13 @@ def study():
     ]
     writer = csv.DictWriter(sys.stdout, fields, lineterminator="\n")
     writer.writeheader()
-    for variant, settings in VARIANTS.items():
-        if variant == "base":
+    variants = {"runtime": {}} if runtime else VARIANTS
+    for variant, settings in variants.items():
+        if variant == "runtime":
+            cases = product(
+                ("epl",), (24, 30), SCENES, (0.015,), (41, 42, 43), METHODS[:2]
+            )
+        elif variant == "base":
             cases = product(
                 LENSES, (12, 18), SCENES, (0.015, 0.04), (41, 42, 43), METHODS
             )
@@ -327,5 +332,13 @@ def study():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--runtime",
+        action="store_true",
+        help="Larger square grids for runtime matching",
+    )
     with jax.experimental.enable_x64():
-        study()
+        study(parser.parse_args().runtime)

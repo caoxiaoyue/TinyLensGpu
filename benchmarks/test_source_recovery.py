@@ -25,3 +25,14 @@ def test_bridge_and_inadequate_support():
     assert row["bridge_truth"] > 0
     assert row["bridge_flux"] > 0
     assert failed["status"] == "coverage" and failed["missing"] > 0
+
+
+def test_replay_detects_incorrect_evidence():
+    from source_recovery_summary import replay
+
+    with jax.experimental.enable_x64():
+        args = ("extended", "sis", 0.015, 41, 12, "uniform")
+        row = recover(*args)
+        replay(args, row)
+        with pytest.raises(AssertionError):
+            replay(args, {**row, "evidence": row["evidence"] + 1})
