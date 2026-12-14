@@ -5,7 +5,7 @@
 **Blocked by:** [03 Recover local slopes with linear MLS](03-linear-mls.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 14, 27
 
@@ -13,3 +13,5 @@
 - [ ] Check stable active-set derivatives and invalid gradient reporting when stability fails.
 
 ## Comments
+
+Claimed on `t3/nnls-source-pixelization` from integration tip `6c1d3dd`.
