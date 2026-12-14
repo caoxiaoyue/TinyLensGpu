@@ -27,8 +27,10 @@ class GraphPrecision(NamedTuple):
     def matrix(self):
         """Assemble only for dense inversion."""
         rows = jnp.arange(len(self.anchor))[:, None]
-        adjacency = jnp.zeros_like(jnp.diag(self.anchor)).at[rows, self.indices].add(
-            self.weights
+        adjacency = (
+            jnp.zeros((len(self.anchor), len(self.anchor)), dtype=self.weights.dtype)
+            .at[rows, self.indices]
+            .add(self.weights)
         )
         adjacency = adjacency + adjacency.T
         return jnp.diag(adjacency.sum(axis=1) + self.anchor) - adjacency
@@ -43,8 +45,7 @@ def graph_precision(grid, config):
     floor the moment at 0.001 radius² to bound isolated close pairs.
     """
     nodes, areas = grid
-    centered = nodes - nodes.mean(axis=0)
-    radius = config.reg_bandwidth_scale * jnp.sqrt(jnp.sum(centered**2)) / len(nodes)
+    radius = grid.regularization_radius(config)
 
     def edges(delta, kernel, indices):
         measure = kernel * areas[indices]
@@ -56,5 +57,10 @@ def graph_precision(grid, config):
         nodes, nodes, radius, config.max_reg_neighbors, config.chunk_size, edges
     )
     weights = 2 * (areas / radius**2)[:, None] * factors
+    # Remove self edges before dense assembly. Subtracting a large self
+    # weight from the degree can erase weak anchors in single precision.
+    weights = jnp.where(indices == jnp.arange(len(nodes))[:, None], 0, weights)
     anchor = config.first_order_damping * area_precision_diagonal(areas)
-    return GraphPrecision(indices, jnp.where(overflow[:, None], jnp.nan, weights), anchor)
+    return GraphPrecision(
+        indices, jnp.where(overflow[:, None], jnp.nan, weights), anchor
+    )

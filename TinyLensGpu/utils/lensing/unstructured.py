@@ -20,7 +20,7 @@ class UnstructuredConfig:
     the KDE radius is reg_bandwidth_scale times centered RMS radius
     divided by sqrt(N).
     max_neighbors and max_reg_neighbors bound active interpolation and
-    KDE nodes respectively. Each search allows four times as many bin
+    KDE/regularization nodes respectively. Each search allows four times as many bin
     candidates per query, with chunk_size queries processed together.
     Automatic placement initializes image-plane anchors once using seed.
     Uniform samples equal image areas. The other modes mix a fraction
@@ -29,6 +29,9 @@ class UnstructuredConfig:
     divides by noise and subtracts snr_threshold, then clips at zero and
     applies power. Custom uses source_seed_weights directly. Zero total
     weight restores uniform sampling.
+    For first-order metric energy explicitly choose first_order_method="graph".
+    The dimensionless first_order_damping multiplies normalized zeroth-order
+    energy. Its provisional value requires calibration.
     """
 
     placement: str = "uniform"
@@ -46,16 +49,15 @@ class UnstructuredConfig:
     first_order_damping: float = 1e-3
 
     def __post_init__(self):
-        if self.first_order_method not in (None, "graph", "mls"):
-            raise ValueError("Unknown first_order_method")
-        damping = self.first_order_damping
-        if isinstance(damping, bool) or not math.isfinite(damping) or damping <= 0:
-            raise ValueError("first_order_damping must be finite and positive")
         if self.placement not in ("uniform", "brightness", "snr", "custom"):
             raise ValueError("Unknown unstructured placement")
         if not 0 <= self.mixing_fraction <= 1 or not math.isfinite(self.snr_threshold):
             raise ValueError("Invalid mixing_fraction or snr_threshold")
-        for name in ("power", "bandwidth_scale", "reg_bandwidth_scale"):
+        if self.first_order_method not in (None, "mls", "graph"):
+            raise ValueError("Unknown first_order_method")
+        if isinstance(self.first_order_damping, bool):
+            raise ValueError("first_order_damping must be finite and positive")
+        for name in ("power", "bandwidth_scale", "reg_bandwidth_scale", "first_order_damping"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
@@ -95,9 +97,7 @@ class UnstructuredGrid(NamedTuple):
         """
         if self.areas is not None:
             return self
-        centered = self.nodes - self.nodes.mean(axis=0)
-        spacing = jnp.sqrt(jnp.sum(centered**2)) / self.nodes.shape[0]
-        radius = config.reg_bandwidth_scale * spacing
+        radius = self.regularization_radius(config)
         density, overflow = _local_queries(
             self.nodes,
             self.nodes,
@@ -108,6 +108,18 @@ class UnstructuredGrid(NamedTuple):
         )
         areas = jnp.pi * radius**2 / (7 * jnp.where(overflow, 1, density))
         return self._replace(areas=jnp.where(overflow, jnp.nan, areas))
+
+    def regularization_radius(self, config):
+        """Shared physical support for KDE and regularization stencils."""
+        centered = self.nodes - self.nodes.mean(axis=0)
+        squared_extent = jnp.sum(centered**2)
+        if self.areas is not None:
+            # A collapsed cloud can still have an externally supplied scale.
+            squared_extent = jnp.where(
+                squared_extent == 0, jnp.sum(self.areas), squared_extent
+            )
+        spacing = jnp.sqrt(squared_extent) / self.nodes.shape[0]
+        return config.reg_bandwidth_scale * spacing
 
     @property
     def valid(self):
