@@ -51,7 +51,14 @@ def test_accelerated_prior_and_budget_error(order, n):
                 slq_lanczos_steps=steps
             )
             fit.pcg_rtol = 1e-10
-            errors.append(observables(fit, theta) - exact)
+            eager = observables(fit, theta)
+            if stride == 2:
+                # Full probing can hide a layout change in the signed probes.
+                batch = jax.jit(jax.vmap(fit.evaluate))(theta[None, :])
+                np.testing.assert_allclose(
+                    batch.log_evidence[0], eager[2], atol=1e-8, rtol=0
+                )
+            errors.append(eager - exact)
             print(order, stride, steps, errors[-1])
             assert abs(errors[-1][0]) < 1e-8
         assert abs(errors[1][2]) < abs(errors[0][2])

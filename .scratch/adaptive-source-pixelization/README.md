@@ -32,3 +32,8 @@ records the simulation matrix, replication results and coverage limits.
 Its [CPU scan](experiments/qualification.py) verifies 504 [fits](experiments/qualification.csv).
 The [paired reducer](experiments/recovery_summary.py) regenerates the
 [per-truth and aggregate measurements](experiments/recovery.csv).
+
+The [GPU qualification report](../../docs/validation/adaptive-source-resources.md)
+compares synchronized RTX 3090 and CPU runs, including the fixed-seed SLQ
+discrepancy and its correction. It links the measured rows and reproduction
+commands for [ticket 22](issues/22-gpu-qualification.md).
