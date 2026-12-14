@@ -29,7 +29,7 @@ class UnstructuredConfig:
     divides by noise and subtracts snr_threshold, then clips at zero and
     applies power. Custom uses source_seed_weights directly. Zero total
     weight restores uniform sampling.
-    For first-order metric energy explicitly choose first_order_method="mls".
+    For first-order metric energy set first_order_method to "mls" or "graph".
     The dimensionless first_order_damping multiplies normalized zeroth-order
     energy. Its provisional value requires calibration.
     """

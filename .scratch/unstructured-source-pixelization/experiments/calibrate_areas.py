@@ -27,7 +27,7 @@ def brightness(x, y):
     return 0.4 + x + 0.3 * np.cos(2 * np.pi * y)
 
 
-def recovery(grid, config, edge):
+def recovery(grid, config, edge, order="zero-order"):
     # No deflection, delta PSF, one ray per pixel. Measure the fitted
     # coefficients against the continuous field sampled at the native nodes.
     y, x = (np.indices((24, 24)) + 0.5) / 24
@@ -35,7 +35,7 @@ def recovery(grid, config, edge):
         source_grid_type="unstructured",
         n_nodes=len(grid.nodes),
         unstructured_config=config,
-        regularization_type="zero-order",
+        regularization_type=order,
         log_lambda_reg=np.log(100.0),
     )
     model = PixelizedImageProbModel(
