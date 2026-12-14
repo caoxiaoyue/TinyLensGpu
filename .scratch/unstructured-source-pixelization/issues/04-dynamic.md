@@ -5,7 +5,7 @@
 **Blocked by:** [02 Reconstruct a fixed scattered source with Cholesky](02-fixed-dense.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 9, 10, 11, 12, 29
 
@@ -13,3 +13,5 @@
 - [ ] Coincident nodes keep their order and count. Reject conflicting geometry inputs. Parameter-only changes reuse the compiled likelihood.
 
 ## Comments
+
+Claimed on `t3/dynamic-source-pixelization` at integration tip `f92b332`.
