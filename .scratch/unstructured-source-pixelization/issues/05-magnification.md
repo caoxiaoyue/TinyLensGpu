@@ -5,7 +5,7 @@
 **Blocked by:** [04 Fit a moving source grid from supplied anchors](04-dynamic.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 1, 3, 7, 8
 
@@ -13,3 +13,5 @@
 - [ ] Exercise irregular seed masks, exclusions and PSF halo rendering without allocating automatic anchors to halo-only pixels.
 
 ## Comments
+
+Claimed on `t3/magnification-pixelization` at integration tip `883b810`.
