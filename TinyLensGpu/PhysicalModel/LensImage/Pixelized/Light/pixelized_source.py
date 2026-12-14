@@ -71,9 +71,12 @@ class PixelizedSourceModel(ck.Module):
         differences by geometric mean local strengths ("derivative", default).
     adaptive_reg_rho : float or ParamU, optional
         Galan-style adaptive regularization strength. ``0.0`` (default)
-        disables adaptation and recovers uniform regularization. Larger
+        disables luminosity weighting while preserving grid placement. Larger
         values strengthen regularization in regions with faint projected
         reference brightness.
+    adaptive_reg_envelope : str, optional
+        Map projected brightness to amplitude scales with "asinh" (default)
+        or "pow1". Applies to both node and derivative weighting.
     adaptive_reg_projection_n : int, optional
         Reference projection nodes per axis (at least two, defaults to n).
         Brightness is bilinearly sampled at the source nodes in computational

@@ -1,6 +1,6 @@
 # Adaptive source pixelization
 
-The [feature spec](spec.md) defines the target model, its compatibility path and the acceptance sequence. Implementation is open. The shared [glossary](../../GLOSSARY.md) distinguishes node placement, dependence on the lens and luminosity weighting.
+The [feature spec](spec.md) defines the target model, its compatibility path and the acceptance sequence. See the [runnable example and migration guide](../../docs/guides/adaptive-source.md) and [release verification](../../docs/validation/adaptive-source-release.md). Parent acceptance remains under review. The shared [glossary](../../GLOSSARY.md) distinguishes node placement, dependence on the lens and luminosity weighting.
 
 | Decision | Why it matters |
 | --- | --- |
@@ -16,14 +16,14 @@ These are retained summaries of exploratory compact EPL plus shear simulations. 
 
 - **First order.** With true slope 2.30 and 64 new noise fields, changing the grid from 40² to 64² at 4×4 image integration shifted the mean fitted slope by −0.00945 with node weighting and −0.00343 with geometric-mean derivative weighting. At 8×8 the node-weighted shift was −0.00080. The effect of image integration must be separated from the effect of the prior.
 - **Second order.** At 8×8, seven configurations, two grid resolutions, three weighting rules and 16 shared noise fields per configuration yielded 672 noisy fits. Mean absolute slope errors were 0.031536 for node weighting, 0.021090 for center weighting and 0.021064 for geometric means. The paired 95% interval for center minus geometric was [−0.000076, +0.000129]. The comparison did not establish a consistent advantage for center weighting.
-- **Transfer limits.** The second-order comparison divided the interior energy by 39² and held endpoint differences in scaled brightness coordinates across all methods. The target drops that divisor and applies derivative weighting to each boundary penalty. The new example also uses bilinear interpolation at 4×4. Retest strength priors, boundaries and mass recovery together.
+- **Transfer limits.** The second-order comparison divided the interior energy by 39² and held endpoint differences in scaled brightness coordinates across all methods. The implementation drops that divisor and applies derivative weighting to each boundary penalty. The new example also uses bilinear interpolation at 4×4. See the current calibration and recovery studies below.
 
 ## Qualification inputs and outputs
 
-Use the [compact simulation](../../examples/pix_src_demo_operator/simple/pix_src_epl_sh_lens_light_compact/sim_data.py) as a starting point for paired injections. Record the generating truth, PSF, noise fields, masks and fit settings with each result. The implementation stages must provide regenerable inputs, commands and result summaries for the tests in the spec. No prototype checkout is required to read this record.
+Use the [compact simulation](../../examples/pix_src_demo_operator/simple/pix_src_epl_sh_lens_light_compact/sim_data.py) as a starting point for paired injections. Record the generating truth, PSF, noise fields, masks and fit settings with each result. The following reports link regenerable inputs, commands and result summaries. No prototype checkout is required to read this record.
 
 The [strength calibration](../../docs/validation/source-strength-calibration.md)
-records the opt-in prior bounds, anchor sensitivity and replication command.
+records the default prior bounds, anchor sensitivity and replication command.
 The [CPU experiment](experiments/strength.py) generates the two EPL injections
 and checks the [retained measurements](experiments/strength.csv).
 

@@ -169,6 +169,14 @@ from its own directory so its relative data paths resolve correctly.
   - `solver_type`: `nnls` (physical, slightly slower), `normal` (fast, may produce negatives)
   - `position_likelihood`: optional block enforcing consistency between observed image positions
 
+- **Pixelized source defaults and migration**
+
+  See the [MixCDF example and migration guide](adaptive-source.md) for
+  source placement, fixed maps, strength calibration and historical replay.
+  New fits use uniform dynamic grids and first-order metric energy.
+  Luminosity weighting is disabled by default and uses derivative weighting
+  when enabled.
+
 - **Operator pixel-source solves**
   - `pcg`: fast unconstrained solve; linear intensities may be negative
   - `pnpg`: matrix-free non-negative solve using fixed-budget diagonal
@@ -195,8 +203,9 @@ from its own directory so its relative data paths resolve correctly.
     Set `adaptive_reg_rho` on `PixelizedSourceModel`. Fixed rho below `1e-10`
     uses uniform regularization. A positive fixed rho at or above the cutoff
     or a rho with dynamic or unresolved dependencies requires `adapt_image`.
-    The reference is projected onto the current nodes with the proposal's
-    interpolation stencil. The box may be fixed or inferred from `source_seed_mask`.
+    Dynamic MixCDF also requires the arc at zero rho. The reference projection
+    uses the proposal's interpolation stencil at `adaptive_reg_projection_n`
+    nodes per axis (defaulting to the source resolution).
   - The observation mask selects pixels after PSF convolution. Both backends
     ray-trace any native pixel in the cutout whose light can reach the fitted
     pixels through a nonzero PSF tap. The cutout is zero-extended and the
@@ -220,19 +229,22 @@ from its own directory so its relative data paths resolve correctly.
   - The models clip negative reference brightness to zero and normalize by
     its 99.5th percentile over active native pixels, with a denominator floor
     of `1e-10` and normalized values capped at one. For each proposal, active
-    subpixel rays project their native parent brightness to the current source
+    subpixel rays project their native parent brightness to the reference projection
     nodes. Both signal and coverage include the subpixel averaging factor.
     Bilinear projection divides signal by coverage above `1e-8` and assigns
     zero brightness at or below that cutoff. Hermite squares each ray's stencil
     before accumulating and divides by coverage plus the internal offset
     `1e-4`. Image prediction and data curvature use the signed Hermite
-    weights. The projected brightness `u` weights the congruence
-    finite-difference prior `D Q0_sym D` via per-node amplitude scale
+    weights. After resampling to the source nodes, the projected
+    brightness `u` defines the per-node amplitude scale
     `d_i = exp(0.5 * rho * (1 - u_eff))` for the default `"asinh"` envelope
     (`u_eff = arcsinh(u / 0.08) / arcsinh(1 / 0.08)`, precision weight
     `d_i^2 = exp(rho * (1 - u_eff))`) or
     `d_i = 1 / (u + (1 - u) * exp(-0.5 * rho))` for `"pow1"`. Each evaluation
-    applies `exp(log_lambda_reg)` as a separate strength.
+    applies `exp(log_lambda_reg)` as a separate strength. The default
+    derivative rule weights each squared difference by the geometric mean
+    of the participating `d_i^2`. Only node weighting applies the base
+    precision to scaled brightness via `D Q0_sym D`.
   - Set parameter modes before constructing the model. Fixed mass allows both
     backends to infer the source bbox once (even when `fixed_source_bbox` is
     omitted) and reuse the base regularization terms. The operator backend
@@ -242,7 +254,8 @@ from its own directory so its relative data paths resolve correctly.
     and no `adapt_image`, each dense evaluation still ray-traces the source
     and rebuilds its interpolation stencil and the joint design matrix.
     With adaptive regularization and fixed mass, both backends reuse the
-    projected brightness and apply node scaling in `z`-space per evaluation.
+    projected brightness. In scaled coordinates `z = D s`, derivative
+    weighting can still require a new prior determinant when rho changes.
     With moving mass, the mapping and projected brightness follow each proposal
     even when `rho` is fixed. The fixedness check includes
     registered pointer dependencies. Rebuild the model and compiled
@@ -253,7 +266,16 @@ from its own directory so its relative data paths resolve correctly.
     exact single-block Cholesky on tiny `n <= 6` grids that fit within one
     `block_size` tile where GMG has no coarse levels) and
     `evidence_logdet="slq"` (2D signed-probing Stochastic Lanczos Quadrature).
-    Tiny `n <= 6` grids use the exact square-root determinant lemma. With
+    For metric energy, derivative weighting or Jacobi PCG, the SLQ path
+    uses the current prior at each proposal. First order and float64
+    second order whiten the data using cyclic reduction. Float32 second
+    order uses paired probes on diagonally equilibrated prior and posterior
+    actions. Tiny grids (`n <= 6`) use full probing and n² steps. See the
+    [GPU budget comparisons](../validation/adaptive-source-resources.md)
+    before choosing a probe count.
+
+    For historical pixel/node fits with GMG or block preconditioning,
+    tiny grids use the exact square-root determinant lemma. With
     `zero-order` regularization, the determinant is also exact when at most
     36 pixels are fitted or at most 36 source nodes have a nonzero diagonal
     bound on data precision. The source-support path factors the native
@@ -265,7 +287,8 @@ from its own directory so its relative data paths resolve correctly.
     directions retain their contribution to the determinant.
 
     The iterative `zero-order` path uses diagonal preconditioning and
-    unsquared Golub-Kahan bidiagonalization. `first-order` and `second-order`
+    unsquared Golub-Kahan bidiagonalization. In the historical pixel/node
+    GMG and block paths, `first-order` and `second-order`
     use Parallel Cyclic Reduction with `O(log n)` elimination levels.
     Second order pairs adjacent rows and tries Cholesky cyclic reduction without
     jitter plus an a-posteriori conditioning guard, paired with the exact
@@ -349,11 +372,10 @@ from its own directory so its relative data paths resolve correctly.
 
   - Both the dense and operator backends support the three finite-difference
     regularization types (`"zero-order"`, `"first-order"`, `"second-order"`)
-    using unit pixel spacing on the source grid, independent of the source-box
-    angular width. The imaging operator still uses the physical source box for
-    ray interpolation. When `log_lambda_reg` is supplied as a scalar,
-    `PixelizedSourceModel` wraps it with a default uniform prior over
-    `[log(1e-3), log(1e4)]` in pixel units.
+    on uniform and MixCDF grids. Default metric energy uses physical
+    spacings and area weights. Select `regularization_geometry="pixel"`
+    for unit index spacing. Generated natural-log strength priors use
+    [order- and geometry-specific bounds](../validation/source-strength-calibration.md).
     A standalone Gaussian-process regularization utility remains available for
     direct use outside the pixelized-source model backends:
 
@@ -368,7 +390,7 @@ from its own directory so its relative data paths resolve correctly.
   - Both backends default to inferred dynamic source-plane bboxes
     (`fixed_source_bbox=None`), which is recommended for mass-model inference —
     especially radial mass-slope `gamma` and MST-degenerate parameters — paired
-    with pixel-unit regularization and `source_support_mask`. Inferred
+    with a validated `source_support_mask`. Inferred
     source-plane bounds remain differentiable with respect to the lens-mass
     parameters during reverse-mode autodiff, and support `source_bbox_padding`
     and `source_bbox_outlier_frac` (both ignored when `fixed_source_bbox` is
@@ -387,7 +409,7 @@ from its own directory so its relative data paths resolve correctly.
     for interactive FITS mask editing).
   - Use `result = prob_model.evaluate(theta)` on either backend to obtain
     `log_evidence`, `model_image`, `source_pixels`, `lens_amplitudes`,
-    `source_bbox` and `solver_info` from one inversion (`InversionResult`).
+    `source_bbox`, `source_grid` and `solver_info` from one inversion (`InversionResult`).
     It includes any position penalty. On the operator backend,
     `solver_info` carries the PCG/PNPG convergence diagnostics and failed
     solves return the existing evidence penalty with zero reconstruction

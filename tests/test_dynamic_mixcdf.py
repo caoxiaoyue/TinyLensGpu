@@ -312,8 +312,10 @@ def test_fixed_mixcdf_projects_brightness_at_trial_mass(operator):
     )
     _, same = fixed.evaluate_with_diagnostics(theta)
     _, trial = fixed.evaluate_with_diagnostics(jnp.array([0.21]))
+    # GPU scatter reductions can differ by a few float32 ulps between runs.
     np.testing.assert_allclose(
-        same.regularization_scale, diagnostics.regularization_scale
+        same.regularization_scale, diagnostics.regularization_scale,
+        rtol=4 * np.finfo(np.float32).eps,
     )
     assert not np.allclose(trial.regularization_scale, same.regularization_scale)
 
@@ -356,7 +358,8 @@ def test_projection_preserves_mixcdf_imaging_and_zero_strength():
             return matrix, result.source_grid.coordinates, result.source_pixels
 
         for direct, coarse in zip(observe(None), observe(4)):
-            np.testing.assert_array_equal(direct, coarse)
+            # Allow float64 roundoff from GPU reductions, FFTs and the solve.
+            np.testing.assert_allclose(direct, coarse, atol=1e-13, rtol=1e-13)
 
 
 @pytest.mark.integration
