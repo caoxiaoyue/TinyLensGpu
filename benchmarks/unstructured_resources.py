@@ -176,9 +176,18 @@ def measure(args, report):
     baseline = timed("reconstruct", reconstruct)
     if baseline is None:
         return
+    # Retain the failure mode even if the reconstruction gate stops the run.
+    report["reconstruction_checks"] = [
+        {
+            "finite": bool(np.isfinite(source).all()),
+            **{k: v.item() for k, v in info._asdict().items()},
+        }
+        for source, info in baseline
+    ]
     assert all(
-        info.converged and np.isfinite(source).all() for source, info in baseline
-    )
+        check["converged"] and check["finite"]
+        for check in report["reconstruction_checks"]
+    ), report["reconstruction_checks"]
     scores = timed("forward", forward)
     if scores is None:
         return
