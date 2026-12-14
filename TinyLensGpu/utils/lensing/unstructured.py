@@ -11,7 +11,7 @@ import jax.numpy as jnp
 
 @dataclass(frozen=True)
 class UnstructuredConfig:
-    """Scattered grid settings for fixed, order-zero dense fits.
+    """Scattered grid settings for fixed dense fits.
 
     The full-node reference uses bandwidth_scale times sqrt(mean area)
     for interpolation. For nodes without areas, the KDE radius is
@@ -127,6 +127,7 @@ class FixedWendlandMapping:
     grid: UnstructuredGrid
     config: UnstructuredConfig
 
+    @jax.default_matmul_precision("highest")
     def stencil(self, x, y, *, interpolation):
         rays = jnp.stack((x, y), axis=-1)
         delta = rays[:, None, :] - self.grid.nodes
@@ -134,6 +135,20 @@ class FixedWendlandMapping:
         kernel = _wendland(jnp.sum(delta**2, axis=-1), radius)
         total = kernel.sum(axis=1, keepdims=True)
         valid = total > jnp.finfo(kernel.dtype).eps
-        weights = kernel / jnp.where(valid, total, jnp.nan)
+        weights = kernel / jnp.where(valid, total, 1)
+        if self.config.mls_order == 1:
+            # Centering eliminates the free intercept from the normal equations.
+            offsets = delta / radius
+            mean = jnp.sum(weights[..., None] * offsets, axis=1, keepdims=True)
+            centered = offsets - mean
+            weighted = weights[..., None] * centered
+            covariance = jnp.swapaxes(centered, 1, 2) @ weighted
+            # Penalize only dimensionless slopes, including for rank-one clouds.
+            ridge = 1e-7 * jnp.eye(2, dtype=weights.dtype)
+            correction = jnp.linalg.solve(covariance + ridge, jnp.swapaxes(mean, 1, 2))
+            adjustment = (weighted @ correction)[..., 0]
+            # Remove roundoff in the zero-sum correction near collinearity.
+            weights = weights * (1 + adjustment.sum(axis=1, keepdims=True)) - adjustment
+        weights = jnp.where(valid, weights, jnp.nan)
         indices = jnp.broadcast_to(jnp.arange(kernel.shape[1]), kernel.shape)
         return weights, indices, valid[:, 0]
