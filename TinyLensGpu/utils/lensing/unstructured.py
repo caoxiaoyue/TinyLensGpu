@@ -19,7 +19,13 @@ class UnstructuredConfig:
     max_neighbors and max_reg_neighbors bound active interpolation and
     KDE nodes respectively. Each search allows four times as many bin
     candidates per query, with chunk_size queries processed together.
-    Uniform placement uses seed to initialize image-plane anchors once.
+    Automatic placement initializes image-plane anchors once using seed.
+    Uniform samples equal image areas. The other modes mix a fraction
+    mixing_fraction of normalized pixel weights with uniform sampling.
+    Brightness uses the positive reference raised to power. SNR first
+    divides by noise and subtracts snr_threshold, then clips at zero and
+    applies power. Custom uses source_seed_weights directly. Zero total
+    weight restores uniform sampling.
     """
 
     placement: str = "uniform"

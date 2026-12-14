@@ -106,3 +106,26 @@ def test_custom_weights_match_power_and_uniform_limits():
 def test_invalid_placement_inputs(placement, options, message):
     with pytest.raises(ValueError, match=message):
         fit(placement, **options)
+
+
+def test_mixed_density_matches_knot_arc_and_background_fractions():
+    levels = regions(anchors("brightness", count=401, source_seed_image=scene()))
+    measured = np.array([np.mean(levels == level) for level in (5, 0.5, 0)])
+    # 32 knot pixels, 40 arc pixels, 328 background. Squared brightness
+    # totals 800 and 10, respectively, before adding 20% uniform sampling.
+    expected = np.array([0.80612346, 0.02987654, 0.164])
+    assert np.sum(abs(measured - expected)) / 2 < 0.03
+
+
+def test_custom_sampling_resolves_one_pixel_inside_seed_mask():
+    weights = np.zeros_like(scene())
+    weights[0, 0] = 1000
+    weights[2, 5] = 1
+    mask = np.zeros_like(weights, dtype=bool)
+    mask[0, 0] = True
+    sites = anchors(
+        "custom", source_seed_mask=mask, source_seed_weights=weights,
+        settings=dict(mixing_fraction=1),
+    )
+    assert np.unique(sites, axis=0).shape == (101, 2)
+    assert np.all(np.floor(sites / 0.1 + 10) == [5, 2])
