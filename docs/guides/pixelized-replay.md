@@ -42,3 +42,33 @@ explicitly overridden. Supply a new strength or prior when changing the
 source convention. For earlier results lacking source metadata, reconstruct
 the original configuration explicitly and regenerate the record. A box alone
 cannot reproduce an adaptive map.
+
+## Finding the record in example outputs
+
+Keep each stage's files together. In the no-lens-light operator workflow,
+the M0 evidence scan and M1–M3 posterior archives each name the corresponding
+`stage_<tag>_source.pkl` in their `source_record` field. The model archive
+points to the same record and contains `source_x_axis` and `source_y_axis`.
+For a trusted local run, load the M2 record as follows.
+
+```python
+import pickle
+from pathlib import Path
+
+import numpy as np
+
+directory = Path("output/pixelized")
+with np.load(directory / "stage_m2_posterior.npz") as posterior:
+    with (directory / posterior["source_record"].item()).open("rb") as stream:
+        record = pickle.load(stream)
+```
+
+The simple fits save `source_record.pkl` beside `fit_results.pkl.gz`.
+The staged EPL position and joint lens-light examples use the plot stem
+with the suffix `.source.pkl`. A posterior alone cannot reconstruct a fit.
+
+The dense Stage M, joint Stage B and split M1/M2 workflows compare the
+current likelihood with the saved objective before reusing a posterior.
+Changing a strength prior, image, mask, PSF, integration factor or upstream
+model can require a refit. For a missing or mismatched objective, keep
+the historical output and run in a fresh directory without `--skip-done`.
