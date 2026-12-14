@@ -5,6 +5,7 @@ This module provides probability models for comparing model predictions
 with observed data (images, time delays, etc.).
 """
 
+from .LensImage.source_fits import read_source_fits, write_source_fits
 from .LensImage import (
     BandImageData,
     ImageProbModel,
@@ -27,6 +28,8 @@ from .LensImage import (
 )
 
 __all__ = [
+    'read_source_fits',
+    'write_source_fits',
     'BandImageData',
     'ImageProbModel',
     'InversionDiagnostics',
