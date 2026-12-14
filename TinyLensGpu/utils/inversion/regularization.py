@@ -15,7 +15,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
+    from .graph_energy import GraphPrecision
     from .metric_energy import PrecisionBands
+    from .mls_energy import MLSPrecision
 
 import jax
 import jax.numpy as jnp
@@ -181,7 +183,7 @@ def map_source_blocks(n, block_size, build_block):
 
 
 class RegData(NamedTuple):
-    """Compact finite-difference regularisation data for matrix-free matvec / logdet.
+    """Compact source regularisation data for matrix-free matvec / logdet.
 
     Stores the per-pixel amplitude factor ``scale = d_i`` (``None`` for
     uniform priors) and optional precomputed inverse amplitude factor
@@ -190,7 +192,7 @@ class RegData(NamedTuple):
 
     scale: "jax.Array | None" = None
     inv_scale: "jax.Array | None" = None
-    scaled_bands: PrecisionBands | None = None  # unit-strength D⁻¹ R D⁻¹
+    scaled_bands: PrecisionBands | GraphPrecision | MLSPrecision | None = None  # unit-strength D⁻¹ R D⁻¹
 
     def prior_matvec(self, values, *, z_space=False):
         """Apply the bound unit-strength precision in physical or scaled coordinates."""

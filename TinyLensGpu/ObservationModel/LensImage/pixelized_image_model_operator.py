@@ -19,7 +19,9 @@ import jax.scipy.linalg as jsl
 import numpy as np
 from jax import Array
 
+from TinyLensGpu.utils.inversion.graph_energy import graph_precision
 from TinyLensGpu.utils.inversion.metric_energy import PrecisionBands
+from TinyLensGpu.utils.inversion.mls_energy import mls_precision
 from TinyLensGpu.utils.lensing.unstructured import UnstructuredGrid
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFGrid
 from TinyLensGpu.ForwardSimulation.LensImage.config import SimulatorConfig
@@ -191,7 +193,8 @@ class PixelizedImageProbModelOperator(ck.Module):
     approximation. PNPG uses diagonal metric equilibration and is preferred for
     ill-conditioned joint source/MGE systems.
 
-    Unstructured grids support source-only zero-order reconstruction via
+    Unstructured grids support source-only reconstruction with zero-order
+    or first-order (MLS or graph) metric energy via
     ``reconstruct()`` and ``forward_model()``. Pass a fixed UnstructuredGrid,
     image_plane_anchors or the same automatic seed inputs as the dense model.
     Jacobi PCG reports the recomputed residual norm and iteration count.
@@ -485,8 +488,6 @@ class PixelizedImageProbModelOperator(ck.Module):
                 raise ValueError("Unstructured luminosity weighting requires dense inversion")
             if self.has_lens_light or solver_type != "pcg" or preconditioner_type != "jacobi":
                 raise ValueError("Unstructured reconstruction requires source-only Jacobi PCG")
-            if self.source_model.regularization_type != "zero-order":
-                raise ValueError("Unstructured PCG requires zero-order regularization")
             if evidence_logdet != "slq" or initial_source is not None:
                 raise ValueError("Unstructured PCG does not support block/overlap evidence or initial_source")
             initial = None
@@ -843,7 +844,12 @@ class PixelizedImageProbModelOperator(ck.Module):
 
     @ck.forward
     def grid_diagnostics(self):
-        """Check unstructured interpolation capacity and coverage without solving."""
+        """Check required rays and local storage without solving.
+
+        For first-order priors, reg_candidate_overflow and reg_active_overflow
+        flag insufficient max_reg_neighbors independently of ray capacity.
+        Active counts exclude incomplete candidate sets.
+        """
         if not self._unstructured:
             return None
         return self.sim_obj.grid_diagnostics(self._unstructured_bounds())
@@ -904,8 +910,14 @@ class PixelizedImageProbModelOperator(ck.Module):
 
     def _curvature_and_diagonal(self, bbox, op_data, z_space):
         if self._unstructured:
-            areas = bbox.grid.areas
-            reg_data = RegData(scaled_bands=PrecisionBands(areas / areas.sum(), (), ()))
+            grid = bbox.grid
+            if self.source_model.regularization_type == "zero-order":
+                prior = PrecisionBands(grid.areas / grid.areas.sum(), (), ())
+            else:
+                config = self.source_model.unstructured_config
+                build = {"graph": graph_precision, "mls": mls_precision}
+                prior = build[config.first_order_method](grid, config)
+            reg_data = RegData(scaled_bands=prior)
         else:
             scale = self._get_reg_scale(op_data, bbox)
             reg_data = self._source_prior_data(bbox, scale)
@@ -1482,9 +1494,11 @@ class PixelizedImageProbModelOperator(ck.Module):
         operator, diagonal = self._curvature_and_diagonal(bbox, data, False)
         rhs = sim.build_rhs(self.data_1d, self.noise_1d, *bbox, op_data=data)
         # Unsupported required rays have NaN weights even when the transpose
-        # drops their sentinel indices. Reject them also for a zero RHS.
+        # drops their sentinel indices. Prior overflow invalidates the
+        # diagonal even with supplied areas. Reject both for a zero RHS.
         valid = (
             bbox.grid.valid & jnp.all(jnp.isfinite(data.weights))
+            & jnp.all(jnp.isfinite(diagonal))
             & jnp.isfinite(operator.data.lambda_reg) & (operator.data.lambda_reg > 0)
         )
         rhs = jnp.where(valid, rhs, jnp.nan)

@@ -23,6 +23,14 @@ class MLSPrecision(NamedTuple):
         contributions = jnp.sum(self.rows * slopes[:, None, :], axis=2)
         return (self.damping * values).at[self.indices].add(contributions)
 
+    matvec = apply
+
+    @property
+    def diagonal(self):
+        # Each active node occurs once per fit. Padding has zero slope.
+        squared = jnp.sum(self.rows**2, axis=2)
+        return self.damping.at[self.indices].add(squared)
+
     @jax.default_matmul_precision("highest")
     def matrix(self):
         """Assemble the dense reference for Cholesky inversion."""

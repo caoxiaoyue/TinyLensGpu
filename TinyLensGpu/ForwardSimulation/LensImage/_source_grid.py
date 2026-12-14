@@ -58,6 +58,14 @@ class SourceGridBuilder:
             dtype = jnp.result_type(nodes, 1.0)
             grid = UnstructuredGrid(nodes.astype(dtype), areas).with_areas(source.unstructured_config)
             if not grid.valid:
+                if areas is None and jnp.all(jnp.isfinite(nodes)):
+                    stats = grid.regularization_diagnostics(self.config)
+                    for kind in ("candidate", "active"):
+                        if stats[f"reg_{kind}_overflow"]:
+                            raise ValueError(
+                                f"fixed_source_grid regularization {kind} overflow. "
+                                "Increase max_reg_neighbors."
+                            )
                 raise ValueError("fixed_source_grid requires finite coordinates and positive finite areas")
             if sim_config.source_bbox_padding or sim_config.source_bbox_outlier_frac:
                 raise ValueError("Bounding box options cannot change fixed unstructured nodes")
