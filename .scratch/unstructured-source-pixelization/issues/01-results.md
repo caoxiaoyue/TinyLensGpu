@@ -5,7 +5,7 @@
 **Blocked by:** None (can start immediately)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 2, 33
 
@@ -13,3 +13,5 @@
 - [ ] Uniform and MixCDF evaluation, grid access and replay retain their existing shapes and values.
 
 ## Comments
+
+Claimed on `t3/implement-source-pixelization-results` from integration tip `59f656f`.
