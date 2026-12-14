@@ -96,7 +96,7 @@ class SourceCurvatureSpec(NamedTuple):
     n_source: int
     nsub: int
     n_render: int
-    grid_size: int
+    grid_size: int | None
     regularization_type: str
     z_space: bool = False
 
@@ -384,8 +384,6 @@ class PixelizedLensOperator:
             raise ValueError("PixelizedLensOperator requires a single pixelized source")
 
         source = phys_model.source_light[0]
-        if getattr(source, "unstructured_config", None) is not None:
-            raise ValueError("Use dense Cholesky for unstructured sources")
         self.source_model = source
         _reg_type = str(source.regularization_type)
         if _reg_type not in ("zero-order", "first-order", "second-order"):
@@ -396,8 +394,8 @@ class PixelizedLensOperator:
             )
         self.reg_type = _reg_type
         self.grid_builder = SourceGridBuilder(source, sim_config)
-        self.source_n = int(source.n)
-        self.n_source_pixels = self.source_n * self.source_n
+        self.source_n = source.n
+        self.n_source_pixels = source.n_nodes if source.n is None else int(source.n) ** 2
 
         self.n_lens_light = len(phys_model.lens_light)
         self.has_lens_light = self.n_lens_light > 0
@@ -518,14 +516,21 @@ class PixelizedLensOperator:
         Returns ``(beta_x_seed, beta_y_seed)`` for all active pixels in the
         source seed mask.
         """
-        beta_x_seed, beta_y_seed = self.phys_model.deflection(
-            x=self.image_x_seed, y=self.image_y_seed
-        )
-        return beta_x_seed, beta_y_seed
+        anchors = self.grid_builder.anchors
+        if anchors is not None:
+            return self.phys_model.deflection(x=anchors[:, 0], y=anchors[:, 1])
+        return self.phys_model.deflection(x=self.image_x_seed, y=self.image_y_seed)
 
     # ------------------------------------------------------------------
     # Precompute lens-operator data (called ONCE per bbox)
     # ------------------------------------------------------------------
+
+    def grid_diagnostics(self, bbox):
+        """Check pre-PSF coverage and capacity on required render rays."""
+        mapping = self.grid_builder(bbox, self.ray_trace_seed)
+        x, y = self._render_coords
+        beta = self.phys_model.deflection(x=x, y=y)
+        return mapping.diagnostics(*beta, required=self._render_support_sub)
 
     def precompute_operator_data(
         self, xmin, xmax, ymin, ymax, *,
