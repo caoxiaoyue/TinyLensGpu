@@ -23,6 +23,8 @@ PROFILES = [(0.2, 0.1), (0.35, -0.2)]
 
 def fit(
     *,
+    backend=PixelizedImageProbModel,
+    data=DATA,
     dynamic=False,
     joint=True,
     precision=PRECISION,
@@ -48,8 +50,8 @@ def fit(
         if joint
         else []
     )
-    return PixelizedImageProbModel(
-        DATA,
+    return backend(
+        data,
         NOISE,
         PSF,
         0.4,

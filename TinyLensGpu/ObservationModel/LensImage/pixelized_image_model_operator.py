@@ -197,7 +197,7 @@ class PixelizedImageProbModelOperator(ck.Module):
     approximation. PNPG uses diagonal metric equilibration and is preferred for
     ill-conditioned joint source/MGE systems.
 
-    Unstructured grids support source-only reconstruction with zero-order
+    Unstructured grids support source-only and joint reconstruction with zero-order
     or first-order (MLS or graph) metric energy via
     ``reconstruct()`` and ``forward_model()``. Pass a fixed UnstructuredGrid,
     image_plane_anchors or the same automatic seed inputs as the dense model.
@@ -205,7 +205,8 @@ class PixelizedImageProbModelOperator(ck.Module):
     Set pcg_max_iter, pcg_backward_max_iter and pcg_rtol before tracing.
     For evidence, call evaluate() or differentiate the scalar model with
     jax.value_and_grad. Both determinants use paired, diagonally equilibrated
-    SLQ. A nonfinite estimate rejects the score and its gradient while
+    SLQ. Joint fits add the undamped lens Schur log determinant and the
+    lens prior normalization. A nonfinite estimate rejects the score and its gradient while
     retaining a converged reconstruction in evaluate_with_diagnostics().
 
     On square grids GMG and block preconditioning support all three solvers on fixed and
@@ -516,8 +517,8 @@ class PixelizedImageProbModelOperator(ck.Module):
                 raise ValueError("Use slq_probe_count for unstructured grids")
             if adaptive_reg_enabled(self.source_model.adaptive_reg_rho):
                 raise ValueError("Unstructured luminosity weighting requires dense inversion")
-            if self.has_lens_light or solver_type != "pcg" or preconditioner_type == "gmg":
-                raise ValueError("Unstructured reconstruction requires source-only Jacobi or block PCG")
+            if solver_type != "pcg" or preconditioner_type == "gmg":
+                raise ValueError("Unstructured reconstruction requires Jacobi or block PCG")
             if preconditioner_type == "block":
                 if (
                     isinstance(block_size, bool)
@@ -1162,10 +1163,19 @@ class PixelizedImageProbModelOperator(ck.Module):
         self, source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
     ) -> tuple[Array, Array]:
         """Compute the joint determinant correction from the ``z``-space cross block."""
+        options = {}
+        if self._unstructured:
+            options = dict(
+                check_true_residual=True, backward_rtol=self.pcg_rtol,
+                backward_max_iter=self.pcg_backward_max_iter,
+            )
+
         def solve_column(rhs):
             return pcg_solve_with_implicit_grad(
                 source_operator, rhs, source_preconditioner,
-                max_iter=2 * self.pcg_max_iter, rtol=min(self.pcg_rtol, 1e-6),
+                max_iter=2 * self.pcg_max_iter,
+                rtol=self.pcg_rtol if self._unstructured else min(self.pcg_rtol, 1e-6),
+                **options,
             )
 
         response, info = jax.vmap(solve_column, in_axes=1, out_axes=(1, 0))(cross)
@@ -1181,6 +1191,20 @@ class PixelizedImageProbModelOperator(ck.Module):
             in_axes=1, out_axes=1,
         )(response_phys)
         residual = (lens_matrix - source_image) / self.noise_1d[:, None]
+        solved = jnp.all(info.converged & ~info.failed) & jnp.all(jnp.isfinite(response))
+        if self._unstructured:
+            # For AX = B, accumulate D - B.T X as the residual Gram plus
+            # both physical prior energies. Only the lens block is dense.
+            prior_response = jax.vmap(
+                data.regularization.prior_matvec, in_axes=1, out_axes=1,
+            )(response)
+            schur = residual.T @ residual + data.lambda_reg * (response.T @ prior_response)
+            schur += self.lens_light_regularization * jnp.eye(
+                self.n_lens_light, dtype=residual.dtype,
+            )
+            chol = jnp.linalg.cholesky(schur)
+            return 2 * jnp.log(jnp.diag(chol)).sum(), solved
+
         if data.regularization.scaled_bands is None:
             rows = self.reg_builder.apply_factor_free(response, RegData())
         else:
@@ -1195,7 +1219,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         factor = jnp.concatenate((residual, source_factor, lens_factor), axis=0)
         _, triangular = jnp.linalg.qr(factor, mode="reduced")
         logdet = 2.0 * jnp.sum(jnp.log(jnp.abs(jnp.diag(triangular))))
-        solved = jnp.all(info.converged & ~info.failed) & jnp.all(jnp.isfinite(response))
         return logdet, solved
 
     def _solve_source(
@@ -1574,41 +1597,71 @@ class PixelizedImageProbModelOperator(ck.Module):
             & jnp.all(jnp.isfinite(diagonal))
             & jnp.isfinite(operator.data.lambda_reg) & (operator.data.lambda_reg > 0)
         )
+        system, numerical = operator, preconditioner
+        if self.has_lens_light:
+            system, rhs, lens_matrix = sim.build_joint_system(
+                self.noise_1d, self.data_1d, *bbox, operator.data.lambda_reg,
+                operator.data.regularization, self.lens_light_regularization,
+                op_data=data, source_rhs=rhs, z_space=False,
+            )
+            numerical, cross = self._build_block_schur_preconditioner(
+                preconditioner, operator.data, lens_matrix,
+            )
         rhs = jnp.where(valid, rhs, jnp.nan)
-        source, info = pcg_solve_with_implicit_grad(
-            operator, rhs, preconditioner,
+        solution, info = pcg_solve_with_implicit_grad(
+            system, rhs, numerical,
             max_iter=self.pcg_max_iter, rtol=self.pcg_rtol,
             backward_max_iter=self.pcg_backward_max_iter,
             backward_rtol=self.pcg_rtol, check_true_residual=True,
         )
-        model = sim.forward_model(source, *bbox, op_data=data)
-        source = jnp.where(info.converged, source, 0)
+        solution = jnp.where(info.converged, solution, 0)
+        source = solution[:sim.n_source_pixels]
+        model_source = sim.forward_model(source, *bbox, op_data=data)
+        lens = model_lens = None
+        model = model_source
+        if self.has_lens_light:
+            lens = solution[sim.n_source_pixels:]
+            model_lens = lens_matrix @ lens
+            model = model_source + model_lens
         model = jnp.where(info.converged, model, 0)
         image = jnp.zeros(self.image_data.size, dtype=model.dtype)
         image = image.at[sim.flat_indices].set(model).reshape(self.image_data.shape)
-        score = terms = energy = evidence_valid = None
+        score = terms = energy = evidence_valid = schur_solved = None
         if compute_evidence:
             terms = scattered_slq(operator, diagonal, self._slq_probes, self.slq_lanczos_steps)
             energy = operator.data.lambda_reg * jnp.dot(
                 source, operator.data.regularization.prior_matvec(source)
             )
+            total_energy = energy
+            if lens is not None:
+                correction, schur_solved = self._logdet_lens_schur(
+                    operator, preconditioner, cross, lens_matrix, data, bbox,
+                )
+                lens_prior = self.n_lens_light * jnp.log(self.lens_light_regularization)
+                terms = SourceLogdets(
+                    terms.prior + lens_prior, terms.curvature + correction,
+                    terms.ratio + correction - lens_prior,
+                )
+                total_energy += self.lens_light_regularization * jnp.dot(lens, lens)
             chi2 = jnp.sum(((self.data_1d - model) / self.noise_1d) ** 2)
             score = -0.5 * (
-                chi2 + energy + terms.ratio + self.logdet_C
+                chi2 + total_energy + terms.ratio + self.logdet_C
                 + self.data_1d.size * jnp.log(2 * jnp.pi)
             )
             if include_position and self._has_pos_penalty:
                 score += self._position_likelihood_penalty_jax()
             evidence_valid = info.converged & jnp.isfinite(score)
+            if schur_solved is not None:
+                evidence_valid &= schur_solved
             score = penalize_invalid_evidence(score, evidence_valid, jnp.full_like(score, -1e10))
         result = InversionResult(
-            score, image, source, None, result_bounds(bbox, self.source_model), info,
+            score, image, source, lens, result_bounds(bbox, self.source_model), info,
         )
         if not return_details:
             return result
         return result, _EvaluationDetails(
-            None, None, operator.data.lambda_reg, model, None, None,
-            evidence_valid, None, bbox, source_logdets=terms, source_energy=energy,
+            None, None, operator.data.lambda_reg, model_source, model_lens, None,
+            evidence_valid, schur_solved, bbox, source_logdets=terms, source_energy=energy,
         )
 
     def _evaluate(
