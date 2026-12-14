@@ -337,3 +337,19 @@ def test_moving_prior_can_exceed_capacity_after_valid_preflight():
     assert not stats["valid"] and stats["uncovered_rays"] == 0
     assert not jax.jit(model.reconstruct)(trial).solver_info.converged
     assert check(theta)["valid"]
+
+
+@pytest.mark.parametrize("width,kind", [(1, "candidate"), (14, "active")])
+def test_dense_reports_prior_overflow_even_when_kde_areas_are_invalid(width, kind):
+    model = fit(PixelizedImageProbModel, method="graph", radius=6, reg_width=width)
+    theta = model.get_values()
+    _, diagnostics = model.evaluate_with_diagnostics(theta)
+    assert not diagnostics.valid and not diagnostics.evidence_valid
+    assert "max_reg_neighbors" in diagnostics.invalid_reason
+    for stats in (
+        model.initial_grid_diagnostics,
+        jax.jit(model.grid_diagnostics)(theta),
+        diagnostics.grid_diagnostics,
+    ):
+        assert not stats["valid"] and stats["uncovered_rays"] == 0
+        assert stats[f"reg_{kind}_overflow"]

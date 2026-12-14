@@ -56,7 +56,9 @@ class PixelizedSourceModel(ck.Module):
         Total scattered node count in place of n for unstructured grids.
     unstructured_config : UnstructuredConfig, optional
         Use zero-order metric energy or explicitly select first_order_method
-        for first-order metric energy. Linear MLS (default) admits signed weights. Set
+        for experimental first-order metric energy. Neither graph nor MLS
+        has qualified as a default for mass inference.
+        Linear MLS interpolation (default) admits signed weights. Set
         mls_order=0 for nonnegative normalized Wendland weights.
     log_lambda_reg : float or ParamU or None, optional
         Natural-log of the regularization strength. Stored in
@@ -66,7 +68,9 @@ class PixelizedSourceModel(ck.Module):
     strength_prior : str, optional
         "historical" or "calibrated" (default) for geometry- and order-specific
         bounds on the uniform natural-log prior. A supplied ParamU takes
-        precedence. Fixed values are never clipped.
+        precedence. Fixed values are never clipped. For unstructured grids
+        "calibrated" retains the trial range [ln(1e-3), ln(1e5)].
+        Check for clipping before interpreting any inference.
     regularization_type : str, optional
         Regularization family. Supported values are ``"zero-order"``,
         ``"first-order"``, and ``"second-order"``. Defaults to first order.
@@ -205,13 +209,16 @@ class PixelizedSourceModel(ck.Module):
             if n is not None or not isinstance(n_nodes, Integral) or isinstance(n_nodes, bool) or n_nodes < 1:
                 raise ValueError("Supply only a positive integer n_nodes for unstructured grids")
             if not isinstance(unstructured_config, UnstructuredConfig):
-                raise ValueError("Dense unstructured fits require an explicit UnstructuredConfig")
+                raise ValueError("Unstructured fits require an explicit UnstructuredConfig")
             if interpolation is not None:
                 raise ValueError("Unstructured fits require Wendland interpolation")
             if regularization_type not in ("zero-order", "first-order") or regularization_geometry != "metric_energy":
                 raise ValueError("Unstructured fits require zero-order or first-order metric_energy regularization")
             if regularization_type == "first-order" and unstructured_config.first_order_method is None:
-                raise ValueError("Select first_order_method='mls' or 'graph' for first-order regularization")
+                raise ValueError(
+                    "Unstructured first-order regularization has no qualified default. "
+                    "For experiments set first_order_method='graph' or 'mls'."
+                )
             n_int = None
             interpolation = "wendland"
         else:

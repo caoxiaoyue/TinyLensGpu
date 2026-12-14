@@ -9,6 +9,8 @@ from dataclasses import replace
 import jax.numpy as jnp
 import numpy as np
 
+from TinyLensGpu.utils.lensing.unstructured import UnstructuredBounds
+
 from ._pixelized_regularization import source_grid_valid
 from .source_record import source_fit_record
 from .inversion_result import InversionDiagnostics, PositionDiagnostics
@@ -29,7 +31,24 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
     reason = None
     if result.solver_info is not None and not bool(result.solver_info.converged):
         reason = f"Reconstruction did not converge: {result.solver_info}"
-    if not source_grid_valid(result.source_bbox):
+    stats = None
+    if isinstance(result.source_bbox, UnstructuredBounds):
+        stats = model.sim_obj.grid_diagnostics(result.source_bbox)
+        failures = []
+        for prefix, name, capacity in (
+            ("reg_", "regularization", "max_reg_neighbors"),
+            ("", "interpolation", "max_neighbors"),
+        ):
+            for kind in ("candidate", "active"):
+                if stats.get(f"{prefix}{kind}_overflow", False):
+                    failures.append(f"Unstructured {name} {kind} overflow. Increase {capacity}.")
+        if stats["uncovered_rays"]:
+            failures.append("Insufficient coverage for unstructured source interpolation.")
+        if failures:
+            reason = " ".join(failures)
+        elif not stats["valid"]:
+            reason = "Unstructured nodes require finite coordinates and positive finite areas."
+    elif not source_grid_valid(result.source_bbox):
         reason = "MixCDF axes must be finite, strictly increasing and span their bounds"
     if not finite:
         detail = "Reconstruction contains nonfinite model, source, or lens-light values"
@@ -62,6 +81,7 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
         )
     return InversionDiagnostics(
         source_record=source_fit_record(model, result),
+        grid_diagnostics=stats,
         valid=reason is None,
         invalid_reason=reason,
         normalized_residuals=residuals,

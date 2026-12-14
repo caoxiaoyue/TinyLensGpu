@@ -273,7 +273,8 @@ class PixelizedImageProbModel(ck.Module):
 
         initial_grid_diagnostics holds the setup check when all initial
         parameters are available. Preflight the intended mass range before
-        sampling and increase max_neighbors on either overflow flag.
+        sampling. Increase max_neighbors for ray overflow and
+        max_reg_neighbors for regularization or KDE overflow.
         """
         if getattr(self.source_model, "unstructured_config", None) is None:
             return None
@@ -762,24 +763,6 @@ class PixelizedImageProbModel(ck.Module):
         diagnostics = evidence_diagnostics(
             reconstruction_diagnostics(self, result, scale), "exact", evidence_valid,
         )
-        if isinstance(result.source_grid, UnstructuredGrid) and result.source_grid.valid:
-            stats = self.sim_obj.grid_diagnostics(result.source_bbox)
-            diagnostics = replace(diagnostics, grid_diagnostics=stats)
-            failures = [
-                f"{kind} overflow"
-                for kind in ("candidate", "active")
-                if stats[f"{kind}_overflow"]
-            ]
-            if failures:
-                reason = "Unstructured interpolation " + " and ".join(failures)
-                diagnostics = replace(
-                    diagnostics, invalid_reason=reason + ". Increase max_neighbors."
-                )
-            elif stats["uncovered_rays"]:
-                diagnostics = replace(
-                    diagnostics,
-                    invalid_reason="Insufficient coverage for unstructured source interpolation.",
-                )
         if not 0 <= diagnostics.adaptive_reg_rho < np.inf:
             diagnostics = replace(
                 diagnostics,

@@ -23,6 +23,15 @@ def source(**overrides):
     return PixelizedSourceModel(**(options | overrides))
 
 
+def test_no_qualified_first_order_default():
+    with pytest.raises(ValueError, match="no qualified default.*first_order_method.*graph.*mls"):
+        PixelizedSourceModel(
+            source_grid_type="unstructured",
+            n_nodes=32,
+            unstructured_config=UnstructuredConfig(),
+        )
+
+
 def test_scattered_count_and_immutable_configuration():
     model = source()
     assert model.n is None and model.n_nodes == 3

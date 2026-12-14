@@ -2112,7 +2112,6 @@ class PixelizedImageProbModelOperator(ck.Module):
             diagnostics = replace(
                 diagnostics,
                 source_regularization_energy=float(details.source_energy),
-                grid_diagnostics=self.sim_obj.grid_diagnostics(details.bbox),
                 gradient_valid=(
                     bool(diagnostics.evidence_valid and result.solver_info.gradient_valid)
                     if self.solver_type == "pnpg"

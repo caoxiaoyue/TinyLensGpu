@@ -126,6 +126,15 @@ class SourceGridBuilder:
         if not np.allclose(axis, expected, atol=tolerance, rtol=0):
             raise ValueError("fixed_source_grid axes must match their coordinate maps")
 
+    def diagnostics(self, mapping, beta, required, regularization_type):
+        """Report ray and prior capacity separately, even when KDE failed."""
+        stats = mapping.diagnostics(*beta, required=required)
+        if regularization_type == "first-order" or self.fixed is None:
+            reg = mapping.grid.regularization_diagnostics(mapping.config)
+            stats.update(reg)
+            stats["valid"] &= ~(reg["reg_candidate_overflow"] | reg["reg_active_overflow"])
+        return stats
+
     def fixed_bounds(self, bbox):
         if self.config is None:
             return bbox
