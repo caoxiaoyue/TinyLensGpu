@@ -59,6 +59,7 @@ from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
     RegData,
 )
+from TinyLensGpu.utils.lensing import mapping
 from TinyLensGpu.utils.lensing.mapping import lens_mapping_operator_from
 
 
@@ -889,7 +890,7 @@ def test_build_data_blocks_uniform_and_ragged_respect_support_mask(monkeypatch, 
 
     ref_blocks, ref_pixels = sim.build_data_blocks(noise_1d, *small_bbox, block_size=block_size)
 
-    orig_mapping = pix_op_mod.lens_mapping_operator_from
+    orig_mapping = lens_mapping_operator_from
     saw_unsupported = False
 
     def _perturbed_mapping(*args, **kwargs):
@@ -900,7 +901,7 @@ def test_build_data_blocks_uniform_and_ragged_respect_support_mask(monkeypatch, 
         bad_weights = jnp.where(support[:, None], weights, jnp.asarray(10.0, dtype=weights.dtype))
         return bad_weights, indices, support
 
-    monkeypatch.setattr(pix_op_mod, "lens_mapping_operator_from", _perturbed_mapping)
+    monkeypatch.setattr(mapping, "lens_mapping_operator_from", _perturbed_mapping)
     masked_blocks, masked_pixels = sim.build_data_blocks(noise_1d, *small_bbox, block_size=block_size)
     assert saw_unsupported
 
@@ -1193,7 +1194,7 @@ def test_build_data_blocks_mixed_dtype_promotion(
         noise_1d_f32 = jnp.asarray(noise[~mask], dtype=jnp.float32)
 
     with jax.experimental.enable_x64(True):
-        orig_mapping = pix_op_mod.lens_mapping_operator_from
+        orig_mapping = lens_mapping_operator_from
         captured = {}
 
         def _f32_weights_mapping(*args, **kwargs):
@@ -1202,7 +1203,7 @@ def test_build_data_blocks_mixed_dtype_promotion(
             captured["stencil"] = (w_f32, idx_raw, sup_raw)
             return w_f32, idx_raw, sup_raw
 
-        monkeypatch.setattr(pix_op_mod, "lens_mapping_operator_from", _f32_weights_mapping)
+        monkeypatch.setattr(mapping, "lens_mapping_operator_from", _f32_weights_mapping)
 
         n_render = sim.psf_response.n_render
         noise_weights_f64 = jnp.asarray(

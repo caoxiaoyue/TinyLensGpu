@@ -2077,7 +2077,7 @@ def test_zero_order_vmap_skips_supported_logdet_and_handles_mixed_chunks(monkeyp
     d_small = model.sim_obj.compute_lumped_data_diagonal(
         op_small, model._prepared.lumped_noise_weights,
     )
-    reg_small = model._regularization_data(*model._fixed_source_bbox, scale=None)
+    reg_small = model._regularization_data(scale=None)
     sie.theta_E.value = 0.05
 
     def slq_at_ll(ll):

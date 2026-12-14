@@ -11,7 +11,7 @@ import numpy as np
 from TinyLensGpu.utils.lensing import UnstructuredConfig
 
 
-def source():
+def source(*, full_width):
     from benchmarks.source_recovery import (
         LENSES,
         METHODS,
@@ -38,6 +38,8 @@ def source():
         config = UnstructuredConfig(placement=placement, first_order_method=prior)
         settings = asdict(config)
         settings["anchor_seed"] = settings.pop("seed")
+        if full_width:
+            settings.update(max_neighbors=side**2, max_reg_neighbors=side**2)
         signal, light = mock(scene, lens)
         ref = signal + np.random.default_rng(seed).normal(size=signal.shape) * sigma
         model = build(ref + light, sigma, ref, lens, side, method, **settings)
@@ -97,14 +99,16 @@ def gradients():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", choices=["source", "gradients", "SIS", "SIE", "EPL"])
+    parser.add_argument(
+        "study", choices=["source", "resized", "gradients", "SIS", "SIE", "EPL"]
+    )
     study = parser.parse_args().study
     if study == "gradients":
         gradients()
     else:
         with jax.experimental.enable_x64():
-            if study == "source":
-                source()
+            if study in ("source", "resized"):
+                source(full_width=study == "resized")
             else:
                 from mass_study import design, run
 
