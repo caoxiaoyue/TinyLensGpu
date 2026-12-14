@@ -5,7 +5,7 @@
 **Blocked by:** [08 Preserve gradients and diagnose inadequate coverage](08-coverage.md), [09 Recover a source with calibrated physical node areas](09-areas.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 16, 25, 30, 32
 
@@ -13,3 +13,5 @@
 - [ ] Verify implicit gradients and forward and adjoint failure behavior. Demonstrate absence of global pairwise, mapping, prior and curvature matrices.
 
 ## Comments
+
+Claimed on `t3/pcg-source-pixelization` at integration tip `8aa5366`.
