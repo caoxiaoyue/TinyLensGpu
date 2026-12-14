@@ -5,7 +5,7 @@
 **Blocked by:** [09 Recover a source with calibrated physical node areas](09-areas.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 18, 19, 20
 
@@ -13,3 +13,5 @@
 - [ ] Check sparse prior action against explicit precision to 1e-9 and energy dilation to 1e-8 in FP64. Record evidence and derivative checks.
 
 ## Comments
+
+Claimed on `t3/implement-mls-energy` from integration tip `1044ca7`.
