@@ -49,6 +49,7 @@ def test_spatial_blocks_preserve_reconstruction_across_regrouping(method):
             np.testing.assert_allclose(
                 actual.model_image, expected.model_image, atol=1e-7
             )
+            assert np.isfinite(grad).all() and np.isfinite(block_grad).all()
             np.testing.assert_allclose(block_grad, grad, rtol=1e-5, atol=1e-8)
             print(method, shear, energy, block_energy, grad, block_grad)
         assert np.any(memberships[0] != memberships[1])

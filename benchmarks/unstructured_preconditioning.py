@@ -65,22 +65,22 @@ def measure(side, preconditioner):
         info = result.solver_info
         print(
             json.dumps(
-                dict(
-                    gpu=device.device_kind,
-                    jax=jax.__version__,
-                    dtype=str(theta.dtype),
-                    nodes=len(anchors),
-                    method=preconditioner,
-                    shear=gamma,
-                    strength=strength,
-                    iterations=int(info.n_iter),
-                    converged=bool(info.converged),
-                    residual=float(info.residual_norm),
-                    median_ms=float(np.median(samples)),
-                    compile_seconds=compile_seconds,
-                    temporary_bytes=run.memory_analysis().temp_size_in_bytes,
-                    peak_bytes=device.memory_stats()["peak_bytes_in_use"],
-                )
+                {
+                    "gpu": device.device_kind,
+                    "jax": jax.__version__,
+                    "dtype": str(theta.dtype),
+                    "nodes": len(anchors),
+                    "method": preconditioner,
+                    "shear": gamma,
+                    "strength": strength,
+                    "iterations": int(info.n_iter),
+                    "converged": bool(info.converged),
+                    "residual": float(info.residual_norm),
+                    "median_ms": float(np.median(samples)),
+                    "compile_seconds": compile_seconds,
+                    "temporary_bytes": run.memory_analysis().temp_size_in_bytes,
+                    "peak_bytes": device.memory_stats()["peak_bytes_in_use"],
+                }
             ),
             flush=True,
         )
