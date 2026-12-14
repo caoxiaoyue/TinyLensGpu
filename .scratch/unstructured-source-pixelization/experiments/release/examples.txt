@@ -1,0 +1,40 @@
+3-examples/tests/test_auto_mask_gallery.py passed=3
+3-examples/tests/test_basic_shared_support.py passed=10
+3-examples/tests/test_dense_shared_support.py passed=8
+3-examples/tests/test_epl_pos_like_pipeline.py passed=4
+3-examples/tests/test_epl_sersic_pipeline.py passed=4
+3-examples/tests/test_epl_sersic_source_mock.py passed=12
+3-examples/tests/test_euclid_adapt_image_stages.py passed=9
+3-examples/tests/test_euclid_dr1_minimal.py passed=2
+3-examples/tests/test_euclid_mock_no_lens_light.py passed=2
+3-examples/tests/test_j0946_example_pipeline.py failed=28
+3-examples/tests/test_j0946_single_step_workflow.py failed=4 errors=34
+3-examples/tests/test_joint_fit_plotting.py failed=1 passed=30
+3-examples/tests/test_joint_shared_support.py passed=22 deselected=3
+3-examples/tests/test_mask_tool.py failed=3 passed=12
+3-examples/tests/test_mixcdf_example.py passed=1
+3-examples/tests/test_multiband_mock_generation.py passed=2
+3-examples/tests/test_operator_diagnostics_plotting.py passed=17 deselected=6
+3-examples/tests/test_param_subhalo_search.py failed=1 passed=3
+3-examples/tests/test_pipeline_source_export.py passed=59
+3-examples/tests/test_pixelized_stage_cache_slq.py passed=7
+3-examples/tests/test_pixelized_support.py passed=15
+3-examples/tests/test_potential_correction_calibration.py failed=13
+3-examples/tests/test_potential_correction_iterative_example.py failed=2
+3-examples/tests/test_potential_correction_iterative_scientific.py failed=8
+3-examples/tests/test_potential_correction_iterative_tuning.py failed=3
+3-examples/tests/test_potential_correction_layout.py failed=18 errors=5
+3-examples/tests/test_potential_correction_lbfgs_mock.py failed=2
+3-examples/tests/test_potential_correction_mock.py failed=17
+3-examples/tests/test_potential_correction_operator_example.py failed=2
+3-examples/tests/test_potential_correction_precision_experiments.py error=1
+3-examples/tests/test_potential_correction_scientific.py failed=4
+3-examples/tests/test_potential_correction_tuning.py failed=2
+3-examples/tests/test_pre_subtracted_adapt_image.py passed=6
+3-examples/tests/test_repository_boundaries.py passed=2
+3-examples/tests/test_sampling_config.py passed=2
+3-examples/tests/test_source_compatibility.py passed=40
+3-examples/tests/test_source_record.py passed=14
+3-examples/tests/test_src_only_example.py passed=4
+3-examples/tests/test_survey_shared_support.py passed=29
+3-examples/tests/test_unstructured_demo.py passed=4

@@ -1,0 +1,159 @@
+1-tests/test_adapt_image.py failed=6 passed=31
+   test_adapt_image.py::test_adapt_image_updates_registered_dependencies_across_batches[dense-rho-hermite]
+   test_adapt_image.py::test_adapt_image_updates_registered_dependencies_across_batches[op-rho-bilinear]
+   test_adapt_image.py::test_adapt_image_updates_registered_dependencies_across_batches[dense-rho-bilinear]
+   test_adapt_image.py::test_adapt_image_updates_registered_dependencies_across_batches[op-rho-hermite]
+   test_adapt_image.py::test_operator_evidence_floor_nan_slq_and_ad_invariants
+   test_adapt_image.py::test_operator_fixed_mass_gmg_caches_d_diag_and_matches_dynamic_mass
+1-tests/test_boundary.py passed=19
+1-tests/test_caskade_models.py passed=19
+1-tests/test_critical_line.py passed=1
+1-tests/test_dense_source_evidence.py passed=107
+1-tests/test_derivative_weighting.py passed=22
+1-tests/test_dynamic_preconditioning.py passed=6
+1-tests/test_dynamic_source_bbox_autodiff.py passed=4
+1-tests/test_evidence_floor.py failed=2 passed=16
+   test_evidence_floor.py::test_coarse_low_skips_solve_source_and_preserves_mixed_vmap_and_outer_grad
+   test_evidence_floor.py::test_coarse_low_skip_supports_all_operator_solvers[pcg]
+1-tests/test_image_template_light.py passed=28
+1-tests/test_lbfgsb_optimizer.py passed=3
+1-tests/test_linear_solver.py passed=7
+1-tests/test_mass_profile.py passed=11 skipped=17
+1-tests/test_multiband_parametric.py failed=1 passed=36
+   test_multiband_parametric.py::test_masked_transformed_grid_matches_single_band_custom_grid_path
+1-tests/test_operator_autodiff.py passed=25
+1-tests/test_operator_joint_positive.py passed=19
+1-tests/test_overlap_evidence.py failed=3 passed=40
+   test_overlap_evidence.py::test_chromatic_overlap_large_grid_joint_evaluation_and_fixed_geometry
+   test_overlap_evidence.py::test_joint_chromatic_overlap_isolates_primary_schur_and_overflow_failures
+   test_overlap_evidence.py::test_overlap_preserves_explicit_float32_under_x64_enabled
+1-tests/test_pixelized_inversion.py passed=110
+1-tests/test_pixelized_psf_response.py passed=17
+1-tests/test_pixelized_source_interpolation.py passed=13
+1-tests/test_pixelized_source_plot.py passed=3
+1-tests/test_pixelized_source_support_mask.py failed=1 passed=21
+   test_pixelized_source_support_mask.py::test_legacy_m1_producer_recovery_rejects_stale_native_seed_bbox
+1-tests/test_point_source_model.py passed=17
+1-tests/test_potential_correction_adaptive.py passed=7
+1-tests/test_potential_correction_inference.py passed=13
+1-tests/test_potential_correction_iterative_inference.py passed=18
+1-tests/test_potential_correction_jax_compatibility.py passed=4
+1-tests/test_potential_correction_operator.py passed=20
+1-tests/test_potential_correction_rendering.py passed=24
+1-tests/test_prior.py passed=108
+1-tests/test_regularization.py failed=1 passed=95
+   test_regularization.py::TestGaussianProcessRegularization::test_gaussian_regularization_uses_distance_kernel
+1-tests/test_schur_apg_solver.py failed=5 passed=32
+   test_schur_apg_solver.py::test_masked_block_schur_and_masked_pcg_gmg_call_counts
+   test_schur_apg_solver.py::test_masked_block_schur_skips_second_gmg_when_no_free_lens
+   test_schur_apg_solver.py::test_schur_apg_second_order_gmg_convergence_and_vjp[sersic]
+   test_schur_apg_solver.py::test_schur_apg_stage3_mge20_tight_polish_anti_oscillation
+   test_schur_apg_solver.py::test_dirichlet_masked_gmg_cached_cross_and_kkt_cancellation_guard
+1-tests/test_solver_autodiff.py passed=19
+1-tests/test_source_queries.py passed=8
+1-tests/test_strength_calibration.py passed=8
+1-tests/test_uniform_source_geometry.py passed=8
+1-tests/test_unstructured_areas.py passed=3
+1-tests/test_unstructured_coverage.py passed=11
+1-tests/test_unstructured_dynamic.py passed=13
+1-tests/test_unstructured_joint.py passed=11
+1-tests/test_unstructured_luminosity.py passed=16
+1-tests/test_unstructured_mls.py passed=7
+1-tests/test_unstructured_nnls.py passed=4
+1-tests/test_unstructured_operator_luminosity.py passed=13
+1-tests/test_unstructured_preconditioning.py passed=10
+1-tests/test_unstructured_slq.py passed=14
+1-tests/test_util.py passed=1
+3-tests/test_arc_mask.py passed=15
+3-tests/test_bspline_multipole.py passed=32
+3-tests/test_congruence_adaptive_regularization.py passed=23
+3-tests/test_curvature_operator.py passed=7
+3-tests/test_dense_source_gradients.py passed=10
+3-tests/test_dynamic_mixcdf.py passed=25
+3-tests/test_dynamic_slq.py passed=17
+3-tests/test_ellipticity_autodiff.py passed=19
+3-tests/test_gmg_preconditioner.py failed=6 passed=80
+   test_gmg_preconditioner.py::test_build_data_blocks_uniform_and_ragged_respect_support_mask[8-4]
+   test_gmg_preconditioner.py::test_build_data_blocks_uniform_and_ragged_respect_support_mask[7-4]
+   test_gmg_preconditioner.py::test_build_data_blocks_mixed_dtype_promotion[bilinear-8-4]
+   test_gmg_preconditioner.py::test_build_data_blocks_mixed_dtype_promotion[bilinear-7-4]
+   test_gmg_preconditioner.py::test_build_data_blocks_mixed_dtype_promotion[cubic_hermite-8-4]
+   test_gmg_preconditioner.py::test_build_data_blocks_mixed_dtype_promotion[cubic_hermite-7-4]
+3-tests/test_integration.py passed=28
+3-tests/test_light_profile.py skipped=4
+3-tests/test_local_source_evidence.py passed=10
+3-tests/test_matrix_free_source.py passed=57
+3-tests/test_nonuniform_energy.py passed=28
+3-tests/test_operator_source_interpolation.py passed=10
+3-tests/test_pixelized_interpolation_evidence.py passed=6
+3-tests/test_pixelized_operator.py passed=199
+3-tests/test_pixelized_replay.py passed=8
+3-tests/test_pixelized_source_model.py passed=19
+3-tests/test_pixelized_source_precision.py passed=2
+3-tests/test_pixelized_source_utils.py passed=24
+3-tests/test_position_likelihood.py passed=9
+3-tests/test_potential_correction_dense.py passed=23
+3-tests/test_potential_correction_iterative.py passed=29
+3-tests/test_potential_correction_iterative_operator.py passed=18
+3-tests/test_potential_correction_lbfgs.py failed=1 passed=17
+   test_potential_correction_lbfgs.py::test_candidates_restart_and_use_the_supplied_amplitude_strength[operator]
+3-tests/test_potential_correction_precision.py passed=4
+3-tests/test_potential_correction_residual_refinement.py failed=2
+   test_potential_correction_residual_refinement.py::test_stiff_control_operator_converges_at_unchanged_true_residual_limits
+   test_potential_correction_residual_refinement.py::test_residual_correction_uses_remaining_budget_and_failed_steps_stay_failed
+3-tests/test_pseudo_jaffe_subhalo.py passed=6
+3-tests/test_repository_boundaries.py passed=1
+3-tests/test_source_fits.py passed=4
+3-tests/test_stage_posterior.py passed=11
+3-tests/test_uniform_metric_energy.py passed=16
+3-tests/test_uniform_source_prior.py passed=56
+3-tests/test_unstructured_brightness.py passed=15
+3-tests/test_unstructured_dense.py passed=39
+3-tests/test_unstructured_graph.py passed=12
+3-tests/test_unstructured_joint_positive.py passed=24
+3-tests/test_unstructured_magnification.py passed=11
+3-tests/test_unstructured_mls_energy.py passed=10
+3-tests/test_unstructured_operator_joint.py passed=9
+3-tests/test_unstructured_pcg.py passed=34
+3-tests/test_unstructured_result.py passed=9
+3-tests/test_unstructured_sparse.py passed=16
+3-tests/test_visualizer.py passed=15
+callback/test_slq_evidence.py::test_first_order_likelihood_batch_only_executes_selected_slq_branch passed=1
+callback/test_slq_evidence.py::test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds failed=4
+   test_slq_evidence.py::test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds[80-3.0--14.0]
+   test_slq_evidence.py::test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds[80-5.5--14.0]
+   test_slq_evidence.py::test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds[128-3.0--16.0]
+   test_slq_evidence.py::test_second_order_adaptive_float32_accuracy_and_zero_bqr_when_cr_succeeds[128-5.5--16.0]
+callback/test_slq_evidence.py::test_second_order_adaptive_weak_data_falls_back_accurately_vs_float64 passed=3
+callback/test_slq_evidence.py::test_second_order_cr_guard_accepts_sparse_einstein_ring_and_matches_float64 failed=1
+   test_slq_evidence.py::test_second_order_cr_guard_accepts_sparse_einstein_ring_and_matches_float64
+callback/test_slq_evidence.py::test_second_order_dynamic_adaptive_cr_prior_uses_cr_and_falls_back_to_bqr passed=1
+callback/test_slq_evidence.py::test_second_order_near_identity_reuses_cached_prior_with_zero_bqr_and_exact_grad passed=2
+callback/test_slq_evidence.py::test_second_order_slq_uses_cr_then_qr_only_when_needed failed=1
+   test_slq_evidence.py::test_second_order_slq_uses_cr_then_qr_only_when_needed
+callback/test_slq_evidence.py::test_second_order_vmap_skips_cr_when_near_identity_and_handles_mixed_chunks passed=1
+callback/test_slq_evidence.py::test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad failed=1
+   test_slq_evidence.py::test_slq_value_and_grad_no_rematerialization_and_fast_vmap_grad
+callback/test_slq_evidence.py::test_zero_order_vmap_skips_supported_logdet_and_handles_mixed_chunks failed=1
+   test_slq_evidence.py::test_zero_order_vmap_skips_supported_logdet_and_handles_mixed_chunks
+inf/chunk00 passed=8
+inf/chunk01 passed=8
+inf/chunk02 passed=8
+inf/chunk03 failed=1 passed=7
+   test_operator_inference.py::test_batched_score[False-overlap-True-pnpg]
+inf/chunk04 passed=8
+inf/chunk05 failed=1 passed=7
+   test_operator_inference.py::test_batched_score[False-block-True-pnpg]
+inf/chunk06 passed=8
+inf/chunk07 failed=1 passed=7
+   test_operator_inference.py::test_batched_score[False-slq-True-pnpg]
+slq/chunk00 failed=1 passed=19
+   test_slq_evidence.py::test_slq_is_invariant_to_common_precision_scale[first-order-8.0]
+slq/chunk01 failed=1 passed=19
+   test_slq_evidence.py::test_slq_is_invariant_to_common_precision_scale[second-order-2.0]
+slq/chunk02 passed=20
+slq/chunk03 passed=20
+slq/chunk04 failed=1 passed=18
+   test_slq_evidence.py::test_second_order_float32_128x128_prior_dominated_matches_float64
+slq/chunk05 passed=19
+slq/chunk06 passed=19

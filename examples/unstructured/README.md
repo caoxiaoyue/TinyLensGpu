@@ -1,5 +1,9 @@
 # Fit a simulated Einstein ring on scattered source nodes
 
+The graph prior is an explicit choice for this mock. Neither first-order
+method qualified as a general default. See the [API and migration guide](../../docs/guides/unstructured-source.md)
+and [release measurements](../../docs/validation/unstructured-release.md).
+
 From the repository root with the project dependencies installed, run any
 of the four commands below. Each builds its own mock in memory and writes a
 new FITS file. Use a fresh output directory on repeat runs.

@@ -1,0 +1,4 @@
+0-benchmarks/bench failed=3 passed=24
+   test_lbfgs_operator_resources.py::test_large_lbfgs_operator_fit_uses_bounded_blocks_through_evidence
+   test_performance.py::TestScalability::test_component_count_scaling
+   test_potential_correction_workflow.py::test_actual_fixed_image_source_axis_avoids_live_full_joint_matrices

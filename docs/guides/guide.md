@@ -173,7 +173,9 @@ from its own directory so its relative data paths resolve correctly.
 
   See the [MixCDF example and migration guide](adaptive-source.md) for
   source placement, fixed maps, strength calibration and historical replay.
-  New fits use uniform dynamic grids and first-order metric energy.
+  For scattered nodes see the [unstructured API and migration guide](unstructured-source.md).
+  Both first-order scattered priors require explicit experimental selection.
+  New square fits use uniform dynamic grids and first-order metric energy.
   Luminosity weighting is disabled by default and uses derivative weighting
   when enabled.
 

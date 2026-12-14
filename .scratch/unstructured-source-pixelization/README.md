@@ -2,6 +2,10 @@
 
 [Approved specification](spec.md) · [Architecture](../../docs/adr/0007-support-unstructured-source-pixelization.md) · [Physical prior](../../docs/adr/0008-regularize-scattered-source-nodes-by-physical-area.md)
 
+[Supported API and migration](../../docs/guides/unstructured-source.md) ·
+[Integrated results and limitations](../../docs/validation/unstructured-release.md) ·
+[Fresh qualification commands](experiments/release/README.md)
+
 Start with ticket 01. Read the parent specification and every prerequisite before claiming work. Each ticket owns its state. Record commands, input generation, model settings, results and retained evidence under Comments. Keep timing, example and core verification in separate processes. Use synthetic scenes and the project environment described in [agent guidance](../../AGENTS.md).
 
 ## Delivery order
