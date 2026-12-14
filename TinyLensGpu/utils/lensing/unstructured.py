@@ -29,7 +29,7 @@ class UnstructuredConfig:
     seed: int = 0
     mls_order: int = 1
     bandwidth_scale: float = 3.0
-    reg_bandwidth_scale: float = 3.0
+    reg_bandwidth_scale: float = 8.0
     max_neighbors: int = 64
     max_reg_neighbors: int = 64
     chunk_size: int = 1024
@@ -69,7 +69,14 @@ class UnstructuredGrid(NamedTuple):
     areas: jax.Array | None = None
 
     def with_areas(self, config: UnstructuredConfig):
-        """Use supplied areas or the provisional compact inverse KDE."""
+        """Use supplied areas or reciprocal Wendland number density.
+
+        The two-dimensional kernel integrates to π radius² / 7. Include
+        self and all coincidences so even isolated nodes have positive
+        measure and duplicate locations share their local weight. The
+        estimate assumes no known domain boundary and can overestimate
+        edge areas. A collapsed cloud has no physical scale.
+        """
         if self.areas is not None:
             return self
         centered = self.nodes - self.nodes.mean(axis=0)

@@ -14,7 +14,9 @@ def source(**overrides):
     options = dict(
         source_grid_type="unstructured",
         n_nodes=3,
-        unstructured_config=UnstructuredConfig(mls_order=0, bandwidth_scale=3),
+        unstructured_config=UnstructuredConfig(
+            mls_order=0, bandwidth_scale=3, reg_bandwidth_scale=3
+        ),
         regularization_type="zero-order",
         log_lambda_reg=np.log(2.5),
     )
@@ -171,7 +173,7 @@ def test_fixed_dense_fit_matches_explicit_system(areas):
 
 
 def test_nodes_only_equilateral_grid_has_equal_physical_areas():
-    # Unit circumradius, side sqrt(3). With the default KDE radius sqrt(3)
+    # Unit circumradius, side sqrt(3). With the fixture KDE radius sqrt(3)
     # only each node's self weight contributes. Integral of phi is pi h²/7.
     nodes = np.array([[1, 0], [-0.5, np.sqrt(0.75)], [-0.5, -np.sqrt(0.75)]])
     with jax.experimental.enable_x64():

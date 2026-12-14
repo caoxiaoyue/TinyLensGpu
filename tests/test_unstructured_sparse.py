@@ -64,7 +64,7 @@ def fit(order, width, dynamic=False, **geometry):
         source_grid_type="unstructured",
         n_nodes=len(ANCHORS),
         unstructured_config=UnstructuredConfig(
-            mls_order=order, max_neighbors=width, chunk_size=13
+            mls_order=order, max_neighbors=width, chunk_size=13, reg_bandwidth_scale=3
         ),
         regularization_type="zero-order",
         log_lambda_reg=np.log(2.5),
@@ -108,7 +108,9 @@ def test_render_and_adjoint_with_psf_halo_and_nonuniform_noise(order):
 
 
 def test_large_grid_and_rays_fit_local_storage_in_forward_and_reverse():
-    config = UnstructuredConfig(max_neighbors=24, max_reg_neighbors=24, chunk_size=128)
+    config = UnstructuredConfig(
+        max_neighbors=24, max_reg_neighbors=24, chunk_size=128, reg_bandwidth_scale=3
+    )
 
     def render(nodes, rays):
         grid = UnstructuredGrid(nodes).with_areas(config)
@@ -257,7 +259,9 @@ def test_bin_crossing_derivative_matches_full_node_differences(order):
 
 def test_kde_capacity_is_independent_of_render_capacity():
     grid = UnstructuredGrid(jnp.asarray(ANCHORS))
-    too_small = UnstructuredConfig(max_reg_neighbors=1)
-    sufficient = UnstructuredConfig(max_neighbors=1, max_reg_neighbors=24)
+    too_small = UnstructuredConfig(max_reg_neighbors=1, reg_bandwidth_scale=3)
+    sufficient = UnstructuredConfig(
+        max_neighbors=1, max_reg_neighbors=24, reg_bandwidth_scale=3
+    )
     assert not grid.with_areas(too_small).valid
     assert grid.with_areas(sufficient).valid

@@ -1,4 +1,4 @@
-"""Pixel-unit and source-scale normalized finite differences on rectilinear source grids."""
+"""Pixel-unit and source-scale normalized source regularization."""
 
 from typing import NamedTuple
 
@@ -8,6 +8,15 @@ import jax.numpy as jnp
 from ._derivative_weighting import derivative_strengths
 from ._reg_stencils import difference_rows_2d, precision_block
 from .regularization import VALID_REGULARIZATION_TYPES, map_source_blocks
+
+
+def area_precision_diagonal(areas):
+    """Unit-strength zeroth-order precision for positive physical node areas.
+
+    The diagonal acts by elementwise multiplication. Its sum is one so
+    constant brightness has the same energy at every sampling density.
+    """
+    return areas / jnp.sum(areas)
 
 
 def validate_source_prior(regularization_geometry, adaptive_reg_weighting):
