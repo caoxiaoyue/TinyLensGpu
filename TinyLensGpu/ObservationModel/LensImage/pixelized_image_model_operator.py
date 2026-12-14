@@ -20,9 +20,6 @@ import numpy as np
 from jax import Array
 
 from TinyLensGpu.utils.inversion.spatial_blocks import prior_blocks, spatial_blocks
-from TinyLensGpu.utils.inversion.graph_energy import graph_precision
-from TinyLensGpu.utils.inversion.metric_energy import PrecisionBands
-from TinyLensGpu.utils.inversion.mls_energy import mls_precision
 from TinyLensGpu.utils.lensing.unstructured import UnstructuredGrid
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFGrid
 from TinyLensGpu.ForwardSimulation.LensImage.config import SimulatorConfig
@@ -75,6 +72,7 @@ from ._source_slq import (
 from ._slq_exact_small import EXACT_SMALL_GRID_MAX_N
 from ._slq_logdet import ProbingSLQLogdet
 from ._pixelized_regularization import (
+    scattered_prior,
     source_grid_valid,
     unit_source_prior,
     is_concrete_finite_bbox,
@@ -509,6 +507,8 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.unmask = ~jnp.asarray(sim_config.mask, dtype=bool)
         self.data_1d = self.image_data[self.unmask]
         self.noise_1d = self.noise_map[self.unmask]
+        if not jnp.all(jnp.isfinite(self.noise_1d)):
+            raise ValueError("noise_map must be finite at fitted pixels")
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
 
         (
@@ -523,11 +523,25 @@ class PixelizedImageProbModelOperator(ck.Module):
             adapt_image, self.image_data, self.noise_map, self.sim_obj,
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
         )
+        for name, budget in (
+            ("pnpg_max_iter", pnpg_max_iter),
+            ("pnpg_power_iter", pnpg_power_iter),
+            ("schur_apg_max_iter", schur_apg_max_iter),
+        ):
+            if isinstance(budget, bool) or not isinstance(budget, Integral) or budget < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        for name, tolerance in (
+            ("pnpg_rtol", pnpg_rtol),
+            ("pnpg_comp_rel_tol", pnpg_comp_rel_tol),
+            ("schur_apg_rtol", schur_apg_rtol),
+            ("schur_apg_comp_rel_tol", schur_apg_comp_rel_tol),
+            ("schur_apg_diag_gap_tol", schur_apg_diag_gap_tol),
+        ):
+            if not np.isfinite(tolerance) or tolerance < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
         self.pnpg_max_iter = int(pnpg_max_iter)
         self.pnpg_rtol = float(pnpg_rtol)
         self.pnpg_power_iter = int(pnpg_power_iter)
-        if not np.isfinite(pnpg_comp_rel_tol) or pnpg_comp_rel_tol < 0.0:
-            raise ValueError("pnpg_comp_rel_tol must be finite and non-negative")
         self.pnpg_comp_rel_tol = float(pnpg_comp_rel_tol)
         if self._unstructured:
             if slq_probing_stride is not None:
@@ -622,11 +636,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         if schur_apg_polish is not None and not isinstance(schur_apg_polish, bool):
             raise ValueError("schur_apg_polish must be None or a bool")
         self.schur_apg_polish = schur_apg_polish
-        if not np.isfinite(schur_apg_comp_rel_tol) or schur_apg_comp_rel_tol < 0.0:
-            raise ValueError("schur_apg_comp_rel_tol must be finite and non-negative")
         self.schur_apg_comp_rel_tol = float(schur_apg_comp_rel_tol)
-        if not np.isfinite(schur_apg_diag_gap_tol) or schur_apg_diag_gap_tol < 0.0:
-            raise ValueError("schur_apg_diag_gap_tol must be finite and non-negative")
         self.schur_apg_diag_gap_tol = float(schur_apg_diag_gap_tol)
 
         self._gmg_hierarchy = (
@@ -965,17 +975,13 @@ class PixelizedImageProbModelOperator(ck.Module):
             grid = bbox.grid
             scale = self._get_reg_scale(op_data, bbox)
             inv_scale, _ = safe_inv_scale(scale)
-            if self.source_model.regularization_type == "zero-order":
-                prior = PrecisionBands(grid.areas / grid.areas.sum(), (), ())
-            else:
-                config = self.source_model.unstructured_config
-                build = {"graph": graph_precision, "mls": mls_precision}
-                derivative = self.source_model.adaptive_reg_weighting == "derivative"
-                prior = build[config.first_order_method](
-                    grid, config, scale=scale if derivative else None,
-                )
-                if derivative and scale is not None:
-                    prior = ScaledScatteredPrecision(prior, inv_scale)
+            derivative = (
+                self.source_model.regularization_type == "first-order"
+                and self.source_model.adaptive_reg_weighting == "derivative"
+            )
+            prior = scattered_prior(self.source_model, grid, scale if derivative else None)
+            if derivative and scale is not None:
+                prior = ScaledScatteredPrecision(prior, inv_scale)
             reg_data = RegData(scale, inv_scale, prior)
         else:
             scale = self._get_reg_scale(op_data, bbox)
@@ -1567,6 +1573,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             b,
             preconditioner,
             x0=warm_start,
+            report_gradient_valid=self._unstructured,
             max_iter=self.pnpg_max_iter,
             rtol=self.pnpg_rtol,
             power_iter=self.pnpg_power_iter,

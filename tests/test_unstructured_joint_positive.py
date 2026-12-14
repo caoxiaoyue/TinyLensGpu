@@ -26,7 +26,8 @@ def scene(order, joint):
 
 def positive(solver, **options):
     if solver == "pnpg":
-        options.update(backend=PixelizedImageProbModelOperator, pnpg_rtol=1e-9)
+        options.update(backend=PixelizedImageProbModelOperator)
+        options.setdefault("pnpg_rtol", 1e-9)
     return fit(solver_type=solver, dynamic=True, **options)
 
 
@@ -180,3 +181,21 @@ def test_pnpg_adjoint_failure_preserves_solution():
         flux, gradient = jax.jit(jax.value_and_grad(lens_flux))(model.get_values())
         assert flux > 0
         assert np.isnan(gradient).all()
+
+
+@pytest.mark.parametrize(
+    "name,bad",
+    [
+        ("pnpg_rtol", np.nan),
+        ("pnpg_rtol", np.inf),
+        ("pnpg_rtol", -1),
+        ("pnpg_power_iter", -1),
+        ("pnpg_power_iter", 2.5),
+        ("pnpg_max_iter", -1),
+        ("pnpg_max_iter", 1.5),
+        ("pnpg_max_iter", True),
+    ],
+)
+def test_pnpg_rejects_invalid_controls(name, bad):
+    with pytest.raises(ValueError, match=name):
+        positive("pnpg", **{name: bad})

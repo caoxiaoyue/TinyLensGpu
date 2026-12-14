@@ -19,7 +19,7 @@ from TinyLensGpu.utils.lensing.unstructured import (
     UnstructuredConfig,
     UnstructuredGrid,
 )
-from TinyLensGpu.utils.pnpg_solver import PNPGInfo
+from TinyLensGpu.utils.pnpg_solver import PNPGInfo, ScatteredPNPGInfo
 from TinyLensGpu.utils.schur_apg_solver import SchurAPGInfo
 from ._dense_nnls import DenseNNLSInfo
 
@@ -71,7 +71,7 @@ class InversionResult(NamedTuple):
     source_pixels: Array
     lens_amplitudes: Array | None
     source_bbox: tuple[Array, Array, Array, Array]
-    solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | DenseNNLSInfo | None
+    solver_info: PCGInfo | PNPGInfo | ScatteredPNPGInfo | SchurAPGInfo | DenseNNLSInfo | None
 
     @classmethod
     def from_unstructured(
@@ -81,7 +81,7 @@ class InversionResult(NamedTuple):
         source_pixels: Array,
         lens_amplitudes: Array | None,
         source_grid: UnstructuredGrid,
-        solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | DenseNNLSInfo | None,
+        solver_info: PCGInfo | PNPGInfo | ScatteredPNPGInfo | SchurAPGInfo | DenseNNLSInfo | None,
         *,
         config: UnstructuredConfig = UnstructuredConfig(),
     ) -> InversionResult:
@@ -98,6 +98,19 @@ class InversionResult(NamedTuple):
             UnstructuredBounds.from_grid(source_grid, config),
             solver_info,
         )
+
+    @property
+    def reconstruction_valid(self):
+        """Check one solve independently of evidence and gradient status."""
+        valid = jnp.all(jnp.isfinite(self.source_pixels))
+        if self.solver_info is not None:
+            valid &= self.solver_info.converged
+        for field in (self.model_image, self.lens_amplitudes):
+            if field is not None:
+                valid &= jnp.all(jnp.isfinite(field))
+        if isinstance(self.source_bbox, UnstructuredBounds):
+            valid &= self.source_bbox.grid.valid
+        return valid
 
     def evaluate_source(self, x, y):
         """Return (brightness, valid) at broadcast physical coordinates.
@@ -118,7 +131,7 @@ class InversionResult(NamedTuple):
             values = jnp.sum(
                 weights * jnp.asarray(self.source_pixels)[indices], axis=-1
             )
-        valid = valid & jnp.isfinite(values)
+        valid = valid & self.reconstruction_valid & jnp.isfinite(values)
         return jnp.where(valid, values, jnp.nan).reshape(x.shape), valid.reshape(
             x.shape
         )

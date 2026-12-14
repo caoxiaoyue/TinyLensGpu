@@ -43,8 +43,11 @@ export OPENBLAS_NUM_THREADS=1 JAX_PLATFORMS=cuda
 cd benchmarks
 p=../.scratch/unstructured-source-pixelization/experiments
 python -u source_recovery_summary.py "$p/source_recovery.csv" "$p/source_recovery_runtime.csv" --replay
+ruff check source_recovery*.py
+cd ../tests
 pytest -q test_source_recovery.py --tb=short
-ruff check source_recovery*.py test_source_recovery.py
+cd ..
+ruff check tests/test_source_recovery.py
 ```
 
 Final `git merge --no-edit integration/unstructured-source-pixelization`

@@ -24,6 +24,7 @@ def fit(
     frozen=False,
     width=32,
     data=DATA,
+    noise=0.2 + DATA / 10,
     method=None,
     areas=None,
     reg_width=32,
@@ -55,7 +56,7 @@ def fit(
     )
     return cls(
         data,
-        0.2 + DATA / 10,
+        noise,
         PSF,
         0.4,
         PhysicalModel(lens_mass=[mass], source_light=[source]),
@@ -353,3 +354,34 @@ def test_dense_reports_prior_overflow_even_when_kde_areas_are_invalid(width, kin
     ):
         assert not stats["valid"] and stats["uncovered_rays"] == 0
         assert stats[f"reg_{kind}_overflow"]
+
+
+def test_failed_pcg_cannot_publish_zero_placeholders(tmp_path):
+    from TinyLensGpu.ObservationModel.LensImage.inversion_result import (
+        InvalidReconstructionError,
+    )
+    from TinyLensGpu.ObservationModel.LensImage.source_fits import write_source_fits
+
+    model = fit()
+    model.pcg_max_iter = 1
+    result = model.reconstruct(model.get_values())
+    assert not result.solver_info.converged
+    for values, valid in (
+        jax.jit(result.evaluate_source)(0.0, 0.0),
+        result.rasterize_source((3, 3)),
+    ):
+        assert not valid.any()
+        assert np.isnan(values).all()
+    with pytest.raises(InvalidReconstructionError):
+        write_source_fits(tmp_path / "failed.fits", result, intensity_unit="Jy")
+
+
+@pytest.mark.parametrize(
+    "cls", [PixelizedImageProbModel, PixelizedImageProbModelOperator]
+)
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_nonfinite_fitted_noise_rejected_with_supplied_anchors(cls, bad):
+    noise = np.ones_like(DATA)
+    noise[0, 0] = bad
+    with pytest.raises(ValueError, match="noise_map"):
+        fit(cls, noise=noise)

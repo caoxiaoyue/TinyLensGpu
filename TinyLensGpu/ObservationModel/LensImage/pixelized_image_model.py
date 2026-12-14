@@ -24,9 +24,6 @@ from TinyLensGpu.ForwardSimulation.LensImage.pixelized import (
     validate_lens_light_regularization,
 )
 from TinyLensGpu.PhysicalModel.LensImage.composite import PhysicalModel
-from TinyLensGpu.utils.inversion.graph_energy import graph_precision
-from TinyLensGpu.utils.inversion.metric_energy import area_precision_diagonal
-from TinyLensGpu.utils.inversion.mls_energy import mls_precision
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
 )
@@ -36,6 +33,7 @@ from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnos
 from ._dense_nnls import refine_nnls
 from ._inversion_score import penalize_invalid_evidence
 from ._pixelized_regularization import (
+    scattered_prior,
     source_grid_valid,
     unit_source_prior,
     is_concrete_finite_bbox,
@@ -233,6 +231,8 @@ class PixelizedImageProbModel(ck.Module):
         self.unmask = ~jnp.asarray(sim_config.mask, dtype=bool)
         self.data_1d = self.image_data[self.unmask]
         self.noise_1d = self.noise_map[self.unmask]
+        if not jnp.all(jnp.isfinite(self.noise_1d)):
+            raise ValueError("noise_map must be finite at fitted pixels")
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
         self._adapt_brightness = prepare_adapt_image(
             adapt_image, self.image_data, self.noise_map, self.sim_obj,
@@ -655,13 +655,10 @@ class PixelizedImageProbModel(ck.Module):
         )
         source = self.source_model
         if isinstance(getattr(source_bbox, "grid", None), UnstructuredGrid):
-            if source.regularization_type == "first-order":
-                config = source.unstructured_config
-                build_precision = {"mls": mls_precision, "graph": graph_precision}
-                prior = build_precision[config.first_order_method](source_bbox.grid, config, scale=scale)
-                return prior.matrix().astype(dtype)
-            areas = source_bbox.grid.areas.astype(dtype)
-            return jnp.diag(area_precision_diagonal(areas))
+            prior = scattered_prior(source, source_bbox.grid, scale, dtype=dtype)
+            if source.regularization_type == "zero-order":
+                return jnp.diag(prior.diagonal)
+            return prior.matrix().astype(dtype)
         if self.reg_builder is not None:
             return self.reg_builder.matrix(scale=scale, dtype=dtype)
         prior = unit_source_prior(source, source_bbox, scale)

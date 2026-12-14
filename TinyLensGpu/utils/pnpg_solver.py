@@ -22,8 +22,6 @@ class PNPGInfo(NamedTuple):
 
     ``n_iter`` is the fixed iteration budget executed, not an early-stop count.
     Raw solves leave ``kkt_violation`` and ``min_active_residual`` as NaN.
-    ``gradient_valid`` reports the implicit wrapper's forward checks only.
-    The adjoint must also converge for each requested cotangent.
     """
 
     n_iter: Array
@@ -33,7 +31,19 @@ class PNPGInfo(NamedTuple):
     step_size: Array
     kkt_violation: Array
     min_active_residual: Array
-    gradient_valid: Array | None = None
+
+
+class ScatteredPNPGInfo(NamedTuple):
+    """Include forward active-set validity. Each adjoint must also converge."""
+
+    n_iter: Array
+    convergence_metric: Array
+    converged: Array
+    failed: Array
+    step_size: Array
+    kkt_violation: Array
+    min_active_residual: Array
+    gradient_valid: Array
 
 
 class _PNPGState(NamedTuple):
@@ -269,8 +279,9 @@ def pnpg_nnls_solve_with_implicit_grad(
     backward_pcg_max_iter: int = 800,
     backward_pcg_rtol: float = 1e-6,
     backward_pcg_atol: float = 1e-12,
+    report_gradient_valid: bool = False,
     **kwargs,
-) -> tuple[Array, PNPGInfo]:
+) -> tuple[Array, PNPGInfo | ScatteredPNPGInfo]:
     """PNPG with a first-order, fixed-active-set implicit reverse derivative.
 
     Forward iterates match :func:`pnpg_nnls_solve`, even on failure. Gradients
@@ -320,8 +331,10 @@ def pnpg_nnls_solve_with_implicit_grad(
             & jnp.all(jnp.isfinite(x))
         )
         info = info._replace(
-            kkt_violation=violation, min_active_residual=min_active, gradient_valid=valid,
+            kkt_violation=violation, min_active_residual=min_active,
         )
+        if report_gradient_valid:
+            info = ScatteredPNPGInfo(*info, valid)
         return (x, info), (op, x, precond, free.astype(x.dtype), valid)
 
     @jax.custom_vjp
@@ -362,4 +375,4 @@ def pnpg_nnls_solve_with_implicit_grad(
     return solve(operator, b, x0, preconditioner)
 
 
-__all__ = ["pnpg_nnls_solve", "pnpg_nnls_solve_with_implicit_grad", "PNPGInfo"]
+__all__ = ["pnpg_nnls_solve", "pnpg_nnls_solve_with_implicit_grad", "PNPGInfo", "ScatteredPNPGInfo"]

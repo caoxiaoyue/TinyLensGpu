@@ -13,18 +13,20 @@ from TinyLensGpu.utils.lensing import UnstructuredConfig, UnstructuredGrid
 ANCHORS = np.array([[0.75, 0], [0, 1.1], [-0.25, 0], [-0.8, -0.6], [0.4, -0.9]])
 
 
-def fit(*, dynamic=True, mls_order=0, **geometry):
+def fit(
+    *, cls=PixelizedImageProbModel, count=ANCHORS.shape[0], dynamic=True, mls_order=0, **geometry
+):
     mass = SIS(0.5, 0.0, 0.0)
     if dynamic:
         mass.theta_E.to_dynamic()
     source = PixelizedSourceModel(
         source_grid_type="unstructured",
-        n_nodes=len(ANCHORS),
+        n_nodes=count,
         unstructured_config=UnstructuredConfig(mls_order=mls_order),
         regularization_type="zero-order",
         log_lambda_reg=np.log(2.5),
     )
-    return PixelizedImageProbModel(
+    return cls(
         np.arange(16).reshape(4, 4) / 10,
         np.full((4, 4), 0.2),
         np.ones((1, 1)),
@@ -136,3 +138,24 @@ def test_design_matrix_geometry_replays_the_same_projected_source():
         )
         with pytest.raises(ValueError, match="image_plane_anchors"):
             simulator.design_matrix(source_bbox=(-1, 1, -1, 1))
+
+
+@pytest.mark.parametrize("operator", [False, True])
+def test_single_node_requires_fixed_grid_with_explicit_area(operator):
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
+    )
+
+    cls = PixelizedImageProbModelOperator if operator else PixelizedImageProbModel
+    for geometry in (
+        {},
+        {"image_plane_anchors": ANCHORS[:1]},
+        {"fixed_source_grid": UnstructuredGrid(ANCHORS[:1])},
+    ):
+        with pytest.raises(ValueError, match="n_nodes"):
+            fit(cls=cls, count=1, **geometry)
+    fixed = UnstructuredGrid(np.zeros((1, 2)), np.ones(1))
+    model = fit(cls=cls, count=1, fixed_source_grid=fixed)
+    result = model.evaluate(model.get_values())
+    assert result.reconstruction_valid
+    assert result.evaluate_source(0.0, 0.0)[1]

@@ -508,9 +508,7 @@ class PixelizedLensOperator:
     def _get_beta_sub_and_seed(self):
         x, y = self._render_coords
         beta_x_sub, beta_y_sub = self.phys_model.deflection(x=x, y=y)
-        beta_x_seed, beta_y_seed = self.phys_model.deflection(
-            x=self.image_x_seed, y=self.image_y_seed
-        )
+        beta_x_seed, beta_y_seed = self.ray_trace_seed()
         return beta_x_sub, beta_y_sub, beta_x_seed, beta_y_seed
 
     def _infer_and_fix_bbox(self, beta_x_seed, beta_y_seed):
@@ -527,10 +525,9 @@ class PixelizedLensOperator:
         Returns ``(beta_x_seed, beta_y_seed)`` for all active pixels in the
         source seed mask.
         """
-        anchors = self.grid_builder.anchors
-        if anchors is not None:
-            return self.phys_model.deflection(x=anchors[:, 0], y=anchors[:, 1])
-        return self.phys_model.deflection(x=self.image_x_seed, y=self.image_y_seed)
+        return self.grid_builder.trace_seed(
+            self.phys_model.deflection, self.image_x_seed, self.image_y_seed
+        )
 
     # ------------------------------------------------------------------
     # Precompute lens-operator data (called ONCE per bbox)
@@ -538,11 +535,9 @@ class PixelizedLensOperator:
 
     def grid_diagnostics(self, bbox):
         """Check pre-PSF coverage and capacity on required render rays."""
-        mapping = self.grid_builder(bbox, self.ray_trace_seed)
-        x, y = self._render_coords
-        beta = self.phys_model.deflection(x=x, y=y)
         return self.grid_builder.diagnostics(
-            mapping, beta, self._render_support_sub, self.source_model.regularization_type,
+            bbox, self.ray_trace_seed, self.phys_model.deflection,
+            self._render_coords, self._render_support_sub,
         )
 
     def precompute_operator_data(

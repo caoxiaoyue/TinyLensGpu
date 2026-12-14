@@ -1292,6 +1292,26 @@ def test_operator_pnpg_solver_controls_are_configurable():
     assert model.pnpg_max_iter == 17
     assert model.pnpg_rtol == 2.0e-5
     assert model.pnpg_power_iter == 5
+    info = model.evaluate().solver_info
+    iterations, _, _, _, _, _, _ = info
+    assert iterations == 17
+
+
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("pnpg_comp_rel_tol", np.inf),
+        ("schur_apg_rtol", np.nan),
+        ("schur_apg_max_iter", 1.5),
+        ("schur_apg_max_iter", -1),
+    ],
+)
+def test_operator_rejects_invalid_constrained_controls(option, value):
+    mock, noise, phys, config = _make_test_data(psf=_delta_psf())
+    with pytest.raises(ValueError, match=option):
+        PixelizedImageProbModelOperator(
+            mock, noise, _delta_psf(), 0.08, phys, mask=config.mask, **{option: value}
+        )
 
 
 @pytest.mark.unit

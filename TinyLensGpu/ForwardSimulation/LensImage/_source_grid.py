@@ -16,10 +16,15 @@ class SourceGridBuilder:
     """Reuse a reference map or prepare seeds to trace at the current mass."""
 
     def __init__(self, source, sim_config):
+        self.regularization_type = source.regularization_type
         self.anchors = None
         self.fixed = None
         grid = sim_config.fixed_source_grid
         self.config = getattr(source, "unstructured_config", None)
+        if self.config is not None and source.n_nodes == 1 and (
+            not isinstance(grid, UnstructuredGrid) or grid.areas is None
+        ):
+            raise ValueError("n_nodes=1 requires a fixed_source_grid with an explicit area")
         if sim_config.image_plane_anchors is not None:
             if self.config is None:
                 raise ValueError("image_plane_anchors require an unstructured source")
@@ -126,10 +131,19 @@ class SourceGridBuilder:
         if not np.allclose(axis, expected, atol=tolerance, rtol=0):
             raise ValueError("fixed_source_grid axes must match their coordinate maps")
 
-    def diagnostics(self, mapping, beta, required, regularization_type):
+    def trace_seed(self, deflection, x, y):
+        """Explicit and automatic anchors supersede the square-grid seed pixels."""
+        if self.anchors is not None:
+            x, y = self.anchors[:, 0], self.anchors[:, 1]
+        return deflection(x=x, y=y)
+
+    def diagnostics(self, bbox, trace_seed, deflection, render_coords, required):
         """Report ray and prior capacity separately, even when KDE failed."""
+        mapping = self(bbox, trace_seed)
+        x, y = render_coords
+        beta = deflection(x=x, y=y)
         stats = mapping.diagnostics(*beta, required=required)
-        if regularization_type == "first-order" or self.fixed is None:
+        if self.regularization_type == "first-order" or self.fixed is None:
             reg = mapping.grid.regularization_diagnostics(mapping.config)
             stats.update(reg)
             stats["valid"] &= ~(reg["reg_candidate_overflow"] | reg["reg_active_overflow"])

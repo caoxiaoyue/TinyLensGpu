@@ -8,7 +8,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from TinyLensGpu.utils.lensing.mapping import UniformSourceGrid
-from TinyLensGpu.utils.inversion.metric_energy import SourceRegularization
+from TinyLensGpu.utils.inversion.graph_energy import graph_precision
+from TinyLensGpu.utils.inversion.metric_energy import (
+    PrecisionBands, SourceRegularization, area_precision_diagonal,
+)
+from TinyLensGpu.utils.inversion.mls_energy import mls_precision
 from TinyLensGpu.utils.inversion.regularization import _source_template_scale_from_normalized
 
 
@@ -21,6 +25,16 @@ HERMITE_COVERAGE_OFFSET = 1e-4
 def source_grid_valid(bbox):
     grid = getattr(bbox, "grid", None)
     return True if grid is None else grid.valid
+
+
+def scattered_prior(source, grid, scale, *, dtype=None):
+    """Physical unit precision before any solver coordinate transform."""
+    if source.regularization_type == "zero-order":
+        areas = grid.areas if dtype is None else grid.areas.astype(dtype)
+        return PrecisionBands(area_precision_diagonal(areas), (), ())
+    config = source.unstructured_config
+    build = {"mls": mls_precision, "graph": graph_precision}[config.first_order_method]
+    return build(grid, config, scale=scale)
 
 
 def unit_source_prior(source, bbox, scale):

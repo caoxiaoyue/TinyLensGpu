@@ -7,7 +7,7 @@ from astropy.io import fits
 
 from TinyLensGpu.utils.lensing.unstructured import UnstructuredConfig, UnstructuredGrid
 
-from .inversion_result import InversionResult
+from .inversion_result import InvalidReconstructionError, InversionResult
 
 
 def _column(name, values, unit):
@@ -40,6 +40,8 @@ def write_source_fits(
     grid = result.source_grid
     if not isinstance(grid, UnstructuredGrid) or grid.nodes.ndim != 2:
         raise ValueError("Expected one unstructured source reconstruction")
+    if not result.reconstruction_valid:
+        raise InvalidReconstructionError("Cannot export a failed source reconstruction")
     if not intensity_unit.strip():
         raise ValueError("Specify an intensity unit")
     x, y = np.asarray(grid.nodes).T

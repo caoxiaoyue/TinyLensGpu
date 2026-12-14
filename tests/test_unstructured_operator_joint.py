@@ -133,7 +133,9 @@ def test_joint_likelihood_differences_and_gradients(prior):
 
 
 @pytest.mark.parametrize("zero_rhs", [False, True])
-def test_joint_pcg_failure_distinguishes_primary_and_schur_solves(zero_rhs):
+def test_joint_pcg_failure_distinguishes_primary_and_schur_solves(zero_rhs, tmp_path):
+    from TinyLensGpu.ObservationModel import read_source_fits, write_source_fits
+
     with jax.experimental.enable_x64():
         model = fit(
             backend=PixelizedImageProbModelOperator,
@@ -145,6 +147,12 @@ def test_joint_pcg_failure_distinguishes_primary_and_schur_solves(zero_rhs):
         result, diag = model.evaluate_with_diagnostics(theta)
         assert diag.valid == zero_rhs
         assert bool(result.solver_info.converged) == zero_rhs
+        assert bool(result.evaluate_source(0.0, 0.0)[1]) == zero_rhs
+        if zero_rhs:
+            path = tmp_path / "evidence-only.fits"
+            write_source_fits(path, result, intensity_unit="Jy")
+            value, supported = read_source_fits(path).evaluate_source(0.0, 0.0)
+            assert supported and value == 0
         assert not diag.evidence_valid and diag.gradient_valid is False
         reason = "auxiliary" if zero_rhs else "primary"
         assert reason in diag.evidence_invalid_reason

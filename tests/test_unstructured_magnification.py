@@ -46,11 +46,13 @@ def test_uniform_anchors_ignore_noise_reference_and_render_sampling():
 
 def test_centroid_between_disconnected_pixels_stays_on_eligible_area():
     seed_mask = np.ones((8, 8), dtype=bool)
-    seed_mask[1, [1, 6]] = False
-    model = fit(count=1, source_seed_mask=seed_mask)
-    x, y = model.sim_obj.ray_trace_seed()
-    assert -0.3 < y.item() < -0.2
-    assert 0.2 < abs(x.item()) < 0.3
+    # With two anchors, one centroid must represent disconnected pixels.
+    seed_mask[1, [1, 3, 6]] = False
+    model = fit(count=2, source_seed_mask=seed_mask)
+    x, y = np.asarray(model.sim_obj.ray_trace_seed())
+    row, col = np.floor(np.array([y, x]) / 0.1 + 4).astype(int)
+    assert not seed_mask[row, col].any()
+    assert len(np.unique(col)) == 2
 
 
 @pytest.mark.parametrize(

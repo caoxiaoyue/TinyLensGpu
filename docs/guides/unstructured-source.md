@@ -57,7 +57,9 @@ values, valid = result.rasterize_source((80, 80), extent=(-1, 1, -1, 1))
 * Existing uniform and MixCDF constructors keep `n` per side. To compare
   at equal dimension, replace `n=k` with `n_nodes=k**2`, set
   `source_grid_type="unstructured"` and supply an immutable
-  `unstructured_config`. Any positive integer count is accepted.
+  `unstructured_config`. KDE area estimation needs at least two
+  nodes with nonzero spatial extent. For `n_nodes=1`, pass a fixed
+  `UnstructuredGrid` with an explicit positive finite area.
   Remove square interpolation, MixCDF settings, bounding-box controls
   and square-grid preconditioners. Rebuild after changing static inputs.
 * Use metric energy. Set `regularization_type="zero-order"` for the
@@ -79,6 +81,9 @@ values, valid = result.rasterize_source((80, 80), extent=(-1, 1, -1, 1))
   The bounding box describes extent. Use `evaluate_source(x, y)` or
   `rasterize_source` on all three grid families. Both return brightness
   and validity, with NaN outside coverage. Raster row zero is at the bottom.
+  A failed solve invalidates all queries and prevents `write_source_fits`
+  from exporting placeholder intensities. An evidence-only failure still
+  permits queries and export when the reconstruction is valid.
 
 ## Placement and support
 
@@ -126,6 +131,8 @@ PSF convolution. Include required PSF halo subrays in coverage checks.
   operator `"pnpg"`. Only `mls_order=0` guarantees nonnegative interpolation.
   Linear MLS admits signed weights. Constrained evidence uses unconstrained
   curvature. Require a stable active set for reverse-mode differentiation.
+  Set finite nonnegative PNPG tolerances and use nonnegative integer
+  iteration budgets. A zero solve budget is useful for testing failure handling.
 * Inspect `initial_grid_diagnostics` when initialized and call
   `grid_diagnostics(theta)` across the intended mass prior. Candidate and
   active overflow require larger `max_neighbors` for interpolation or

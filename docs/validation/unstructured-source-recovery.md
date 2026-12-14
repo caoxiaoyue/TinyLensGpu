@@ -212,6 +212,9 @@ cd benchmarks
 python -u source_recovery.py > "$out/source_recovery.csv"
 python -u source_recovery.py --runtime > "$out/source_recovery_runtime.csv"
 python -u source_recovery_summary.py "$out/source_recovery.csv" "$out/source_recovery_runtime.csv" --replay
+ruff check source_recovery*.py
+cd ../tests
 pytest -q test_source_recovery.py --tb=short
-ruff check source_recovery*.py test_source_recovery.py
+cd ..
+ruff check tests/test_source_recovery.py
 ```

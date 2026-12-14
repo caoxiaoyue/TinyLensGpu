@@ -197,13 +197,9 @@ class PixelizedLensSimulator:
         These are the same coordinates used internally by
         :meth:`design_matrix` for bounding-box inference.
         """
-        anchors = self.grid_builder.anchors
-        if anchors is not None:
-            return self.phys_model.deflection(x=anchors[:, 0], y=anchors[:, 1])
-        beta_x_seed, beta_y_seed = self.phys_model.deflection(
-            x=self.image_x_seed, y=self.image_y_seed
+        return self.grid_builder.trace_seed(
+            self.phys_model.deflection, self.image_x_seed, self.image_y_seed
         )
-        return beta_x_seed, beta_y_seed
 
     def infer_source_bbox(
         self,
@@ -350,12 +346,9 @@ class PixelizedLensSimulator:
 
     def grid_diagnostics(self, source_bbox):
         """Check all required subrays, including the pre-convolution halo."""
-        grid = self.grid_builder(source_bbox, self.ray_trace_seed)
-        x, y = self._render_coords
-        beta = self.phys_model.deflection(x=x, y=y)
         return self.grid_builder.diagnostics(
-            grid, beta, self._render_support_sub_mask(self._psf_response),
-            self.source_model.regularization_type,
+            source_bbox, self.ray_trace_seed, self.phys_model.deflection,
+            self._render_coords, self._render_support_sub_mask(self._psf_response),
         )
 
     def source_stencil(self, source_bbox=None, *, _response=None) -> tuple[Array, Array, tuple]:
