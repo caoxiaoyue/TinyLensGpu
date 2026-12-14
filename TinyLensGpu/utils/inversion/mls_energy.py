@@ -34,7 +34,7 @@ class MLSPrecision(NamedTuple):
 
 
 @jax.default_matmul_precision("highest")
-def mls_precision(grid, config):
+def mls_precision(grid, config, *, scale=None):
     """Fit dimensionless slopes and convert to physical derivatives."""
     radius = grid.regularization_radius(config)
 
@@ -50,6 +50,13 @@ def mls_precision(grid, config):
         slopes = jnp.linalg.solve(covariance + ridge, rhs).swapaxes(1, 2)
         # Remove constant leakage amplified by the ridge solve near collinearity.
         slopes -= weights[..., None] * slopes.sum(axis=1, keepdims=True)
+        if scale is not None:
+            # Both components share one rotation-invariant geometric mean.
+            # Squared column norms let departing nodes lose influence smoothly.
+            influence = jnp.sum(slopes**2, axis=-1)
+            norm = influence.sum(axis=1)
+            log_scale = (influence * jnp.log(scale[indices])).sum(axis=1)
+            slopes *= jnp.exp(log_scale / jnp.where(norm > 0, norm, 1))[:, None, None]
         return indices, slopes / radius
 
     (indices, gradients), overflow = _local_queries(
@@ -57,4 +64,6 @@ def mls_precision(grid, config):
     )
     measure = jnp.where(overflow, jnp.nan, jnp.sqrt(grid.areas))
     damping = config.first_order_damping * area_precision_diagonal(grid.areas)
+    if scale is not None:
+        damping *= scale**2
     return MLSPrecision(indices, gradients * measure[:, None, None], damping)

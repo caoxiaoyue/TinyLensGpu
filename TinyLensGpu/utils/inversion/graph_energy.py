@@ -36,7 +36,7 @@ class GraphPrecision(NamedTuple):
         return jnp.diag(adjacency.sum(axis=1) + self.anchor) - adjacency
 
 
-def graph_precision(grid, config):
+def graph_precision(grid, config, *, scale=None):
     """Integrate squared directional differences over a Wendland disk.
 
     Each row averages with neighbor area times kernel weight. Dividing
@@ -61,6 +61,10 @@ def graph_precision(grid, config):
     # weight from the degree can erase weak anchors in single precision.
     weights = jnp.where(indices == jnp.arange(len(nodes))[:, None], 0, weights)
     anchor = config.first_order_damping * area_precision_diagonal(areas)
+    if scale is not None:
+        # The node strengths are scale², so their geometric mean is d_i d_j.
+        weights *= scale[:, None] * scale[indices]
+        anchor *= scale**2
     return GraphPrecision(
         indices, jnp.where(overflow[:, None], jnp.nan, weights), anchor
     )
