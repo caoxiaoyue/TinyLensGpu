@@ -208,7 +208,6 @@ def test_invalid_fixed_geometry_rejected(grid):
     "options",
     [
         {"fixed_source_bbox": (-1, 1, -1, 1)},
-        {"solver_type": "nnls"},
         {"source_bbox_padding": 0.1},
         {"source_bbox_outlier_frac": 0.1},
     ],

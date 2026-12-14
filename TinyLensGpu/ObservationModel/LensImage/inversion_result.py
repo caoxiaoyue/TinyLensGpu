@@ -6,27 +6,62 @@ from dataclasses import dataclass
 from math import isqrt
 from typing import NamedTuple
 
+import jax
+import jax.numpy as jnp
 from jax import Array
 
 from TinyLensGpu.utils.cg_solver import PCGInfo
 from TinyLensGpu.utils.lensing.mapping import UniformSourceGrid
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFBounds, MixtureCDFGrid
-from TinyLensGpu.utils.lensing.unstructured import UnstructuredBounds, UnstructuredGrid
+from TinyLensGpu.utils.lensing.unstructured import (
+    FixedWendlandMapping,
+    UnstructuredBounds,
+    UnstructuredConfig,
+    UnstructuredGrid,
+)
 from TinyLensGpu.utils.pnpg_solver import PNPGInfo
 from TinyLensGpu.utils.schur_apg_solver import SchurAPGInfo
+from ._dense_nnls import DenseNNLSInfo
 
 
 class InvalidReconstructionError(RuntimeError):
     """A consumer rejected an unconverged or nonfinite reconstruction."""
 
 
+@jax.tree_util.register_pytree_node_class
+class _HermiteBounds(tuple):
+    """Uniform cubic support, preserving legacy four-value unpacking."""
+
+    interpolation = "cubic_hermite"
+
+    def tree_flatten(self):
+        return tuple(self), None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(children)
+
+
+def result_bounds(bbox, source_model):
+    """Retain static interpolation metadata through JIT and reconstruction."""
+    interpolation = getattr(source_model, "interpolation", "bilinear")
+    if isinstance(bbox, UnstructuredBounds):
+        return UnstructuredBounds(
+            tuple(bbox), bbox.grid, source_model.unstructured_config
+        )
+    if isinstance(bbox, MixtureCDFBounds):
+        return MixtureCDFBounds(bbox.grid, interpolation)
+    if interpolation == "cubic_hermite":
+        return _HermiteBounds(bbox)
+    return bbox
+
+
 class InversionResult(NamedTuple):
     """One inversion's evidence and reconstruction on the returned source grid.
 
-    ``solver_info`` contains PCG/PNPG diagnostics for the operator backend;
-    it is ``None`` for the dense backend, whose current solvers expose no
-    convergence status. Operator solve failures zero the reconstruction;
-    dense reconstruction retains its existing numerical-failure behavior.
+    ``solver_info`` reports convergence for operator and dense unstructured
+    NNLS fits. Other dense fits return None. Operator failures zero the reconstruction.
+    Dense reconstruction retains its existing numerical-failure behavior.
     ``log_evidence`` is ``None`` when only reconstruction was requested.
     """
 
@@ -35,7 +70,7 @@ class InversionResult(NamedTuple):
     source_pixels: Array
     lens_amplitudes: Array | None
     source_bbox: tuple[Array, Array, Array, Array]
-    solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None
+    solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | DenseNNLSInfo | None
 
     @classmethod
     def from_unstructured(
@@ -45,7 +80,9 @@ class InversionResult(NamedTuple):
         source_pixels: Array,
         lens_amplitudes: Array | None,
         source_grid: UnstructuredGrid,
-        solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | None,
+        solver_info: PCGInfo | PNPGInfo | SchurAPGInfo | DenseNNLSInfo | None,
+        *,
+        config: UnstructuredConfig = UnstructuredConfig(),
     ) -> InversionResult:
         """Keep native node ordering and use the bounding box only for extent."""
         nodes = source_grid.nodes
@@ -57,9 +94,65 @@ class InversionResult(NamedTuple):
             model_image,
             source_pixels,
             lens_amplitudes,
-            UnstructuredBounds.from_grid(source_grid),
+            UnstructuredBounds.from_grid(source_grid, config),
             solver_info,
         )
+
+    def evaluate_source(self, x, y):
+        """Return (brightness, valid) at broadcast physical coordinates.
+
+        Unsupported samples are NaN. Use one reconstruction at a time,
+        or vmap over a batch of results.
+        """
+        x, y = jnp.broadcast_arrays(jnp.asarray(x), jnp.asarray(y))
+        mapping = self.source_grid
+        interpolation = getattr(self.source_bbox, "interpolation", "bilinear")
+        if isinstance(mapping, UnstructuredGrid):
+            mapping = FixedWendlandMapping(mapping, self.source_bbox.config)
+            interpolation = "wendland"
+
+        def sample(points):
+            weights, indices, supported = mapping.stencil(
+                *points, interpolation=interpolation
+            )
+            values = jnp.sum(
+                weights * jnp.asarray(self.source_pixels)[indices], axis=-1
+            )
+            return values, supported
+
+        # Bound the full-node reference's temporary storage on large rasters.
+        if (
+            isinstance(mapping, FixedWendlandMapping)
+            and x.size > mapping.config.chunk_size
+        ):
+            size = mapping.config.chunk_size
+
+            def blocks(axis):
+                return jnp.pad(axis.ravel(), (0, -axis.size % size)).reshape(-1, size)
+
+            values, valid = jax.lax.map(sample, (blocks(x), blocks(y)))
+            values, valid = values.ravel()[: x.size], valid.ravel()[: x.size]
+        else:
+            values, valid = sample((x.ravel(), y.ravel()))
+        valid = valid & jnp.isfinite(values)
+        return jnp.where(valid, values, jnp.nan).reshape(x.shape), valid.reshape(
+            x.shape
+        )
+
+    def rasterize_source(self, shape=(256, 256), *, extent=None):
+        """Return (brightness, valid) at physical pixel centers.
+
+        Shape is (rows, columns). Extent gives the outer pixel edges
+        (xmin, xmax, ymin, ymax), defaulting to source_bbox. Row zero
+        is at the bottom, suitable for imshow with origin="lower".
+        """
+        rows, columns = shape
+        if rows <= 0 or columns <= 0:
+            raise ValueError("Raster dimensions must be positive")
+        xmin, xmax, ymin, ymax = self.source_bbox if extent is None else extent
+        x = xmin + (jnp.arange(columns) + 0.5) * ((xmax - xmin) / columns)
+        y = ymin + (jnp.arange(rows) + 0.5) * ((ymax - ymin) / rows)
+        return self.evaluate_source(x, y[:, None])
 
     @property
     def source_grid(self) -> UniformSourceGrid | MixtureCDFGrid | UnstructuredGrid:
@@ -99,7 +192,7 @@ class PositionDiagnostics:
 class InversionDiagnostics:
     """Host-side diagnostics from one pixelized-source inversion.
 
-    ``valid`` is False when the operator solve did not converge or the
+    ``valid`` is False when the solve did not converge or the
     reconstruction contains nonfinite values; ``invalid_reason`` explains it.
     ``chi2`` is the chi-square over active pixels only, while
     ``normalized_residuals`` is the full image in the established plot
@@ -109,6 +202,9 @@ class InversionDiagnostics:
     reconstruction keeps the three statistics ``None`` and explains why in
     ``effective_dof_reason``. Both backends report score validity and
     any evidence failure separately from reconstruction validity.
+    Dense NNLS labels its full Gaussian determinant approximation in
+    ``evidence_approximation``. For unstructured NNLS, ``gradient_valid``
+    requires valid evidence and a stable active set. None means unchecked.
     """
 
     valid: bool
@@ -139,9 +235,13 @@ class InversionDiagnostics:
     lens_light_regularization_energy: float | None = None
     # Host-only fitted point and inputs for replay_source_fit.
     source_record: dict | None = None
+    evidence_approximation: str | None = None
+    gradient_valid: bool | None = None
 
 
 __all__ = [
-    "InvalidReconstructionError", "InversionResult",
-    "InversionDiagnostics", "PositionDiagnostics",
+    "InvalidReconstructionError",
+    "InversionResult",
+    "InversionDiagnostics",
+    "PositionDiagnostics",
 ]
