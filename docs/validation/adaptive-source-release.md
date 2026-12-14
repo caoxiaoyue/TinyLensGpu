@@ -48,17 +48,22 @@ check_import() {
     python -c 'import TinyLensGpu,os,jax; print(TinyLensGpu.__file__,jax.devices()); assert TinyLensGpu.__file__.startswith(os.environ["PYTHONPATH"]+"/") and jax.default_backend()=="gpu"'
 }
 check_import && python -m examples.pix_src_demo.mixcdf
+export CUDA_VISIBLE_DEVICES=0
 (cd tests && check_import && pytest -q --tb=short \
   test_{dynamic_mixcdf,nonuniform_energy,uniform_metric_energy,uniform_source_geometry,uniform_source_prior,derivative_weighting,strength_calibration,pixelized_source_model,pixelized_source_precision,pixelized_replay}.py)
+export CUDA_VISIBLE_DEVICES=1
 (cd tests && check_import && pytest -q --tb=short \
   test_{dense_source_evidence,dense_source_gradients,matrix_free_source,potential_correction_adaptive}.py)
+export CUDA_VISIBLE_DEVICES=2
 (cd tests && check_import && pytest -q --tb=short \
   test_congruence_adaptive_regularization.py::test_historical_pixel_prior_fit \
   test_dynamic_slq.py::test_accelerated_prior_and_budget_error \
   test_local_source_evidence.py::test_overlap_moving_windows \
   test_local_source_evidence.py::test_ragged_block_score)
+export CUDA_VISIBLE_DEVICES=3
 (cd examples/tests && check_import && pytest -q --tb=short \
   test_{mixcdf_example,dense_shared_support,source_record,source_compatibility,pipeline_source_export,pixelized_stage_cache_slq,euclid_adapt_image_stages,pixelized_support,pre_subtracted_adapt_image,sampling_config}.py)
+export CUDA_VISIBLE_DEVICES=2
 (cd benchmarks && check_import && pytest -q --tb=short \
   test_{adaptive_source_resources,pixelized_operator_dispatch}.py)
 ```
@@ -219,3 +224,56 @@ cases, with five plotting deprecation warnings. Both compiled invalid-grid
 cases also passed on RTX 3090 device 0. The full 541-case run predates
 the review fixes. This follow-up did not repeat the full selection or the
 scientific qualification studies.
+
+## Final integration verification
+
+After review, the isolated `50b5898` archive (SHA-256
+`77ad82de0bb9134a23988c7eff7cb267d4a41aec3c3e74c518c51a3e59d07ec8`)
+passed **549 of 550 selected cases**. To reproduce this run, use the
+[isolated checks](#isolated-checks) block with `50b5898` in place of
+`159e282`. Continue from the same archive root in a separate pytest process
+for the additional two examples.
+
+```bash
+export CUDA_VISIBLE_DEVICES=2
+(cd examples/tests && check_import && pytest -q --tb=short test_euclid_mock_no_lens_light.py)
+```
+
+| Selection | Passed | Plotting warnings |
+| --- | ---: | ---: |
+| Prior, geometry and replay | 191/192 | 0 |
+| Dense, operator and potential correction | 181/181 | 0 |
+| Focused historical and operator cases | 7/7 | 0 |
+| Benchmarks | 7/7 | 0 |
+| Main example group | 161/161 | 15 |
+| Separate no-lens-light mock | 2/2 | 5 |
+
+The standalone SIS example returned log evidence 1034.782 and x spacing
+0.01568–0.36435 arcsec. The sole failure was
+`test_transferred_strength_keeps_its_prior_and_fixed_log_value`. Its
+hand-built posterior lacked the source metadata required for strength
+transfer. Revision `a7e3a74` changed only the
+[calibration fixture](../../tests/test_strength_calibration.py) to construct
+the posterior from a matching pixelized likelihood. The assertions and
+production code were unchanged.
+
+From the repository root with the same activated environment, thread
+limits and `check_import` function, reproduce the targeted follow-up in a
+fresh archive.
+
+```bash
+root=$(mktemp -d)
+git archive a7e3a74 | tar -xC "$root"
+cd "$root"
+test ! -e workspace
+export PYTHONPATH="$PWD" XLA_PYTHON_CLIENT_PREALLOCATE=false
+(cd tests && JAX_PLATFORMS=cpu pytest -q --tb=short \
+  test_strength_calibration.py test_stage_posterior.py test_pixelized_replay.py)
+(cd tests && check_import && pytest -v --tb=short \
+  test_strength_calibration.py test_stage_posterior.py test_pixelized_replay.py)
+```
+
+All 27 targeted cases passed on CPU and all 27 passed on RTX 3090,
+including the corrected transfer case. These runs overlap the earlier
+selection. The 550-case selection and scientific qualification sweeps
+were not repeated at `a7e3a74`.

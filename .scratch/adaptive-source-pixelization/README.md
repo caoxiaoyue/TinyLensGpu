@@ -1,6 +1,6 @@
 # Adaptive source pixelization
 
-The [feature spec](spec.md) defines the target model, its compatibility path and the acceptance sequence. See the [runnable example and migration guide](../../docs/guides/adaptive-source.md) and [release verification](../../docs/validation/adaptive-source-release.md). Parent acceptance remains under review. The shared [glossary](../../GLOSSARY.md) distinguishes node placement, dependence on the lens and luminosity weighting.
+The [feature spec](spec.md) defines the target model, its compatibility path and the acceptance sequence. See the [runnable example and migration guide](../../docs/guides/adaptive-source.md) and [release verification](../../docs/validation/adaptive-source-release.md). The [parent spec](spec.md#comments) and all 25 tickets are resolved. The [final integration checks](../../docs/validation/adaptive-source-release.md#final-integration-verification) cover the review fixes and calibration fixture correction. The shared [glossary](../../GLOSSARY.md) distinguishes node placement, dependence on the lens and luminosity weighting.
 
 | Decision | Why it matters |
 | --- | --- |

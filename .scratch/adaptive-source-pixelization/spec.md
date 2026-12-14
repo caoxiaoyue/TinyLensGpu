@@ -1,7 +1,11 @@
 # Adaptive source pixelization and source regularization
 
 **Status:** ready-for-agent
-**State:** open
+**State:** resolved
+
+> **Completion note.** The [acceptance record](#comments) supersedes the
+> planned status in Further Notes. The requirements and historical prototype
+> caveats below remain unchanged.
 
 ## Problem Statement
 
@@ -132,3 +136,17 @@ Report signed slope bias relative to each truth, RMSE, paired resolution drift a
 ## Further Notes
 
 The approved defaults change the scientific model. This record describes planned behavior. Historical prototype results motivate the choices and supply comparison cases only. In particular, the former second-order normalization, boundary treatment and interpolation settings differ from the release target. Requalify the complete configuration before making performance or accuracy claims.
+
+## Comments
+
+Resolved on `integration/adaptive-source-pixelization` through `a7e3a74`.
+All 25 [implementation tickets](issues/) are resolved with 93 checked
+acceptance criteria. The [phase evidence](../../docs/validation/adaptive-source-release.md#evidence-by-phase)
+covers design through qualification, including estimator errors and
+recovery limits. Delivery includes the [example and migration guide](../../docs/guides/adaptive-source.md)
+and [replay instructions](../../docs/guides/pixelized-replay.md).
+
+The [final integration verification](../../docs/validation/adaptive-source-release.md#final-integration-verification)
+records the archive commands and results. At `50b5898`, 549 of 550 selected
+cases passed. After the calibration fixture correction, the failed case
+passed within the 27-case CPU and GPU reruns at `a7e3a74`.
