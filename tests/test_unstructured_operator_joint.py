@@ -170,3 +170,22 @@ def test_joint_invalid_prior_determinant_preserves_both_components():
             values = getattr(result, name)
             assert np.linalg.norm(values) > 0
             np.testing.assert_allclose(values, getattr(reference, name))
+
+
+def test_joint_schur_uses_physical_coordinates_with_luminosity_weighting():
+    with jax.experimental.enable_x64():
+        options = dict(rho=1.2, adapt_image=DATA[::-1])
+        dense = joint_shear_fit("graph", dense=True, **options)
+        model = joint_shear_fit("graph", slq_seed=9, **options)
+        theta = dense.get_values()
+        expected, ref = dense.evaluate_with_diagnostics(theta)
+        actual, diag = model.evaluate_with_diagnostics(theta)
+        assert diag.valid and diag.evidence_valid
+        assert np.ptp(diag.regularization_scale) > 0
+        np.testing.assert_allclose(diag.regularization_scale, ref.regularization_scale)
+        np.testing.assert_allclose(
+            actual.lens_amplitudes, expected.lens_amplitudes, atol=1e-7
+        )
+        np.testing.assert_allclose(
+            actual.log_evidence, expected.log_evidence, atol=1e-6
+        )

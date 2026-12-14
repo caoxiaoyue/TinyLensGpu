@@ -17,7 +17,7 @@ from TinyLensGpu.utils.lensing import UnstructuredConfig
 from .test_unstructured_pcg import DATA, PSF
 
 
-def fit(method, *, dense=False, damping=1e-3, lens_light=None, **kwargs):
+def fit(method, *, dense=False, damping=1e-3, lens_light=None, rho=0.0, **kwargs):
     anchors = (np.indices((3, 4)).reshape(2, -1).T - [1, 1.5]) * 0.55
     anchors += np.random.default_rng(7).normal(size=anchors.shape) * 0.04
     mass = Shear(0.1, 0.05)
@@ -36,6 +36,7 @@ def fit(method, *, dense=False, damping=1e-3, lens_light=None, **kwargs):
         ),
         regularization_type="first-order" if method else "zero-order",
         log_lambda_reg=np.log(25.0),
+        adaptive_reg_rho=rho,
     )
     source.log_lambda_reg.to_dynamic()
     cls = PixelizedImageProbModel if dense else PixelizedImageProbModelOperator

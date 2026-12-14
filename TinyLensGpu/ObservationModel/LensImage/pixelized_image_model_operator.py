@@ -1087,7 +1087,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         cross: Array | None = None,
         lens_block: Array | None = None,
     ) -> tuple[BlockSchurPreconditioner, Array]:
-        """Build a 1-solve SPD Block-Schur preconditioner and ``z``-space cross block."""
+        """Build a 1-solve SPD Block-Schur preconditioner and undamped cross block."""
         if cross is None:
             noise_var = source_data.noise_variance
 
@@ -1102,7 +1102,8 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
             cross = cross_columns.T
             inv_scale = source_data.regularization.inv_scale
-            if inv_scale is not None:
+            # Scattered PCG solves for physical brightness even with luminosity weighting.
+            if inv_scale is not None and not self._unstructured:
                 cross = inv_scale[:, None].astype(cross.dtype) * cross
         if lens_block is None:
             lens_block = self._build_lens_curvature_block(
@@ -1167,7 +1168,7 @@ class PixelizedImageProbModelOperator(ck.Module):
     def _logdet_lens_schur(
         self, source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
     ) -> tuple[Array, Array]:
-        """Compute the joint determinant correction from the ``z``-space cross block."""
+        """Compute the joint determinant correction from the physical coupling in solver coordinates."""
         options = {}
         if self._unstructured:
             options = dict(
@@ -1185,7 +1186,7 @@ class PixelizedImageProbModelOperator(ck.Module):
 
         response, info = jax.vmap(solve_column, in_axes=1, out_axes=(1, 0))(cross)
         data = source_operator.data
-        inv_scale = data.regularization.inv_scale
+        inv_scale = None if self._unstructured else data.regularization.inv_scale
         response_phys = (
             response
             if inv_scale is None
