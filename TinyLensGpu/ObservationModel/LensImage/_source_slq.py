@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 from ._slq_block_factors import (
@@ -51,14 +52,12 @@ def source_slq(operator, diagonal, simulator, *, stride, steps, seed):
     if n <= EXACT_SMALL_GRID_MAX_N:
         # Preserve the tiny-grid exact limit without assembling the design.
         stride, steps = n, n * n
-    probes = jnp.asarray(
-        make_2d_probing_vectors(n, min(stride, n), seed=seed),
-        dtype=bands.diagonal.dtype,
-    )
+    probes = make_2d_probing_vectors(n, min(stride, n), seed=seed)
+    dtype = bands.diagonal.dtype
     steps = min(steps, n * n)
 
     if len(bands.horizontal) == 2 and bands.diagonal.dtype == jnp.float32:
-        return _paired_slq(operator, diagonal, probes, steps)
+        return _paired_slq(operator, diagonal, jnp.asarray(probes, dtype=dtype), steps)
 
     if bands.horizontal:
         levels, last, pivots = _prior_factor(bands, n)
@@ -66,7 +65,9 @@ def source_slq(operator, diagonal, simulator, *, stride, steps, seed):
         # Preserve the physical sublattice colors through the CR permutation.
         pad = pivots.size - n * n
         perm = cr_permutation(pivots.size // last.shape[0], last.shape[0])
-        probes = jnp.pad(probes, ((0, 0), (0, pad)))[:, perm]
+        # Keep the static gather out of XLA constant folding. On CUDA with
+        # JAX 0.7.1 it can interleave distinct probes under jit(vmap).
+        probes = np.ascontiguousarray(np.pad(probes, ((0, 0), (0, pad)))[:, perm])
 
         def to_source(v):
             return apply_cr_linvT(levels, last, v)[: n * n]
@@ -94,6 +95,7 @@ def source_slq(operator, diagonal, simulator, *, stride, steps, seed):
         adjoint = simulator.apply_source_data_adjoint(image / data.noise_variance, data)
         return -to_probe(weight * adjoint)
 
+    probes = jnp.asarray(probes, dtype=dtype)
     ratio = probing_slq_trace_log(negative_data, probes, steps, log_complement=True)
     return SourceLogdets(prior, prior + ratio, ratio)
 
