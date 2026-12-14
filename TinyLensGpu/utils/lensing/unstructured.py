@@ -14,8 +14,11 @@ class UnstructuredConfig:
     """Scattered grid settings for dynamic and fixed dense fits.
 
     The mapping uses bandwidth_scale times sqrt(mean area)
-    for interpolation. For nodes without areas, the KDE radius is
-    reg_bandwidth_scale times centered RMS radius divided by sqrt(N).
+    as its base radius. A Wendland density below 0.25 within 1.2 base
+    radii smoothly expands support by up to 18%. Raw kernel sums at or
+    below 1e-7 indicate inadequate coverage. For nodes without areas,
+    the KDE radius is reg_bandwidth_scale times centered RMS radius
+    divided by sqrt(N).
     max_neighbors and max_reg_neighbors bound active interpolation and
     KDE/regularization nodes respectively. Each search allows four times as many bin
     candidates per query, with chunk_size queries processed together.
@@ -155,6 +158,21 @@ def _wendland(distance_squared, radius):
     return jnp.where(q2 == 0, 1, jnp.maximum(1 - q, 0) ** 4 * (4 * q + 1))
 
 
+# Dimensionless thresholds shared by native queries and forward rendering.
+# A single vanishing tail should not become a unit weight in higher precision.
+_MIN_NORMALIZATION = 1e-7
+_DENSITY_ENVELOPE = 1.2
+
+
+def _adaptive_radius(distance2, present, base):
+    # The density includes nodes outside the eventual MLS support. The cubic
+    # deficit joins the well-sampled regime with two continuous derivatives.
+    envelope = _wendland(distance2, _DENSITY_ENVELOPE * base)
+    density = jnp.where(present, envelope, 0).sum(axis=1, keepdims=True)
+    deficit = jnp.maximum(1 - density / 0.25, 0)
+    return base * (1 + 0.18 * deficit**3)
+
+
 @dataclass(frozen=True)
 class FixedWendlandMapping:
     """Small dense reference with support in units of mean node spacing."""
@@ -167,7 +185,9 @@ class FixedWendlandMapping:
         rays = jnp.stack((x, y), axis=-1)
         delta = rays[:, None, :] - self.grid.nodes
         radius = self.config.bandwidth_scale * jnp.sqrt(jnp.mean(self.grid.areas))
-        kernel = _wendland(jnp.sum(delta**2, axis=-1), radius)
+        distance2 = jnp.sum(delta**2, axis=-1)
+        radius = _adaptive_radius(distance2, True, radius)
+        kernel = _wendland(distance2, radius)
         weights, valid = _mls(delta, radius, kernel, self.config.mls_order)
         indices = jnp.broadcast_to(jnp.arange(kernel.shape[1]), kernel.shape)
         return weights, indices, valid[:, 0]
@@ -176,11 +196,11 @@ class FixedWendlandMapping:
 @jax.default_matmul_precision("highest")
 def _mls(delta, radius, kernel, order):
     total = kernel.sum(axis=1, keepdims=True)
-    valid = total > jnp.finfo(kernel.dtype).eps
+    valid = total > _MIN_NORMALIZATION
     weights = kernel / jnp.where(valid, total, 1)
     if order == 1:
         # Centering eliminates the free intercept from the normal equations.
-        offsets = delta / radius
+        offsets = delta / radius[..., None]
         mean = jnp.sum(weights[..., None] * offsets, axis=1, keepdims=True)
         centered = offsets - mean
         weighted = weights[..., None] * centered
@@ -220,17 +240,21 @@ def _row_spans(cells, queries):
     return ends[..., 0], ends[..., 1] - ends[..., 0]
 
 
-def _local_queries(nodes, rays, radius, width, chunk_size, evaluate):
+def _local_queries(nodes, rays, radius, width, chunk_size, evaluate, *, adaptive=False):
     """Search one chunk at a time, rematerializing candidates in reverse mode."""
     nodes = jnp.asarray(nodes)
     n = len(nodes)
     width = min(width, n)
     capacity = min(4 * width, n)
 
+    search_radius = _DENSITY_ENVELOPE * radius if adaptive else radius
+
     def bins(points):
         # Saturate extreme cells before integer conversion. This may add
         # candidates but cannot wrap a cell or lose a neighboring node.
-        return jnp.clip(jnp.floor(points / radius), -(2**30), 2**30).astype(jnp.int32)
+        return jnp.clip(jnp.floor(points / search_radius), -(2**30), 2**30).astype(
+            jnp.int32
+        )
 
     cells = bins(nodes)
     permutation = jnp.lexsort(cells.T).astype(jnp.int32)
@@ -250,14 +274,22 @@ def _local_queries(nodes, rays, radius, width, chunk_size, evaluate):
         )
         ids = permutation[position]
         distance2 = jnp.sum((points[:, None] - nodes[ids]) ** 2, axis=-1)
-        inside = (slot < ends[:, 2:]) & (distance2 < radius**2)
-        overflow = (ends[:, 2] > capacity) | (inside.sum(axis=1) > width)
+        present = slot < ends[:, 2:]
+        support = _adaptive_radius(distance2, present, radius) if adaptive else radius
+        inside = present & (distance2 < support**2)
+        candidates = ends[:, 2]
+        candidate_overflow = candidates > capacity
+        # A partial density estimate cannot determine active membership.
+        count = jnp.where(candidate_overflow, 0, inside.sum(axis=1))
+        overflow = candidate_overflow | (count > width)
         # Keep original coefficient order across changes in bin membership.
         selected = -jax.lax.top_k(jnp.where(inside, -ids, -n), width)[0]
         active = (selected < n) & ~overflow[:, None]
         indices = jnp.where(active, selected, 0)
         delta = jnp.where(active[..., None], points[:, None] - nodes[indices], 0)
-        kernel = jnp.where(active, _wendland(jnp.sum(delta**2, axis=-1), radius), 0)
+        kernel = jnp.where(active, _wendland(jnp.sum(delta**2, axis=-1), support), 0)
+        if adaptive:
+            return evaluate(delta, kernel, indices, support), (candidates, count)
         return evaluate(delta, kernel, indices), overflow
 
     chunk = min(chunk_size, max(1, len(rays)))
@@ -281,19 +313,46 @@ class SparseWendlandMapping:
 
     def stencil_with_overflow(self, x, y):
         """Return the usual stencil plus a per-ray capacity failure flag."""
-        return self._query(x, y, None)
+        stencil, (candidates, count) = self._query(x, y, None)
+        width = self.config.max_neighbors
+        return stencil, (candidates > 4 * width) | (count > width)
+
+    def diagnostics(self, x, y, required=None):
+        """Summarize required rays without retaining an MLS table or fitting slopes.
+
+        max_neighbors counts active nodes only for complete candidate sets.
+        Overflowing rays are excluded from the insufficient coverage count.
+        """
+        total, (candidates, count) = self._query(x, y, None, normalization_only=True)
+        if required is None:
+            required = jnp.ones_like(total, dtype=bool)
+        width = self.config.max_neighbors
+        candidate = required & (candidates > 4 * width)
+        active = required & (count > width)
+        uncovered = required & ~candidate & ~active & ~(total > _MIN_NORMALIZATION)
+        return {
+            "valid": self.grid.valid & ~jnp.any(candidate | active | uncovered),
+            "required_rays": required.sum(),
+            "uncovered_rays": uncovered.sum(),
+            "candidate_overflow": candidate.any(),
+            "active_overflow": active.any(),
+            "max_candidates": jnp.max(jnp.where(required, candidates, 0), initial=0),
+            "max_neighbors": jnp.max(jnp.where(required, count, 0), initial=0),
+        }
 
     def sample(self, x, y, pixels):
         """Gather within chunks to avoid retaining whole-raster stencils."""
         samples, _ = self._query(x, y, jnp.asarray(pixels))
         return samples
 
-    def _query(self, x, y, pixels):
+    def _query(self, x, y, pixels, *, normalization_only=False):
         config = self.config
         radius = config.bandwidth_scale * jnp.sqrt(jnp.mean(self.grid.areas))
 
-        def interpolate(delta, kernel, indices):
-            weights, valid = _mls(delta, radius, kernel, config.mls_order)
+        def interpolate(delta, kernel, indices, support):
+            if normalization_only:
+                return kernel.sum(axis=1)
+            weights, valid = _mls(delta, support, kernel, config.mls_order)
             if pixels is not None:
                 return jnp.sum(weights * pixels[indices], axis=-1), valid[:, 0]
             return weights, indices, valid[:, 0]
@@ -305,4 +364,5 @@ class SparseWendlandMapping:
             config.max_neighbors,
             config.chunk_size,
             interpolate,
+            adaptive=True,
         )
