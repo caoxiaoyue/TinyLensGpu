@@ -5,7 +5,7 @@
 **Blocked by:** [03 Recover local slopes with linear MLS](03-linear-mls.md), [04 Fit a moving source grid from supplied anchors](04-dynamic.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 13, 16, 17
 
@@ -13,3 +13,5 @@
 - [ ] Verify bin crossings, duplicate nodes, capacity invariance and bounded large-input storage. Detect overflow before using truncated weights.
 
 ## Comments
+
+Claimed on `t3/sparse-mapping-adjoint` at integration tip `883b810`.
