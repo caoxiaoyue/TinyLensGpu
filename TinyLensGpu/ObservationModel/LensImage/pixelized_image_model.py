@@ -16,6 +16,7 @@ import numpy as np
 from jax import Array, jit
 
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFGrid
+from TinyLensGpu.utils.lensing.unstructured import UnstructuredGrid
 from TinyLensGpu.ForwardSimulation.LensImage.config import SimulatorConfig
 from TinyLensGpu.ForwardSimulation.LensImage.pixelized import (
     PixelizedLensSimulator,
@@ -103,9 +104,12 @@ class PixelizedImageProbModel(ck.Module):
         non-negativity on both blocks via NNLS. The NNLS score uses the
         constrained solution with the same full Gaussian determinants as
         Cholesky. It does not integrate a truncated Gaussian.
-    fixed_source_grid : MixtureCDFGrid, optional
+    fixed_source_grid : MixtureCDFGrid or UnstructuredGrid, optional
         Pass a reference inversion's ``result.source_grid`` to freeze both
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
+        For a fixed unstructured source, supply (x, y) nodes and optional
+        positive physical areas. This small dense reference supports source-only
+        Cholesky with explicit zero-order interpolation and regularization.
         Mutually exclusive with ``fixed_source_bbox``.
     fixed_source_bbox : tuple, optional
         Fixed square ``(xmin, xmax, ymin, ymax)`` for uniform grids. When
@@ -158,7 +162,7 @@ class PixelizedImageProbModel(ck.Module):
         source_bbox_padding: float = 0.0,
         source_bbox_outlier_frac: float = 0.0,
         *,
-        fixed_source_grid: MixtureCDFGrid | None = None,
+        fixed_source_grid: MixtureCDFGrid | UnstructuredGrid | None = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
     ) -> None:
@@ -192,6 +196,9 @@ class PixelizedImageProbModel(ck.Module):
         self.sim_obj = PixelizedLensSimulator(
             self.phys_model, sim_config,
         )
+        if getattr(self.source_model, "unstructured_config", None) is not None:
+            if self.sim_obj.has_lens_light or solver_type != "cholesky":
+                raise ValueError("Fixed unstructured fits require source-only Cholesky")
         self._fixed_source_bbox = self.sim_obj.grid_builder.fixed_bounds(
             self._validate_fixed_source_bbox(fixed_source_bbox)
         )
@@ -199,7 +206,6 @@ class PixelizedImageProbModel(ck.Module):
         self.data_1d = self.image_data[self.unmask]
         self.noise_1d = self.noise_map[self.unmask]
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
-        source_n = int(self.source_model.n)
         self._adapt_brightness = prepare_adapt_image(
             adapt_image, self.image_data, self.noise_map, self.sim_obj,
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
@@ -215,7 +221,7 @@ class PixelizedImageProbModel(ck.Module):
         self.reg_builder = None
         if self.source_model.regularization_geometry == "pixel" and not self._weighted_differences:
             self.reg_builder = FiniteDifferenceRegularization(
-                source_n, self.reg_type, adaptive_reg_weighting="node"
+                int(self.source_model.n), self.reg_type, adaptive_reg_weighting="node"
             )
             self.reg_builder._prepare_dense_operators()
 
@@ -587,6 +593,9 @@ class PixelizedImageProbModel(ck.Module):
             self.image_data, *source_bbox, *((scale,) if scale is not None else ()),
         )
         source = self.source_model
+        if isinstance(getattr(source_bbox, "grid", None), UnstructuredGrid):
+            areas = source_bbox.grid.areas.astype(dtype)
+            return jnp.diag(areas / jnp.sum(areas))
         if self.reg_builder is not None:
             return self.reg_builder.matrix(scale=scale, dtype=dtype)
         prior = unit_source_prior(source, source_bbox, scale)

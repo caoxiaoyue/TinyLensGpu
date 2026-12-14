@@ -41,11 +41,12 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
             reason = detail if reason is None else f"{reason}; {detail}"
     residuals = (model.image_data - result.model_image) / model.noise_map
     chi2 = float(jnp.sum(residuals[model.unmask] ** 2))
-    n = int(model.source_model.n)
+    n = model.source_model.n
+    shape = result.source_pixels.shape if n is None else (n, n)
     scale = (
-        jnp.ones((n, n), dtype=result.source_pixels.dtype)
+        jnp.ones(shape, dtype=result.source_pixels.dtype)
         if scale is None
-        else jnp.asarray(scale).reshape(n, n)
+        else jnp.asarray(scale).reshape(shape)
     )
     position = None
     if model._has_pos_penalty:

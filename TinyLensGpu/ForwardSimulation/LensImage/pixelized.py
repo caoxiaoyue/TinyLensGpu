@@ -106,8 +106,8 @@ class PixelizedLensSimulator:
         source = phys_model.source_light[0]
         self.source_model = source
         self.grid_builder = SourceGridBuilder(source, sim_config)
-        self.source_n = int(source.n)
-        self.n_source_pixels = self.source_n * self.source_n
+        self.source_n = source.n
+        self.n_source_pixels = source.n_nodes if source.n is None else int(source.n) ** 2
 
         # Lens light
         self.n_lens_light = len(phys_model.lens_light)

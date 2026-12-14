@@ -6,12 +6,34 @@ import numpy as np
 
 from ...utils.lensing.mapping import UniformSourceGrid, infer_source_bbox
 from ...utils.lensing.mixture_cdf import MarginalCDF, MixtureCDFBounds, MixtureCDFGrid
+from ...utils.lensing.unstructured import (
+    FixedWendlandMapping, UnstructuredBounds, UnstructuredGrid,
+)
 
 
 class SourceGridBuilder:
     """Reuse a reference map or prepare seeds to trace at the current mass."""
 
     def __init__(self, source, sim_config):
+        if getattr(source, "unstructured_config", None) is not None:
+            grid = sim_config.fixed_source_grid
+            if not isinstance(grid, UnstructuredGrid):
+                raise ValueError("Unstructured fits require fixed_source_grid=UnstructuredGrid(...)")
+            nodes = jnp.asarray(grid.nodes)
+            if nodes.shape != (source.n_nodes, 2) or jnp.iscomplexobj(nodes):
+                raise ValueError("fixed_source_grid requires real nodes of shape (n_nodes, 2)")
+            areas = None if grid.areas is None else jnp.asarray(grid.areas)
+            if areas is not None and (areas.shape != (source.n_nodes,) or jnp.iscomplexobj(areas)):
+                raise ValueError("fixed_source_grid requires one real area per node")
+            dtype = jnp.result_type(nodes, 1.0)
+            grid = UnstructuredGrid(nodes.astype(dtype), areas).with_areas(source.unstructured_config)
+            if not grid.valid:
+                raise ValueError("fixed_source_grid requires finite coordinates and positive finite areas")
+            if sim_config.source_bbox_padding or sim_config.source_bbox_outlier_frac:
+                raise ValueError("Bounding box options cannot change fixed unstructured nodes")
+            self.fixed = UnstructuredBounds.from_grid(grid)
+            self.config = source.unstructured_config
+            return
         self.n = int(source.n)
         self.config = getattr(source, "mixture_cdf_config", None)
         self.fixed = None
@@ -73,6 +95,8 @@ class SourceGridBuilder:
         if self.config is None:
             return bbox
         if bbox is not None:
+            if isinstance(self.fixed, UnstructuredBounds):
+                raise ValueError("fixed_source_bbox conflicts with fixed unstructured nodes")
             raise ValueError(
                 "fixed_source_bbox cannot specify a fixed mixture_cdf grid"
             )
@@ -107,6 +131,8 @@ class SourceGridBuilder:
         return MixtureCDFBounds(self.config.grid(self.n, bbox, x, y, self.weights))
 
     def __call__(self, bbox, trace_seed):
+        if isinstance(self.fixed, UnstructuredBounds):
+            return FixedWendlandMapping(self.fixed.grid, self.config)
         if self.config is None:
             return UniformSourceGrid.from_bbox(self.n, bbox)
         if self.fixed is not None:

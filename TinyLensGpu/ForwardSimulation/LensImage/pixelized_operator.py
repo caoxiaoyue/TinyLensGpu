@@ -384,6 +384,8 @@ class PixelizedLensOperator:
             raise ValueError("PixelizedLensOperator requires a single pixelized source")
 
         source = phys_model.source_light[0]
+        if getattr(source, "unstructured_config", None) is not None:
+            raise ValueError("Use dense Cholesky for unstructured sources")
         self.source_model = source
         _reg_type = str(source.regularization_type)
         if _reg_type not in ("zero-order", "first-order", "second-order"):

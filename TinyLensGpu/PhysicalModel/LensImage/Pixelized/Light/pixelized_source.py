@@ -27,6 +27,7 @@ from TinyLensGpu.utils.lensing.mixture_cdf import (
     MixtureCDFConfig,
     MixtureCDFGrid,
 )
+from TinyLensGpu.utils.lensing.unstructured import UnstructuredConfig
 from TinyLensGpu.utils.lensing.mapping import (
     UniformSourceGrid,
     validate_source_interpolation,
@@ -51,6 +52,11 @@ class PixelizedSourceModel(ck.Module):
     ----------
     n : int
         Number of source pixels per side. The source grid is ``n x n``.
+    n_nodes : int, optional
+        Total scattered node count in place of n for unstructured grids.
+    unstructured_config : UnstructuredConfig, optional
+        Fixed dense fits require explicit mls_order=0 and zero-order metric
+        regularization. Omit interpolation to use normalized Wendland weights.
     log_lambda_reg : float or ParamU or None, optional
         Natural-log of the regularization strength. Stored in
         log-space so that the optimiser works with O(1) values. Wrapped as a
@@ -82,7 +88,7 @@ class PixelizedSourceModel(ck.Module):
         Brightness is bilinearly sampled at the source nodes in computational
         coordinates before applying the regularization envelope.
     source_grid_type : str, optional
-        "uniform" (default) or "mixture_cdf". Dynamic MixCDF uses the observed
+        "uniform" (default), "mixture_cdf" or "unstructured". Dynamic MixCDF uses the observed
         adapt_image and noise_map even with adaptive_reg_rho set to zero.
     mixture_cdf_config : MixtureCDFConfig, optional
         Static kernel and seed settings for a dynamic mixture_cdf grid.
@@ -159,8 +165,10 @@ class PixelizedSourceModel(ck.Module):
 
     def __init__(
         self,
-        n: int,
+        n: int | None = None,
         *,
+        n_nodes: int | None = None,
+        unstructured_config: UnstructuredConfig | None = None,
         log_lambda_reg: float | ParamU | None = None,
         strength_prior: str = "calibrated",
         regularization_type: str = "first-order",
@@ -171,7 +179,7 @@ class PixelizedSourceModel(ck.Module):
         adaptive_reg_envelope: str = "asinh",
         adaptive_reg_alpha: float | ParamU | None = None,
         adaptive_reg_floor: float | ParamU | None = None,
-        interpolation: str = "bilinear",
+        interpolation: str | None = None,
         source_grid_type: str = "uniform",
         mixture_cdf_config: MixtureCDFConfig | None = None,
     ) -> None:
@@ -188,21 +196,42 @@ class PixelizedSourceModel(ck.Module):
             raise ValueError(f"Unsupported regularization_type: {regularization_type}")
         adaptive_reg_envelope = validate_adaptive_reg_envelope(adaptive_reg_envelope)
 
-        n_int = int(n)
-        if n_int < 2:
-            raise ValueError(
-                f"PixelizedSourceModel requires n >= 2; got n={n_int}."
-            )
+        scattered = source_grid_type == "unstructured"
+        if scattered:
+            if n is not None or not isinstance(n_nodes, Integral) or isinstance(n_nodes, bool) or n_nodes < 1:
+                raise ValueError("Supply only a positive integer n_nodes for unstructured grids")
+            if not isinstance(unstructured_config, UnstructuredConfig) or unstructured_config.mls_order != 0:
+                raise ValueError("Fixed dense fits require explicit UnstructuredConfig(mls_order=0)")
+            if unstructured_config.placement != "uniform" or interpolation is not None:
+                raise ValueError("Fixed nodes bypass placement and require Wendland interpolation")
+            if regularization_type != "zero-order" or regularization_geometry != "metric_energy":
+                raise ValueError("Fixed dense fits require zero-order metric_energy regularization")
+            if isinstance(adaptive_reg_rho, ParamU) or adaptive_reg_rho != 0 or adaptive_reg_projection_n is not None:
+                raise ValueError("Unstructured luminosity weighting is not supported")
+            n_int = None
+            interpolation = "wendland"
+        else:
+            if n is None or n_nodes is not None or unstructured_config is not None:
+                raise ValueError("Square grids require n and reject n_nodes and unstructured_config")
+            interpolation = "bilinear" if interpolation is None else interpolation
+            n_int = int(n)
+            if n_int < 2:
+                raise ValueError(
+                    f"PixelizedSourceModel requires n >= 2; got n={n_int}."
+                )
 
-        if adaptive_reg_projection_n is None:
-            adaptive_reg_projection_n = n_int
-        if not isinstance(adaptive_reg_projection_n, Integral) or adaptive_reg_projection_n < 2:
-            raise ValueError("adaptive_reg_projection_n must be an integer >= 2")
-        object.__setattr__(self, "adaptive_reg_projection_n", int(adaptive_reg_projection_n))
+            if adaptive_reg_projection_n is None:
+                adaptive_reg_projection_n = n_int
+            if not isinstance(adaptive_reg_projection_n, Integral) or adaptive_reg_projection_n < 2:
+                raise ValueError("adaptive_reg_projection_n must be an integer >= 2")
+            adaptive_reg_projection_n = int(adaptive_reg_projection_n)
 
+        object.__setattr__(self, "n_nodes", n_nodes)
+        object.__setattr__(self, "unstructured_config", unstructured_config)
+        object.__setattr__(self, "adaptive_reg_projection_n", adaptive_reg_projection_n)
         self._validate_adaptive_reg_rho(adaptive_reg_rho)
-        if source_grid_type not in ("uniform", "mixture_cdf"):
-            raise ValueError("source_grid_type must be uniform or mixture_cdf")
+        if source_grid_type not in ("uniform", "mixture_cdf", "unstructured"):
+            raise ValueError("source_grid_type must be uniform, mixture_cdf or unstructured")
         if mixture_cdf_config is not None and (
             source_grid_type != "mixture_cdf" or not isinstance(mixture_cdf_config, MixtureCDFConfig)
         ):
@@ -219,7 +248,7 @@ class PixelizedSourceModel(ck.Module):
         object.__setattr__(self, "_adaptive_reg_envelope", adaptive_reg_envelope)
         object.__setattr__(self, "is_pixelized_source", True)
         object.__setattr__(
-            self, "_interpolation", validate_source_interpolation(interpolation)
+            self, "_interpolation", interpolation if scattered else validate_source_interpolation(interpolation)
         )
 
         for role, parameter in (("log_lambda_reg", log_lambda_reg),
@@ -238,7 +267,7 @@ class PixelizedSourceModel(ck.Module):
         else:
             bounds = (1e-3, 1e4)
             if strength_prior == "calibrated":
-                bounds = _CALIBRATED_STRENGTH[regularization_geometry][regularization_type]
+                bounds = (1e-3, 1e5) if scattered else _CALIBRATED_STRENGTH[regularization_geometry][regularization_type]
             limits = [jnp.log(value) for value in bounds]
             self.log_lambda_reg = ParamU(
                 "log_lambda_reg", log_lambda_reg, prior_type="uniform",
@@ -253,7 +282,7 @@ class PixelizedSourceModel(ck.Module):
     def source_settings(self) -> dict:
         """Resolved placement and prior choices, independent of sampled strengths."""
         config = self.mixture_cdf_config
-        return dict(
+        settings = dict(
             n=self.n, source_grid_type=self.source_grid_type,
             mixture_cdf_config=None if config is None else asdict(config),
             interpolation=self.interpolation,
@@ -263,6 +292,10 @@ class PixelizedSourceModel(ck.Module):
             adaptive_reg_envelope=self.adaptive_reg_envelope,
             adaptive_reg_projection_n=self.adaptive_reg_projection_n,
         )
+
+        if getattr(self, "unstructured_config", None) is not None:
+            settings.update(n_nodes=self.n_nodes, unstructured_config=asdict(self.unstructured_config))
+        return settings
 
     @property
     def interpolation(self) -> str:
