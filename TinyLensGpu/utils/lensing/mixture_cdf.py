@@ -193,18 +193,19 @@ class MixtureCDFGrid(NamedTuple):
 class MixtureCDFBounds(tuple):
     """Carry the coordinate map without changing the four-bound result API."""
 
-    def __new__(cls, grid):
+    def __new__(cls, grid, interpolation="bilinear"):
         x, y = grid.x_map, grid.y_map
         bounds = super().__new__(cls, (x.lower, x.upper, y.lower, y.upper))
         bounds.grid = grid
+        bounds.interpolation = interpolation
         return bounds
 
     def tree_flatten(self):
-        return (self.grid,), None
+        return (self.grid,), self.interpolation
 
     @classmethod
     def tree_unflatten(cls, aux, children):
-        return cls(*children)
+        return cls(*children, interpolation=aux)
 
     def __getnewargs__(self):
-        return (self.grid,)
+        return (self.grid, self.interpolation)

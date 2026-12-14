@@ -92,25 +92,26 @@ class UnstructuredGrid(NamedTuple):
 class UnstructuredBounds(tuple):
     """Carry native geometry through the four-bound result interface."""
 
-    def __new__(cls, extent, grid):
+    def __new__(cls, extent, grid, config=UnstructuredConfig()):
         bounds = super().__new__(cls, extent)
         bounds.grid = grid
+        bounds.config = config
         return bounds
 
     @classmethod
-    def from_grid(cls, grid: UnstructuredGrid):
+    def from_grid(cls, grid: UnstructuredGrid, config=UnstructuredConfig()):
         x, y = grid.nodes[:, 0], grid.nodes[:, 1]
-        return cls((jnp.min(x), jnp.max(x), jnp.min(y), jnp.max(y)), grid)
+        return cls((jnp.min(x), jnp.max(x), jnp.min(y), jnp.max(y)), grid, config)
 
     def tree_flatten(self):
-        return (tuple(self), self.grid), None
+        return (tuple(self), self.grid), self.config
 
     @classmethod
     def tree_unflatten(cls, aux, children):
-        return cls(*children)
+        return cls(*children, config=aux)
 
     def __getnewargs__(self):
-        return (tuple(self), self.grid)
+        return (tuple(self), self.grid, self.config)
 
 
 def _wendland(distance_squared, radius):

@@ -12,6 +12,8 @@ from typing import Optional, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 
+from TinyLensGpu.ObservationModel import InversionResult
+
 from ._helpers import CMAP_VIRIDIS, CMAP_VIRIDIS_RESIDUALS
 from ._overlays import overlay_critical_and_caustics
 
@@ -21,8 +23,8 @@ def plot_pixelized_source_results(
     model_image: np.ndarray,
     resid_norm: np.ndarray,
     mask: np.ndarray,
-    source_image: np.ndarray,
-    source_extent: Tuple[float, float, float, float],
+    source_image: np.ndarray | InversionResult,
+    source_extent: Optional[Tuple[float, float, float, float]] = None,
     image_dpix: float = 0.05,
     chi2_nu: Optional[float] = None,
     lambda_reg: Optional[float] = None,
@@ -34,6 +36,9 @@ def plot_pixelized_source_results(
     crit_x_range: Tuple[float, float] = (-3.0, 3.0),
     crit_y_range: Tuple[float, float] = (-3.0, 3.0),
     crit_n_grid: int = 512,
+    *,
+    source_view: str = "raster",
+    source_shape: tuple[int, int] = (256, 256),
 ):
     """Four-panel plot for pixelized-source inversion results.
 
@@ -54,10 +59,15 @@ def plot_pixelized_source_results(
         2-D normalised residuals ``(data - model) / noise``.
     mask : np.ndarray
         Boolean mask where ``True`` means excluded pixels.
-    source_image : np.ndarray
-        2-D source-plane pixel array.
+    source_image : np.ndarray or InversionResult
+        Source-plane pixel array or a reconstruction to sample directly.
+    source_view : {"raster", "nodes", "overlay"}
+        Display interpolated brightness, native coefficients, or a raster
+        with node locations. Node views require an InversionResult.
+    source_shape : tuple
+        Raster (rows, columns) for a reconstruction.
     source_extent : tuple (xmin, xmax, ymin, ymax)
-        Source-plane extent in arcsec.
+        Outer pixel edges in arcsec. Defaults to the reconstruction bounds.
     image_dpix : float
         Pixel scale of the image plane (arcsec/pixel).
     chi2_nu : float, optional
@@ -92,7 +102,17 @@ def plot_pixelized_source_results(
         -npix * image_dpix / 2,
         npix * image_dpix / 2,
     ]
-    ext_s = list(source_extent)
+    result = source_image if isinstance(source_image, InversionResult) else None
+    if source_view not in ("raster", "nodes", "overlay"):
+        raise ValueError("source_view must be raster, nodes or overlay")
+    if source_view != "raster" and result is None:
+        raise ValueError("Node views require an InversionResult")
+    custom_extent = source_extent is not None
+    if source_extent is None:
+        if result is None:
+            raise ValueError("source_extent is required for a source image array")
+        source_extent = result.source_bbox
+    ext_s = list(map(float, source_extent))
 
     fig, axes = plt.subplots(1, 4, figsize=(17, 4.2))
 
@@ -130,9 +150,23 @@ def plot_pixelized_source_results(
     plt.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04)
 
     # Panel 4: source reconstruction
-    im3 = axes[3].imshow(
-        source_image, origin="lower", extent=ext_s, cmap=CMAP_VIRIDIS,
-    )
+    ax = axes[3]
+    if source_view == "nodes":
+        x, y = np.asarray(result.source_grid.coordinates).T
+        im3 = ax.scatter(x, y, c=np.asarray(result.source_pixels), cmap=CMAP_VIRIDIS)
+        ax.set_aspect("equal")
+        if custom_extent:
+            ax.set(xlim=ext_s[:2], ylim=ext_s[2:])
+    else:
+        cmap = CMAP_VIRIDIS
+        if result is not None:
+            source_image, _ = result.rasterize_source(source_shape, extent=ext_s)
+            cmap = cmap.with_extremes(bad="none")
+        im3 = ax.imshow(source_image, origin="lower", extent=ext_s, cmap=cmap)
+        if source_view == "overlay":
+            x, y = np.asarray(result.source_grid.coordinates).T
+            ax.scatter(x, y, s=12, facecolors="white", edgecolors="black", linewidths=0.6)
+            ax.set(xlim=ext_s[:2], ylim=ext_s[2:])
     src_title = "Source reconstruction"
     if lambda_reg is not None:
         src_title += f"\n(λ={lambda_reg:.2e})"
@@ -147,7 +181,7 @@ def plot_pixelized_source_results(
 
     # -------- critical lines / caustics ----------------------------------
     if (show_critical_lines or show_caustics) and lens_mass is not None:
-        image_panels = [axes[0], axes[1], axes[2]]
+        image_panels = axes[:3] if show_critical_lines else []
         overlay_critical_and_caustics(
             image_axes=image_panels,
             source_ax=axes[3],

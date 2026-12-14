@@ -54,7 +54,7 @@ from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
     RegData,
 )
-from .inversion_result import InversionDiagnostics, InversionResult
+from .inversion_result import InversionDiagnostics, InversionResult, result_bounds
 from ._evidence_floor import (
     score_with_evidence_floor,
     solve_and_certify_evidence_floor,
@@ -1730,7 +1730,9 @@ class PixelizedImageProbModelOperator(ck.Module):
             .set(model)
             .reshape(self.image_data.shape)
         )
-        result = InversionResult(log_evidence, image, source, lens, bbox, solver_info)
+        result = InversionResult(
+            log_evidence, image, source, lens, result_bounds(bbox, self.source_model), solver_info
+        )
         if not return_details:
             return result
         return result, _EvaluationDetails(

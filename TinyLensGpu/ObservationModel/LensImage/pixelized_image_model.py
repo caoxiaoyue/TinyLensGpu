@@ -28,7 +28,7 @@ from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
 )
 from TinyLensGpu.utils.linear_solver import fnnls_jax
-from .inversion_result import InversionDiagnostics, InversionResult
+from .inversion_result import InversionDiagnostics, InversionResult, result_bounds
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
 from ._dense_nnls import refine_nnls
 from ._inversion_score import penalize_invalid_evidence
@@ -599,7 +599,7 @@ class PixelizedImageProbModel(ck.Module):
                 )
         result = InversionResult(
             log_evidence, self._image_from_active(model_1d), source_pixels,
-            lens_amplitudes, source_bbox, solver_info,
+            lens_amplitudes, result_bounds(source_bbox, self.source_model), solver_info,
         )
         if return_details:
             return result, (
