@@ -13,14 +13,14 @@ from TinyLensGpu.utils.lensing import UnstructuredConfig, UnstructuredGrid
 ANCHORS = np.array([[0.75, 0], [0, 1.1], [-0.25, 0], [-0.8, -0.6], [0.4, -0.9]])
 
 
-def fit(*, dynamic=True, **geometry):
+def fit(*, dynamic=True, mls_order=0, **geometry):
     mass = SIS(0.5, 0.0, 0.0)
     if dynamic:
         mass.theta_E.to_dynamic()
     source = PixelizedSourceModel(
         source_grid_type="unstructured",
         n_nodes=len(ANCHORS),
-        unstructured_config=UnstructuredConfig(mls_order=0),
+        unstructured_config=UnstructuredConfig(mls_order=mls_order),
         regularization_type="zero-order",
         log_lambda_reg=np.log(2.5),
     )
@@ -70,14 +70,15 @@ def test_invalid_anchor_geometry_rejected_before_tracing(options):
         fit(**({"image_plane_anchors": ANCHORS} | options))
 
 
-def test_frozen_replay_isolates_node_motion_in_compiled_evidence_gradient():
+@pytest.mark.parametrize("mls_order", [0, 1])
+def test_frozen_replay_isolates_node_motion_in_compiled_evidence_gradient(mls_order):
     from TinyLensGpu.Inference.build_likelihood import make_likelihood
 
     with jax.experimental.enable_x64():
-        moving = fit(image_plane_anchors=ANCHORS)
+        moving = fit(image_plane_anchors=ANCHORS, mls_order=mls_order)
         theta = jnp.array([0.42])
         reference = moving.evaluate(theta)
-        frozen = fit(fixed_source_grid=reference.source_grid)
+        frozen = fit(fixed_source_grid=reference.source_grid, mls_order=mls_order)
         trial = jnp.array([0.48])
         replay = frozen.evaluate(trial)
         np.testing.assert_array_equal(

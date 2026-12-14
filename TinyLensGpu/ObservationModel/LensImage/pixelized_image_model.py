@@ -109,7 +109,7 @@ class PixelizedImageProbModel(ck.Module):
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
         For a fixed unstructured source, supply (x, y) nodes and optional
         positive physical areas. This small dense reference supports source-only
-        Cholesky with explicit zero-order interpolation and regularization.
+        Cholesky with linear or zeroth-order MLS and zero-order regularization.
         Mutually exclusive with ``fixed_source_bbox``.
     image_plane_anchors : array_like, optional
         Ordered (n_nodes, 2) image-plane (x, y) pairs. Each trial lens
