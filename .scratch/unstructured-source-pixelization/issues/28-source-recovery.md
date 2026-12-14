@@ -5,7 +5,7 @@
 **Blocked by:** [18 Fit luminosity-weighted operator models](18-operator-luminosity.md), [25 Run simulated lens inference from a clean checkout](25-examples.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 6, 15, 18, 38
 
@@ -13,3 +13,5 @@
 - [ ] Report uncertainty, failures and resolution trends at matched node budget, runtime and quality. Recommend area, mixing, support and prior damping settings.
 
 ## Comments
+
+Claimed on `t3/source-recovery-evaluation` from integration `91ffac6`.
