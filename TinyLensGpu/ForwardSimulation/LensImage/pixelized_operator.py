@@ -325,6 +325,10 @@ def _full_data_diagonal(w_perm, i_perm, noise_1d, slots, kernel, fft_shape, n_so
         (n_source + block_size - 1) // block_size, block_size, block_size
     )
     initial = jnp.zeros(shape, dtype=dtype)
+    # Recompute PSF row grouping per chunk in reverse mode. Saving every
+    # sort and segmented sum for the transpose exhausts memory on large masks.
+    if w_perm.nbytes * kernel.size > 1024**3:
+        accumulate = jax.checkpoint(accumulate)
     return jax.lax.scan(accumulate, initial, inputs)[0]
 
 
