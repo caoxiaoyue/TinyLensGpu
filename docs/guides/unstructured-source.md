@@ -153,3 +153,15 @@ mass, masks, prior and solver settings separately for inference replay.
 Square-grid stage checkpoint replay does not reconstruct scattered
 placement or arbitrary linked parameter functions. Save the image-plane
 anchors and rebuild the model explicitly.
+
+## Budget a large GPU fit
+
+For the [2048² supplied-anchor test](../validation/unstructured-release.md#gpu-capacity)
+on one dedicated 24 GiB RTX 3090, set
+`XLA_PYTHON_CLIENT_PREALLOCATE=false` and `XLA_CLIENT_MEM_FRACTION=0.92`
+before importing JAX. The graph run with 20,000 nodes and constructor
+budgets peaked at 22,812 MiB. MLS ran out of PCG iterations. The
+narrower graph configuration used 7,672 MiB and changes both the
+physical support and SLQ approximation. Check coverage and convergence
+again for your observation. Do not use a memory setting or a finite
+gradient as evidence of scientific accuracy.

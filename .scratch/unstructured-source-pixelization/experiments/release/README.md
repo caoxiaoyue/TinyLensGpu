@@ -127,6 +127,7 @@ b=benchmarks/unstructured_resources.py
     for side in 128 256 512 1024; do python "$b" "$side" --defaults; done
     XLA_CLIENT_MEM_FRACTION=0.92 python "$b" 2048 --defaults
 } > "$out/gpu-defaults.jsonl"
+# Expected to exit nonzero at the PCG gate. Keep the JSON row.
 XLA_CLIENT_MEM_FRACTION=0.92 python "$b" 2048 --defaults --prior mls > "$out/gpu-mls.jsonl"
 ```
 
@@ -137,6 +138,8 @@ GPU 0 and MLS on GPU 2. Unset XLA_CLIENT_MEM_FRACTION for the failed
 allocator trials. For the earlier estimates, use `9292bad` with
 the same commands and no fraction override. The intermediate
 `psf-only.jsonl` case added only the PSF scan checkpoint to that revision.
+The extra PSF-only gradient matrix used the same gradient commands
+on that intermediate revision with the scan checkpoint unconditional.
 These intermediate records are diagnostic. In particular,
 `allocator-failure.jsonl` contains the GPU samples taken in the runner's
 finally block before the OOM exception propagated.
