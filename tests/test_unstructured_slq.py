@@ -14,10 +14,13 @@ from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator impor
 from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceModel
 from TinyLensGpu.utils.lensing import UnstructuredConfig
+
 from .test_unstructured_pcg import DATA, PSF
 
 
-def fit(method, *, dense=False, damping=1e-3, lens_light=None, rho=0.0, **kwargs):
+def fit(
+    method, *, dense=False, damping=1e-3, lens_light=None, rho=0.0, reg_width=3, **kwargs
+):
     anchors = (np.indices((3, 4)).reshape(2, -1).T - [1, 1.5]) * 0.55
     anchors += np.random.default_rng(7).normal(size=anchors.shape) * 0.04
     mass = Shear(0.1, 0.05)
@@ -31,7 +34,7 @@ def fit(method, *, dense=False, damping=1e-3, lens_light=None, rho=0.0, **kwargs
             max_neighbors=16,
             max_reg_neighbors=16,
             chunk_size=8,
-            reg_bandwidth_scale=3,
+            reg_bandwidth_scale=reg_width,
             bandwidth_scale=3,
         ),
         regularization_type="first-order" if method else "zero-order",
