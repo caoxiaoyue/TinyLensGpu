@@ -50,6 +50,22 @@ _Avoid_: Adaptive regularization, adaptive image sampling
 An **Adaptive source pixelization** with a rectilinear **Source grid** whose physical sampling density is determined by the marginal distributions of weighted, back-projected image positions along the two source-plane axes.
 _Avoid_: Irregular triangulation, Voronoi pixelization
 
+**Unstructured source pixelization**:
+An **Adaptive source pixelization** whose **Source grid** consists of scattered nodes without a prescribed mesh connectivity.
+_Avoid_: Delaunay pixelization, Voronoi pixelization
+
+**Image-plane anchor**:
+An image-plane location whose back-projection through a lens mass model defines a node of an **Unstructured source pixelization**.
+_Avoid_: Source node, detector pixel
+
+**Magnification-based source pixelization**:
+An **Adaptive source pixelization** in which uniform sampling per unit image-plane area produces a source sampling density governed by the absolute magnifications of the images within the sampled region.
+_Avoid_: Uniform source pixelization
+
+**Brightness-weighted source pixelization**:
+An **Adaptive source pixelization** in which a reference brightness distribution further concentrates image-plane sampling in bright regions before back-projection.
+_Avoid_: Luminosity-weighted regularization, brightness-weighted likelihood
+
 **Dynamic source grid**:
 A **Source grid** whose physical node positions depend on the lens mass model being evaluated.
 _Avoid_: Adaptive source grid when referring only to mass-model dependence
@@ -67,6 +83,10 @@ _Avoid_: Angular regularization, physical energy regularization
 **Metric energy regularization**:
 A source prior defined by an area-integrated measure of source brightness or its spatial derivatives in physical source-plane coordinates, normalized by the source-grid extent.
 _Avoid_: Angular regularization, pixel-unit regularization
+
+**Source node area**:
+The physical source-plane area represented by a node of the **Source grid** when integrating a field over the source plane.
+_Avoid_: Image pixel area, interpolation support area
 
 **Source-scale normalization**:
 The normalization of a source regularization energy that preserves its value under a uniform rescaling of the source-plane coordinates and the corresponding brightness distribution.

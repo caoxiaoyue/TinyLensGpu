@@ -12,6 +12,7 @@ from astropy.io import fits
 
 from TinyLensGpu.Inference import StagePosterior
 from TinyLensGpu.PhysicalModel import SersicEllipse
+from TinyLensGpu.utils.lensing import MixtureCDFConfig, UniformSourceGrid
 
 
 @pytest.fixture
@@ -68,7 +69,8 @@ def test_aperture_fluxes_follow_recorded_source(modules, legacy):
         )
     source = SimpleNamespace(n=8, interpolation="bilinear")
     result = SimpleNamespace(
-        source_bbox=(-0.5, 0.5, -0.5, 0.5), source_pixels=jnp.zeros(64),
+        source_grid=UniformSourceGrid.from_bbox(8, (-0.5, 0.5, -0.5, 0.5)),
+        source_pixels=jnp.zeros(64),
     )
 
     inner, outer = utils._core_aperture_fluxes(source, result, truth)
@@ -85,9 +87,29 @@ def test_aperture_fluxes_follow_recorded_source(modules, legacy):
         assert outer["truth_flux"] == pytest.approx(outer["sersic_truth_flux"])
 
 
+def test_apertures_use_mixcdf_map(modules):
+    utils, sim = modules
+    grid = MixtureCDFConfig().grid(
+        8, (-0.5, 0.5, -0.5, 0.5),
+        jnp.array([-0.2]), jnp.array([0.1]), jnp.ones(1),
+    )
+    # Linear in computational x, so bilinear interpolation recovers the CDF.
+    result = SimpleNamespace(
+        source_grid=grid, source_pixels=jnp.tile(jnp.linspace(0, 1, 8), 8),
+    )
+    source = SimpleNamespace(n=8, interpolation="bilinear")
+    inner, _ = utils._core_aperture_fluxes(source, result, sim.TRUTH)
+    step = 0.4 / 128
+    dy, dx = np.mgrid[:128, :128] * step - 63.5 * step
+    inside = np.hypot(dx, dy) <= 0.1
+    expected = float(grid.x_map.forward(dx[inside] + 0.1).sum()) * step**2
+    assert inner["fitted_flux"] == pytest.approx(expected, rel=1e-5)
+
+
+@pytest.mark.parametrize("grid", ["mixture_cdf", "uniform"])
 @pytest.mark.parametrize("adaptive", [False, True])
 @pytest.mark.parametrize("mode", ["single", "pipeline"])
-def test_source_grid_and_support(modules, adaptive, mode):
+def test_source_grid_and_support(modules, adaptive, mode, grid):
     utils, sim = modules
     names = [
         "theta_E", "e1_mass", "e2_mass", "center_x_mass", "center_y_mass",
@@ -108,8 +130,10 @@ def test_source_grid_and_support(modules, adaptive, mode):
     seed_mask = np.ones_like(data_mask)
     seed_mask[4:12, 4:12] = False
     rho = utils.uniform_param("adaptive_reg_rho", 0.0, 20.0) if adaptive else 0.0
-    adapt_image = np.ones_like(image) if adaptive else None
+    adapt_image = 5 * np.ones_like(image) if adaptive or grid == "mixture_cdf" else None
     model_kwargs = {"truth": sim.TRUTH} if mode == "single" else {"stage": stage}
+    if grid == "uniform":
+        model_kwargs["source_grid_type"] = grid
 
     model, source, _ = utils.build_joint(
         image, np.ones_like(image), np.ones((1, 1), dtype=np.float32),
@@ -118,6 +142,7 @@ def test_source_grid_and_support(modules, adaptive, mode):
     )
 
     assert source.n == 100
+    assert source.source_grid_type == grid
     np.testing.assert_array_equal(np.asarray(model.sim_obj.source_seed_mask), seed_mask)
     np.testing.assert_array_equal(np.asarray(model.sim_obj.source_support_mask), seed_mask)
     np.testing.assert_array_equal(np.asarray(model.sim_obj.active_mask), ~data_mask)

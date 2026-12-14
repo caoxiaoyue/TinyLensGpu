@@ -13,6 +13,8 @@ python fit_lens_src_pos_like.py
 python fit_lens_src_pos_like.py --adaptive-reg
 python fit_lens_src_pos_like_pipe.py
 python fit_lens_src_pos_like_pipe.py --adaptive-reg
+python fit_lens_src_pos_like.py --source-grid uniform
+python fit_lens_src_pos_like_pipe.py --source-grid uniform --adaptive-reg
 ```
 
 `sim_data.py` writes the mock to `data/` and refuses to overwrite a nonempty
@@ -22,6 +24,22 @@ directory under `output_single/`, `output_single_adpt_reg/`, or
 `output_pipeline/`. The fit scripts accept `--n-live` and `--n-eff`, which
 default to 200 and 800. Set `TINYLENS_SOURCE_INTERPOLATION=cubic_hermite` for
 Hermite interpolation. The default is bilinear.
+
+Both fitting scripts default to `--source-grid mixture_cdf`. At each trial
+lens, MixCDF back-projects the reference arc and redistributes the 100 × 100
+source nodes along each physical axis. The single-stage control uses
+`arc_ideal.fits` (noiseless simulated arc). Stage B uses the observed image
+minus Stage A lens light and saves it in `stage_b_adapt_image.fits`.
+The joint likelihood still fits the original image. Use `--source-grid uniform`
+to recover equal spacing. Either choice supports `--adaptive-reg` independently.
+Without this flag the source prior uses first-order metric energy with no
+luminosity weighting. Image integration uses 4 × 4 rays per detector pixel.
+MixCDF evaluates each 100-proposal sampler batch in groups of four to limit
+the memory needed for per-trial grid construction.
+
+The posterior records `source_grid_type`. The diagnostics JSON includes
+`source_x_arcsec` and `source_y_arcsec` at the posterior medians. Source plots
+use these physical axes, and aperture fluxes use the corresponding coordinate map.
 
 Both single-stage fits use a 100 × 100 source grid, common
 data and priors, and an annular seed and support mask derived from the ideal

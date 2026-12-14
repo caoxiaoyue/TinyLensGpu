@@ -1,7 +1,7 @@
 """Two-stage joint EPL/Sersic fit with Stage-A-derived priors and arc seed.
 
-With --adaptive-reg, the image after Stage A lens-light subtraction is the
-brightness reference for Stage B regularization.
+Stage B uses the Stage A lens-light residual for the default MixCDF grid
+and, independently, for luminosity weighting with --adaptive-reg.
 
 Stage A fits the same data used by Stage B, so the transferred priors and
 model-derived image positions are not independent observations.
@@ -49,7 +49,10 @@ def save_stage_a_mask_preview(image, lens_light, noise, seed_mask, data_mask, pa
     plt.close(fig)
 
 
-def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800, adaptive_reg=False):
+def main(
+    data_dir=ROOT / "data", *, n_live=200, n_eff=800, adaptive_reg=False,
+    source_grid="mixture_cdf",
+):
     # These imports initialize JAX and belong in the fitting process.
     import jax.numpy as jnp
     from TinyLensGpu.visualizer import plot_model_results
@@ -103,13 +106,13 @@ def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800, adaptive_reg=False):
     print(f"[Stage A] Predicted image positions:\n{positions}")
     regularization = "adaptive" if adaptive_reg else "constant"
     rho = uniform_param("adaptive_reg_rho", 0.0, 20.0) if adaptive_reg else 0.0
-    adapt_image = residual if adaptive_reg else None
+    adapt_image = residual if source_grid == "mixture_cdf" or adaptive_reg else None
     model_b, source, pos_config = build_joint(
         image, noise, psf, data_mask, seed_mask, positions, stage=stage_a,
-        adaptive_reg_rho=rho, adapt_image=adapt_image,
+        adaptive_reg_rho=rho, adapt_image=adapt_image, source_grid_type=source_grid,
     )
     reg_metadata = {"regularization": regularization}
-    if adaptive_reg:
+    if adapt_image is not None:
         reference_path = out / "stage_b_adapt_image.fits"
         fits.writeto(reference_path, adapt_image, overwrite=False)
         reg_metadata.update(
@@ -117,14 +120,16 @@ def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800, adaptive_reg=False):
             adapt_image_file=reference_path.name,
             adaptive_reg_envelope=source.adaptive_reg_envelope,
         )
-        print(f"[Stage B] Adaptive regularization reference saved to {reference_path}")
+        print(f"[Stage B] Arc reference saved to {reference_path}")
     print("\n[Stage B] EPL + shear + pixelized source + Sersic lens light")
+    print(f"[Stage B] Source grid: {source_grid}")
     print(f"[Stage B] Source regularization: {regularization}")
     start = time.time()
     stage_b = run_sampling(
         model_b,
         SamplingConfig(
             n_live=n_live, n_eff=n_eff, vectorized=True, n_batch=100,
+            vectorized_chunk_size=4 if source_grid == "mixture_cdf" else None,
             stabilize_weights=True,
             sampler_kwargs={"pool": (None, 4)},
         ),
@@ -140,6 +145,7 @@ def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800, adaptive_reg=False):
             "source_seed_origin": "stage_a_lens_light_residual_snr",
             "stage_a_medians": stage_a.medians(),
             "source_grid_n": source.n,
+            "source_grid_type": source.source_grid_type,
             **reg_metadata,
             **source_interpolation_metadata(source.interpolation),
         },
@@ -172,5 +178,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--adaptive-reg", action="store_true",
         help="Use the Stage A lens-light-subtracted image for Stage B adaptive regularization.",
+    )
+    parser.add_argument(
+        "--source-grid", choices=("mixture_cdf", "uniform"), default="mixture_cdf",
+        help="Dynamic source node placement, independent of --adaptive-reg.",
     )
     main(**vars(parser.parse_args()))

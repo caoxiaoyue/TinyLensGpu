@@ -34,7 +34,6 @@ from TinyLensGpu.example_support import (
     source_interpolation_metadata,
 )
 from TinyLensGpu.utils import generate_radial_basis_knots, load_lens_data
-from TinyLensGpu.utils.lensing.mapping import lens_mapping_operator_from
 from TinyLensGpu.visualizer import overlay_critical_and_caustics
 
 
@@ -204,6 +203,7 @@ def build_joint(
     truth=None,
     adaptive_reg_rho=0.0,
     adapt_image=None,
+    source_grid_type="mixture_cdf",
 ):
     """Build a PCG joint inversion, using either Stage A or mock truth priors."""
     if (stage is None) == (truth is None):
@@ -211,6 +211,7 @@ def build_joint(
     epl, shear = _mass_from_stage(stage) if stage is not None else _mass_from_truth(truth)
     source = PixelizedSourceModel(
         n=SINGLE_STAGE_SOURCE_N if truth is not None else PIPELINE_SOURCE_N,
+        source_grid_type=source_grid_type,
         interpolation=os.environ.get("TINYLENS_SOURCE_INTERPOLATION", "bilinear"),
         regularization_type="first-order",
         log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e4))),
@@ -324,9 +325,8 @@ def _core_aperture_fluxes(source, result, truth):
     step = 2 * radius / n
     dx, dy = make_grid_2d(n, step)
     x, y = dx + core["center_x"], dy + core["center_y"]
-    coords = jnp.stack((x.ravel(), y.ravel()), axis=1)
-    weights, indices, _ = lens_mapping_operator_from(
-        coords, *result.source_bbox, source.n, interpolation=source.interpolation,
+    weights, indices, _ = result.source_grid.stencil(
+        x, y, interpolation=source.interpolation,
     )
     fitted = jnp.sum(weights * result.source_pixels[indices], axis=1).reshape(x.shape)
     sersic = SersicEllipse(**core).light(x=x, y=y)
@@ -363,7 +363,7 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path, *, truth
     chi2_per_data = float(diag.chi2) / n_data
     image_extent = [-image_data.shape[1] * DPIX / 2, image_data.shape[1] * DPIX / 2,
                     -image_data.shape[0] * DPIX / 2, image_data.shape[0] * DPIX / 2]
-    source_extent = [float(x) for x in result.source_bbox]
+    grid = result.source_grid
     vmax = np.nanpercentile(image_data[~mask], 99.5)
     source_title = f"Source (lambda={diag.lambda_reg:.2e}, rho={diag.adaptive_reg_rho:.2f})"
     fig, axes = plt.subplots(2, 3, figsize=(15, 9))
@@ -374,12 +374,19 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path, *, truth
          f"Residual (sigma), chi2/N={chi2_per_data:.3f}", image_extent, "RdBu_r", -3, 3),
         (np.asarray(diag.lens_light_image), "Lens light", image_extent, "viridis", 0, vmax),
         (np.asarray(diag.source_image), "Lensed source", image_extent, "viridis", 0, vmax),
-        (np.asarray(result.source_pixels).reshape(source.n, source.n),
-         source_title, source_extent, "viridis", None, None),
     )
     for ax, (image, title, extent, cmap, vmin, vmax_panel) in zip(axes.flat, panels):
         draw_image_panel(ax, image, title=title, xlabel="arcsec", extent=extent,
                          cmap=cmap, vmin=vmin, vmax=vmax_panel)
+    # Source nodes are not evenly spaced in physical coordinates.
+    source_ax = axes[1, 2]
+    mesh = source_ax.pcolormesh(
+        np.asarray(grid.x_axis), np.asarray(grid.y_axis),
+        np.asarray(result.source_pixels).reshape(source.n, source.n),
+        shading="nearest", cmap="viridis",
+    )
+    source_ax.set(title=source_title, xlabel="arcsec", aspect="equal")
+    fig.colorbar(mesh, ax=source_ax, fraction=0.046, pad=0.04)
     axes[0, 0].set_ylabel("arcsec")
     axes[1, 0].set_ylabel("arcsec")
     with ck.ActiveContext(model):
@@ -393,6 +400,9 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path, *, truth
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     metrics = {
+        "source_grid_type": source.source_grid_type,
+        "source_x_arcsec": np.asarray(grid.x_axis).tolist(),
+        "source_y_arcsec": np.asarray(grid.y_axis).tolist(),
         "chi2": float(diag.chi2),
         "n_data": n_data,
         "chi2_per_data": chi2_per_data,
