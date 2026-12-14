@@ -5,7 +5,7 @@
 **Blocked by:** [02 Reconstruct a fixed scattered source with Cholesky](02-fixed-dense.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 13, 14, 15
 
@@ -13,3 +13,5 @@
 - [ ] Demonstrate signed interpolation without clipping and distinguish insufficient coverage from a dark source.
 
 ## Comments
+
+Claimed on `t3/implement-linear-mls` at integration tip `f92b332`.
