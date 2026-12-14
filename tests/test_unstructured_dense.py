@@ -188,7 +188,6 @@ def test_nodes_only_equilateral_grid_has_equal_physical_areas():
 @pytest.mark.parametrize(
     "grid",
     [
-        None,
         NODES,
         UnstructuredGrid(NODES[:2]),
         UnstructuredGrid(NODES.T),

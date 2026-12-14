@@ -19,6 +19,7 @@ class UnstructuredConfig:
     max_neighbors and max_reg_neighbors bound active interpolation and
     KDE nodes respectively. Each search allows four times as many bin
     candidates per query, with chunk_size queries processed together.
+    Uniform placement uses seed to initialize image-plane anchors once.
     """
 
     placement: str = "uniform"
