@@ -25,6 +25,7 @@ from TinyLensGpu.ForwardSimulation.LensImage.pixelized import (
 )
 from TinyLensGpu.PhysicalModel.LensImage.composite import PhysicalModel
 from TinyLensGpu.utils.inversion.metric_energy import area_precision_diagonal
+from TinyLensGpu.utils.inversion.mls_energy import mls_precision
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
 )
@@ -115,7 +116,8 @@ class PixelizedImageProbModel(ck.Module):
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
         For a fixed unstructured source, supply (x, y) nodes and optional
         positive physical areas. Cholesky supports source-only and joint fits
-        with either MLS order and zero-order regularization. Fixed nodes also
+        with either interpolation order and zero-order or explicitly selected
+        first-order metric regularization. Fixed nodes also
         support source-only NNLS. Only order-zero MLS guarantees nonnegative
         brightness from nonnegative coefficients.
         Mutually exclusive with ``fixed_source_bbox``.
@@ -653,6 +655,9 @@ class PixelizedImageProbModel(ck.Module):
         )
         source = self.source_model
         if isinstance(getattr(source_bbox, "grid", None), UnstructuredGrid):
+            if source.regularization_type == "first-order":
+                prior = mls_precision(source_bbox.grid, source.unstructured_config)
+                return prior.matrix().astype(dtype)
             areas = source_bbox.grid.areas.astype(dtype)
             return jnp.diag(area_precision_diagonal(areas))
         if self.reg_builder is not None:
