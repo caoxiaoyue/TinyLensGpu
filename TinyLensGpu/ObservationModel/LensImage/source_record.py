@@ -104,6 +104,8 @@ def source_fit_record(model, result):
         evidence_logdet="exact",
     )
     if operator and model._unstructured:
+        if model.preconditioner_type == "block":
+            solver["block_size"] = model.block_size
         solver.update({
             name: getattr(model, name)
             for name in (

@@ -175,3 +175,23 @@ def test_shared_partial_probes_cancel_for_negligible_data_precision():
         np.testing.assert_allclose(
             diag.scaled_prior_logdet, diag.scaled_curvature_logdet, atol=1e-8, rtol=0
         )
+
+
+def test_spatial_blocks_preserve_physical_score_and_gradient():
+    with jax.experimental.enable_x64():
+        values = []
+        for preconditioner in ("jacobi", "block"):
+            model = fit(
+                "graph",
+                preconditioner_type=preconditioner,
+                block_size=5,
+                slq_probe_count=4,
+                slq_lanczos_steps=6,
+            )
+            value, grad = jax.jit(jax.value_and_grad(model))(model.get_values())
+            assert value > -1e10 and np.isfinite(grad).all()
+            values.append([value, *grad])
+            if preconditioner == "block":
+                _, diag = model.evaluate_with_diagnostics(model.get_values())
+                assert diag.source_record["solver"]["block_size"] == 5
+        np.testing.assert_allclose(*values, rtol=1e-7, atol=1e-8)
