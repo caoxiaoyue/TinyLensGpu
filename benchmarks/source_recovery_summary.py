@@ -128,6 +128,25 @@ def summarize(rows):
     print("valid failures NRMSE residual flux local peak offset bridge ms clipping")
     for n, m in product(("12", "18"), METHODS):
         report((n, m), [rows[("base", *case, n, m)] for case in scenes])
+    print("Paired noise fields: mean and standard error of field means")
+    for n, m in product(("12", "18"), METHODS):
+        print(n, m, end=" ")
+        for metric in ("nrmse", "flux_bias", "local_bias", "peak_bias", "bridge_bias"):
+            means = []
+            for seed in ("41", "42", "43"):
+                values = [
+                    abs(r[metric])
+                    for k, r in rows.items()
+                    if k in base and k[4] == seed and k[-2:] == (n, m) and metric in r
+                ]
+                if values:
+                    means.append(np.mean(values))
+            if len(means) == 3:
+                print(
+                    f"{metric} {np.mean(means):.4f}±{np.std(means, ddof=1) / np.sqrt(3):.4f}",
+                    end=" ",
+                )
+        print()
     for axis in (1, 2, 3):
         for value, m in product(sorted({k[axis] for k in base}), METHODS):
             report(
