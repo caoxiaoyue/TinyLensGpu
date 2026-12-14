@@ -44,3 +44,10 @@ Integration remained at `1ba12bb9` on the final merge check.
   In a fresh clone without disposable experiments the guide example
   and `cd tests && pytest -q test_repository_boundaries.py` passed.
   All retained compressed records and report links were checked.
+
+### Post-30 review
+
+Implementation `e6ef8ec` on `t3/fix-unstructured-pixelization` started from
+integration `d7d5b71`. The [review verification](../experiments/release/review.md)
+records both review axes, independent suite runs, resource measurements
+and gradient limitations. The prior qualification decision is unchanged.
