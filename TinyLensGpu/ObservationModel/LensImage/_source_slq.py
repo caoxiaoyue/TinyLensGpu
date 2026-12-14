@@ -168,4 +168,9 @@ def scattered_slq(operator, diagonal, probes, steps):
     prior = logdet(reg.prior_matvec, reg.prior_diagonal())
     prior += diagonal.size * jnp.log(operator.data.lambda_reg)
     curvature = logdet(operator.matvec, diagonal)
-    return SourceLogdets(prior, curvature, curvature - prior)
+    ratio = curvature - prior
+    if reg.scale is not None:
+        # Diagnostics follow dense amplitude coordinates z = D s.
+        shift = 2 * jnp.log(reg.scale).sum()
+        prior, curvature = prior - shift, curvature - shift
+    return SourceLogdets(prior, curvature, ratio)

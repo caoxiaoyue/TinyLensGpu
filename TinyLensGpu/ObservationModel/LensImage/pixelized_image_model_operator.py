@@ -58,6 +58,7 @@ from TinyLensGpu.utils.inversion._reg_stencils import reg_matvec_2d
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
     RegData,
+    ScaledScatteredPrecision,
 )
 from .inversion_result import InversionDiagnostics, InversionResult, result_bounds
 from ._evidence_floor import (
@@ -78,7 +79,6 @@ from ._pixelized_regularization import (
     unit_source_prior,
     is_concrete_finite_bbox,
     is_fixed as _is_fixed,
-    adaptive_reg_enabled,
     adaptive_reg_scale,
     prepare_adapt_image,
     project_adapt_image,
@@ -512,11 +512,13 @@ class PixelizedImageProbModelOperator(ck.Module):
             self._has_pos_penalty,
         ) = resolve_position_likelihood_attrs(position_likelihood)
 
+        self._adapt_brightness = prepare_adapt_image(
+            adapt_image, self.image_data, self.noise_map, self.sim_obj,
+            self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
+        )
         if self._unstructured:
             if slq_probing_stride is not None:
                 raise ValueError("Use slq_probe_count for unstructured grids")
-            if adaptive_reg_enabled(self.source_model.adaptive_reg_rho):
-                raise ValueError("Unstructured luminosity weighting requires dense inversion")
             if solver_type != "pcg" or preconditioner_type == "gmg":
                 raise ValueError("Unstructured reconstruction requires Jacobi or block PCG")
             if preconditioner_type == "block":
@@ -575,10 +577,6 @@ class PixelizedImageProbModelOperator(ck.Module):
             if initial.shape != (source_n**2,) or not jnp.all(jnp.isfinite(initial)):
                 raise ValueError("initial_source must contain n² finite node intensities.")
             self._initial_linear = jnp.pad(initial, (0, self.n_lens_light))
-        self._adapt_brightness = prepare_adapt_image(
-            adapt_image, self.image_data, self.noise_map, self.sim_obj,
-            self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
-        )
 
         # Block-diagonal preconditioner settings
         self.block_size = int(block_size)
@@ -955,13 +953,20 @@ class PixelizedImageProbModelOperator(ck.Module):
     def _source_operator(self, bbox, op_data, z_space):
         if self._unstructured:
             grid = bbox.grid
+            scale = self._get_reg_scale(op_data, bbox)
+            inv_scale, _ = safe_inv_scale(scale)
             if self.source_model.regularization_type == "zero-order":
                 prior = PrecisionBands(grid.areas / grid.areas.sum(), (), ())
             else:
                 config = self.source_model.unstructured_config
                 build = {"graph": graph_precision, "mls": mls_precision}
-                prior = build[config.first_order_method](grid, config)
-            reg_data = RegData(scaled_bands=prior)
+                derivative = self.source_model.adaptive_reg_weighting == "derivative"
+                prior = build[config.first_order_method](
+                    grid, config, scale=scale if derivative else None,
+                )
+                if derivative and scale is not None:
+                    prior = ScaledScatteredPrecision(prior, inv_scale)
+            reg_data = RegData(scale, inv_scale, prior)
         else:
             scale = self._get_reg_scale(op_data, bbox)
             reg_data = self._source_prior_data(bbox, scale)
@@ -1003,7 +1008,7 @@ class PixelizedImageProbModelOperator(ck.Module):
 
     def _get_reg_scale(self, op_data=None, bbox=None) -> Array | None:
         """Compute the scale from fixed brightness or this proposal's stencil."""
-        projected_brightness = self._prepared.projected_brightness
+        projected_brightness = None if self._unstructured else self._prepared.projected_brightness
         if self._adapt_brightness is not None and projected_brightness is None:
             if op_data is None:
                 bbox, op_data, _, _, _, _ = self._mapping_terms()
@@ -1569,11 +1574,20 @@ class PixelizedImageProbModelOperator(ck.Module):
         blocks = self.sim_obj.compute_full_data_diagonal(
             data, self.noise_1d, rank=rank, block_size=size,
         )
-        prior = operator.data.regularization.scaled_bands
+        reg = operator.data.regularization
+        prior = reg.scaled_bands
+        # PCG uses physical brightness. Derivative rows already include
+        # luminosity, while node weighting scales both block axes.
+        derivative = isinstance(prior, ScaledScatteredPrecision)
+        if derivative:
+            prior = prior.physical
         reg_blocks = prior_blocks(prior, rank, size)
         idx = jnp.arange(size)
         reg_diag = prior.diagonal.at[groups].get(mode="fill", fill_value=0)
         reg_blocks = reg_blocks.at[:, idx, idx].set(reg_diag)
+        if reg.scale is not None and not derivative:
+            factors = reg.scale.at[groups].get(mode="fill", fill_value=1)
+            reg_blocks *= factors[:, :, None] * factors[:, None, :]
         blocks += operator.data.lambda_reg * reg_blocks
         diag = blocks[:, idx, idx]
         diagonal = diag.ravel()[rank]
@@ -1592,8 +1606,13 @@ class PixelizedImageProbModelOperator(ck.Module):
         # Unsupported required rays have NaN weights even when the transpose
         # drops their sentinel indices. Prior overflow invalidates the
         # diagonal even with supplied areas. Reject both for a zero RHS.
+        scale = operator.data.regularization.scale
+        _, scale_valid = safe_inv_scale(scale)
+        rho_param = self.source_model.adaptive_reg_rho
+        rho = jnp.asarray(getattr(rho_param, "value", rho_param))
         valid = (
-            bbox.grid.valid & jnp.all(jnp.isfinite(data.weights))
+            scale_valid & jnp.isfinite(rho) & (rho >= 0)
+            & bbox.grid.valid & jnp.all(jnp.isfinite(data.weights))
             & jnp.all(jnp.isfinite(diagonal))
             & jnp.isfinite(operator.data.lambda_reg) & (operator.data.lambda_reg > 0)
         )
@@ -1660,7 +1679,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         if not return_details:
             return result
         return result, _EvaluationDetails(
-            None, None, operator.data.lambda_reg, model_source, model_lens, None,
+            None, None, operator.data.lambda_reg, model_source, model_lens, scale,
             evidence_valid, schur_solved, bbox, source_logdets=terms, source_energy=energy,
         )
 
