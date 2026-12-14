@@ -108,7 +108,7 @@ class PixelizedImageProbModel(ck.Module):
         non-negativity on both blocks via NNLS. The NNLS score uses the
         constrained solution with the same full Gaussian determinants as
         Cholesky. It does not integrate a truncated Gaussian. Unstructured
-        joint fits require Cholesky and static unit-amplitude lens-light bases.
+        joint fits require static unit-amplitude lens-light bases.
     lens_light_regularization : float, optional
         Finite positive prior precision for each fitted lens-light intensity
         (default 1e-6), independent of the source regularization strength.
@@ -116,10 +116,10 @@ class PixelizedImageProbModel(ck.Module):
         Pass a reference inversion's ``result.source_grid`` to freeze both
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
         For a fixed unstructured source, supply (x, y) nodes and optional
-        positive physical areas. Cholesky supports source-only and joint fits
+        positive physical areas. Both solvers support source-only and joint fits
         with either interpolation order and zero-order or explicitly selected
-        first-order metric regularization. Fixed nodes also
-        support source-only NNLS. Only order-zero MLS guarantees nonnegative
+        first-order metric regularization.
+        Only order-zero MLS guarantees nonnegative
         brightness from nonnegative coefficients.
         Mutually exclusive with ``fixed_source_bbox``.
     image_plane_anchors : array_like, optional
@@ -227,12 +227,6 @@ class PixelizedImageProbModel(ck.Module):
         self.sim_obj = PixelizedLensSimulator(
             self.phys_model, sim_config,
         )
-        if getattr(self.source_model, "unstructured_config", None) is not None:
-            if solver_type == "nnls":
-                if self.sim_obj.has_lens_light:
-                    raise ValueError("Dense unstructured NNLS requires source-only inversion")
-                if fixed_source_grid is None:
-                    raise ValueError("Dense unstructured NNLS requires fixed_source_grid")
         self._fixed_source_bbox = self.sim_obj.grid_builder.fixed_bounds(
             self._validate_fixed_source_bbox(fixed_source_bbox)
         )
@@ -531,6 +525,10 @@ class PixelizedImageProbModel(ck.Module):
             linear_z, _ = fnnls_jax(Z_aug, x_aug)
             if getattr(self.source_model, "unstructured_config", None) is not None:
                 linear_z, solver_info = refine_nnls(curvature, rhs_work, linear_z)
+                # Keep the primal fit at transitions but reject amplitude derivatives too.
+                linear_z = penalize_invalid_evidence(
+                    linear_z, solver_info.gradient_valid, linear_z,
+                )
         else:
             linear_z = jsl.cho_solve((chol, True), rhs_work)
 

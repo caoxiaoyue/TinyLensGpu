@@ -8,6 +8,13 @@ from TinyLensGpu.Inference.param_u import ParamU
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig, MixtureCDFGrid
 from TinyLensGpu.utils.provenance import artifact_fingerprint
 
+_PNPG_FIELDS = (
+    "pnpg_max_iter",
+    "pnpg_rtol",
+    "pnpg_power_iter",
+    "pnpg_comp_rel_tol",
+)
+
 _OPERATOR_FIELDS = (
     "block_size",
     "preconditioner_type",
@@ -16,10 +23,7 @@ _OPERATOR_FIELDS = (
     "slq_seed",
     "slq_probing_stride",
     "slq_lanczos_steps",
-    "pnpg_max_iter",
-    "pnpg_rtol",
-    "pnpg_power_iter",
-    "pnpg_comp_rel_tol",
+    *_PNPG_FIELDS,
     "schur_apg_max_iter",
     "schur_apg_rtol",
     "schur_apg_polish",
@@ -104,6 +108,8 @@ def source_fit_record(model, result):
         evidence_logdet="exact",
     )
     if operator and model._unstructured:
+        if model.solver_type == "pnpg":
+            solver.update({name: getattr(model, name) for name in _PNPG_FIELDS})
         if model.preconditioner_type == "block":
             solver["block_size"] = model.block_size
         solver.update({
