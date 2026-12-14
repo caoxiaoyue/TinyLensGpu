@@ -63,10 +63,11 @@ class InversionResult(NamedTuple):
     NNLS fits. Other dense fits return None. Operator failures zero the reconstruction.
     Dense reconstruction retains its existing numerical-failure behavior.
     ``log_evidence`` is ``None`` when only reconstruction was requested.
+    Source-only FITS imports have no detector model image.
     """
 
     log_evidence: Array | None
-    model_image: Array
+    model_image: Array | None
     source_pixels: Array
     lens_amplitudes: Array | None
     source_bbox: tuple[Array, Array, Array, Array]
@@ -76,7 +77,7 @@ class InversionResult(NamedTuple):
     def from_unstructured(
         cls,
         log_evidence: Array | None,
-        model_image: Array,
+        model_image: Array | None,
         source_pixels: Array,
         lens_amplitudes: Array | None,
         source_grid: UnstructuredGrid,
@@ -121,6 +122,24 @@ class InversionResult(NamedTuple):
         return jnp.where(valid, values, jnp.nan).reshape(x.shape), valid.reshape(
             x.shape
         )
+
+    def grid_diagnostic_maps(self, x, y):
+        """Inspect an unstructured grid at broadcast source coordinates.
+
+        Pass x[None, :] and y[:, None] for a raster. Density is the raw
+        Wendland envelope sum. Support radius uses coordinate units. Area
+        is the normalized kernel average of physical node areas, NaN
+        without coverage. Candidate overflow makes density and radius
+        unknown (NaN) and neighbor count unavailable (-1). Coverage tests
+        geometry independently of the reconstructed intensities.
+        """
+        grid = self.source_grid
+        if not isinstance(grid, UnstructuredGrid):
+            raise ValueError("Diagnostic maps require an unstructured grid")
+        x, y = jnp.broadcast_arrays(jnp.asarray(x), jnp.asarray(y))
+        mapping = SparseWendlandMapping(grid, self.source_bbox.config)
+        fields = mapping.diagnostic_maps(x.ravel(), y.ravel())
+        return {key: value.reshape(x.shape) for key, value in fields.items()}
 
     def rasterize_source(self, shape=(256, 256), *, extent=None):
         """Return (brightness, valid) at physical pixel centers.
@@ -189,8 +208,8 @@ class InversionDiagnostics:
     ``evidence_approximation``. For unstructured NNLS, ``gradient_valid``
     requires valid evidence and a stable active set. None means unchecked.
     For dense scattered fits with valid node geometry, grid_diagnostics
-    reports required and uncovered subray counts, maximum candidate and
-    active counts, and separate candidate and active overflow flags.
+    reports node and subray counts, area statistics, neighbor use and
+    separate candidate and active overflow flags.
     """
 
     valid: bool

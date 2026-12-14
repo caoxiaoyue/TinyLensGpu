@@ -184,3 +184,51 @@ def test_mass_trial_can_overflow_after_a_valid_preflight():
         _, diagnostic = model.evaluate_with_diagnostics(trial)
         assert diagnostic.valid != overflow
         assert diagnostic.grid_diagnostics["active_overflow"] == overflow
+
+
+def test_grid_diagnostics_summarize_node_areas_and_neighbor_use_without_maps():
+    model = fit([[0.0, 0.0], [0.1, 0.0], [2.0, 0.0]], 3, area=0.25)
+    stats = jax.jit(model.grid_diagnostics)()
+    assert all(np.ndim(value) == 0 for value in stats.values())
+    assert stats["n_nodes"] == 3
+    assert stats["required_rays"] == 1
+    assert stats["mean_neighbors"] == stats["max_neighbors"] == 2
+    assert stats["min_area"] == stats["mean_area"] == stats["max_area"] == 0.25
+    assert stats["total_area"] == 0.75
+
+
+def test_source_diagnostic_maps_show_support_and_area_independently_of_light():
+    grid = UnstructuredGrid(
+        jnp.array([[0.0, 0.0], [1.0, 0.0], [4.0, 0.0]]),
+        jnp.array([0.5, 1.5, 1.0]),
+    )
+    result = InversionResult.from_unstructured(
+        None,
+        jnp.zeros((1, 1)),
+        jnp.zeros(3),
+        None,
+        grid,
+        None,
+        config=UnstructuredConfig(bandwidth_scale=1, chunk_size=3),
+    )
+    x = jnp.array([0.5, 4.0, 9.0])
+    y = jnp.array([[0.0], [0.1]])
+    maps = jax.jit(result.grid_diagnostic_maps)(x, y)
+    assert all(field.shape == (2, 3) for field in maps.values())
+    np.testing.assert_array_equal(maps["coverage"], result.evaluate_source(x, y)[1])
+    np.testing.assert_array_equal(maps["neighbors"][0], [2, 1, 0])
+    np.testing.assert_allclose(maps["area"][0], [1, 1, np.nan])
+    np.testing.assert_allclose(maps["density"][0, 1:], [1, 0])
+    np.testing.assert_allclose(maps["support_radius"][0], [1, 1, 1.18])
+    narrow = InversionResult.from_unstructured(
+        None,
+        result.model_image,
+        result.source_pixels,
+        None,
+        grid,
+        None,
+        config=UnstructuredConfig(bandwidth_scale=1, max_neighbors=1),
+    )
+    overflow = narrow.grid_diagnostic_maps(0.5, 0.0)
+    assert overflow["active_overflow"] and not overflow["candidate_overflow"]
+    assert not overflow["coverage"] and np.isnan(overflow["area"])

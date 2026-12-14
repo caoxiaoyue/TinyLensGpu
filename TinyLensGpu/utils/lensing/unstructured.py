@@ -179,7 +179,7 @@ def _adaptive_radius(distance2, present, base):
     envelope = _wendland(distance2, _DENSITY_ENVELOPE * base)
     density = jnp.where(present, envelope, 0).sum(axis=1, keepdims=True)
     deficit = jnp.maximum(1 - density / 0.25, 0)
-    return base * (1 + 0.18 * deficit**3)
+    return base * (1 + 0.18 * deficit**3), density
 
 
 @dataclass(frozen=True)
@@ -195,7 +195,7 @@ class FixedWendlandMapping:
         delta = rays[:, None, :] - self.grid.nodes
         radius = self.config.bandwidth_scale * jnp.sqrt(jnp.mean(self.grid.areas))
         distance2 = jnp.sum(delta**2, axis=-1)
-        radius = _adaptive_radius(distance2, True, radius)
+        radius, _ = _adaptive_radius(distance2, True, radius)
         kernel = _wendland(distance2, radius)
         weights, valid = _mls(delta, radius, kernel, self.config.mls_order)
         indices = jnp.broadcast_to(jnp.arange(kernel.shape[1]), kernel.shape)
@@ -284,7 +284,9 @@ def _local_queries(nodes, rays, radius, width, chunk_size, evaluate, *, adaptive
         ids = permutation[position]
         distance2 = jnp.sum((points[:, None] - nodes[ids]) ** 2, axis=-1)
         present = slot < ends[:, 2:]
-        support = _adaptive_radius(distance2, present, radius) if adaptive else radius
+        support = radius
+        if adaptive:
+            support, density = _adaptive_radius(distance2, present, radius)
         inside = present & (distance2 < support**2)
         candidates = ends[:, 2]
         candidate_overflow = candidates > capacity
@@ -298,7 +300,7 @@ def _local_queries(nodes, rays, radius, width, chunk_size, evaluate, *, adaptive
         delta = jnp.where(active[..., None], points[:, None] - nodes[indices], 0)
         kernel = jnp.where(active, _wendland(jnp.sum(delta**2, axis=-1), support), 0)
         if adaptive:
-            return evaluate(delta, kernel, indices, support), (candidates, count)
+            return evaluate(delta, kernel, indices, support, density), (candidates, count)
         return evaluate(delta, kernel, indices), overflow
 
     chunk = min(chunk_size, max(1, len(rays)))
@@ -329,7 +331,7 @@ class SparseWendlandMapping:
     def diagnostics(self, x, y, required=None):
         """Summarize required rays without retaining an MLS table or fitting slopes.
 
-        max_neighbors counts active nodes only for complete candidate sets.
+        Neighbor statistics count active nodes only for complete candidate sets.
         Overflowing rays are excluded from the insufficient coverage count.
         """
         total, (candidates, count) = self._query(x, y, None, normalization_only=True)
@@ -339,7 +341,16 @@ class SparseWendlandMapping:
         candidate = required & (candidates > 4 * width)
         active = required & (count > width)
         uncovered = required & ~candidate & ~active & ~(total > _MIN_NORMALIZATION)
+        complete = required & ~candidate
+        areas = jnp.asarray(self.grid.areas)
         return {
+            "n_nodes": jnp.asarray(len(areas)),
+            "min_area": areas.min(),
+            "max_area": areas.max(),
+            "mean_area": areas.mean(),
+            "total_area": areas.sum(),
+            "mean_neighbors": jnp.where(complete, count, 0).sum()
+            / jnp.maximum(complete.sum(), 1),
             "valid": self.grid.valid & ~jnp.any(candidate | active | uncovered),
             "required_rays": required.sum(),
             "uncovered_rays": uncovered.sum(),
@@ -349,16 +360,38 @@ class SparseWendlandMapping:
             "max_neighbors": jnp.max(jnp.where(required, count, 0), initial=0),
         }
 
+    def diagnostic_maps(self, x, y):
+        """Inspect local support without fitting slopes or sampling brightness."""
+        fields, (candidates, count) = self._query(x, y, None, maps=True)
+        total, area_sum, support, density = fields
+        width = self.config.max_neighbors
+        candidate = candidates > 4 * width
+        active = count > width
+        covered = self.grid.valid & ~candidate & ~active & (total > _MIN_NORMALIZATION)
+        return {
+            "density": jnp.where(candidate, jnp.nan, density),
+            "support_radius": jnp.where(candidate, jnp.nan, support),
+            "area": jnp.where(covered, area_sum / jnp.where(covered, total, 1), jnp.nan),
+            "neighbors": jnp.where(candidate, -1, count),
+            "candidates": candidates,
+            "candidate_overflow": candidate,
+            "active_overflow": active,
+            "coverage": covered,
+        }
+
     def sample(self, x, y, pixels):
         """Gather within chunks to avoid retaining whole-raster stencils."""
         samples, _ = self._query(x, y, jnp.asarray(pixels))
         return samples
 
-    def _query(self, x, y, pixels, *, normalization_only=False):
+    def _query(self, x, y, pixels, *, normalization_only=False, maps=False):
         config = self.config
         radius = config.bandwidth_scale * jnp.sqrt(jnp.mean(self.grid.areas))
 
-        def interpolate(delta, kernel, indices, support):
+        def interpolate(delta, kernel, indices, support, density):
+            if maps:
+                area_sum = (kernel * jnp.asarray(self.grid.areas)[indices]).sum(axis=1)
+                return kernel.sum(axis=1), area_sum, support[:, 0], density[:, 0]
             if normalization_only:
                 return kernel.sum(axis=1)
             weights, valid = _mls(delta, support, kernel, config.mls_order)
