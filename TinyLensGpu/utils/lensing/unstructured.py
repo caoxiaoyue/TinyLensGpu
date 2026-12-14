@@ -13,9 +13,12 @@ import jax.numpy as jnp
 class UnstructuredConfig:
     """Scattered grid settings for dynamic and fixed dense fits.
 
-    The full-node reference uses bandwidth_scale times sqrt(mean area)
+    The mapping uses bandwidth_scale times sqrt(mean area)
     for interpolation. For nodes without areas, the KDE radius is
     reg_bandwidth_scale times centered RMS radius divided by sqrt(N).
+    max_neighbors and max_reg_neighbors bound active interpolation and
+    KDE nodes respectively. Each search allows four times as many bin
+    candidates per query, with chunk_size queries processed together.
     Uniform placement uses seed to initialize image-plane anchors once.
     """
 
@@ -66,15 +69,22 @@ class UnstructuredGrid(NamedTuple):
     areas: jax.Array | None = None
 
     def with_areas(self, config: UnstructuredConfig):
-        """Use supplied areas or a provisional full-node inverse KDE for small fits."""
+        """Use supplied areas or the provisional compact inverse KDE."""
         if self.areas is not None:
             return self
         centered = self.nodes - self.nodes.mean(axis=0)
         spacing = jnp.sqrt(jnp.sum(centered**2)) / self.nodes.shape[0]
         radius = config.reg_bandwidth_scale * spacing
-        delta = self.nodes[:, None, :] - self.nodes
-        density = _wendland(jnp.sum(delta**2, axis=-1), radius).sum(axis=1)
-        return self._replace(areas=jnp.pi * radius**2 / (7 * density))
+        density, overflow = _local_queries(
+            self.nodes,
+            self.nodes,
+            radius,
+            config.max_reg_neighbors,
+            config.chunk_size,
+            lambda delta, kernel, indices: kernel.sum(axis=1),
+        )
+        areas = jnp.pi * radius**2 / (7 * jnp.where(overflow, 1, density))
+        return self._replace(areas=jnp.where(overflow, jnp.nan, areas))
 
     @property
     def valid(self):
@@ -134,22 +144,141 @@ class FixedWendlandMapping:
         delta = rays[:, None, :] - self.grid.nodes
         radius = self.config.bandwidth_scale * jnp.sqrt(jnp.mean(self.grid.areas))
         kernel = _wendland(jnp.sum(delta**2, axis=-1), radius)
-        total = kernel.sum(axis=1, keepdims=True)
-        valid = total > jnp.finfo(kernel.dtype).eps
-        weights = kernel / jnp.where(valid, total, 1)
-        if self.config.mls_order == 1:
-            # Centering eliminates the free intercept from the normal equations.
-            offsets = delta / radius
-            mean = jnp.sum(weights[..., None] * offsets, axis=1, keepdims=True)
-            centered = offsets - mean
-            weighted = weights[..., None] * centered
-            covariance = jnp.swapaxes(centered, 1, 2) @ weighted
-            # Penalize only dimensionless slopes, including for rank-one clouds.
-            ridge = 1e-7 * jnp.eye(2, dtype=weights.dtype)
-            correction = jnp.linalg.solve(covariance + ridge, jnp.swapaxes(mean, 1, 2))
-            adjustment = (weighted @ correction)[..., 0]
-            # Remove roundoff in the zero-sum correction near collinearity.
-            weights = weights * (1 + adjustment.sum(axis=1, keepdims=True)) - adjustment
-        weights = jnp.where(valid, weights, jnp.nan)
+        weights, valid = _mls(delta, radius, kernel, self.config.mls_order)
         indices = jnp.broadcast_to(jnp.arange(kernel.shape[1]), kernel.shape)
         return weights, indices, valid[:, 0]
+
+
+@jax.default_matmul_precision("highest")
+def _mls(delta, radius, kernel, order):
+    total = kernel.sum(axis=1, keepdims=True)
+    valid = total > jnp.finfo(kernel.dtype).eps
+    weights = kernel / jnp.where(valid, total, 1)
+    if order == 1:
+        # Centering eliminates the free intercept from the normal equations.
+        offsets = delta / radius
+        mean = jnp.sum(weights[..., None] * offsets, axis=1, keepdims=True)
+        centered = offsets - mean
+        weighted = weights[..., None] * centered
+        covariance = jnp.swapaxes(centered, 1, 2) @ weighted
+        # Penalize only dimensionless slopes, including for rank-one clouds.
+        ridge = 1e-7 * jnp.eye(2, dtype=weights.dtype)
+        correction = jnp.linalg.solve(covariance + ridge, jnp.swapaxes(mean, 1, 2))
+        adjustment = (weighted @ correction)[..., 0]
+        # Remove roundoff in the zero-sum correction near collinearity.
+        weights = weights * (1 + adjustment.sum(axis=1, keepdims=True)) - adjustment
+        # Fused FP32 reductions can round the two corrections differently.
+        weights /= jnp.where(valid, weights.sum(axis=1, keepdims=True), 1)
+    weights = jnp.where(valid, weights, jnp.nan)
+    return weights, valid
+
+
+def _row_spans(cells, queries):
+    """Binary search three rows of three cells without packing coordinates."""
+    x, y = queries.T
+    rows = y[:, None] + jnp.arange(-1, 2)
+    left = jnp.stack((x - 1, x + 2), axis=-1)[:, None, :]
+
+    # Lexicographic lower bounds for both ends of each half-open span.
+    def bisect(_, bounds):
+        lo, hi = bounds
+        mid = (lo + hi) // 2
+        cell = cells[mid]
+        before = (cell[..., 1] < rows[..., None]) | (
+            (cell[..., 1] == rows[..., None]) & (cell[..., 0] < left)
+        )
+        return jnp.where(before & (lo < hi), mid + 1, lo), jnp.where(before, hi, mid)
+
+    lo = jnp.zeros((len(x), 3, 2), dtype=jnp.int32)
+    ends, _ = jax.lax.fori_loop(
+        0, len(cells).bit_length(), bisect, (lo, lo + len(cells))
+    )
+    return ends[..., 0], ends[..., 1] - ends[..., 0]
+
+
+def _local_queries(nodes, rays, radius, width, chunk_size, evaluate):
+    """Search one chunk at a time, rematerializing candidates in reverse mode."""
+    nodes = jnp.asarray(nodes)
+    n = len(nodes)
+    width = min(width, n)
+    capacity = min(4 * width, n)
+
+    def bins(points):
+        # Saturate extreme cells before integer conversion. This may add
+        # candidates but cannot wrap a cell or lose a neighboring node.
+        return jnp.clip(jnp.floor(points / radius), -(2**30), 2**30).astype(jnp.int32)
+
+    cells = bins(nodes)
+    permutation = jnp.lexsort(cells.T).astype(jnp.int32)
+    cells = cells[permutation]
+
+    @jax.checkpoint
+    def query(points):
+        starts, lengths = _row_spans(cells, bins(points))
+        ends = jnp.cumsum(lengths, axis=1, dtype=jnp.int32)
+        slot = jnp.arange(capacity, dtype=jnp.int32)[None, :]
+        # Concatenate the three spans inside the bounded candidate buffer.
+        offset = starts + lengths - ends
+        position = slot + jnp.where(
+            slot < ends[:, :1],
+            offset[:, :1],
+            jnp.where(slot < ends[:, 1:2], offset[:, 1:2], offset[:, 2:]),
+        )
+        ids = permutation[position]
+        distance2 = jnp.sum((points[:, None] - nodes[ids]) ** 2, axis=-1)
+        inside = (slot < ends[:, 2:]) & (distance2 < radius**2)
+        overflow = (ends[:, 2] > capacity) | (inside.sum(axis=1) > width)
+        # Keep original coefficient order across changes in bin membership.
+        selected = -jax.lax.top_k(jnp.where(inside, -ids, -n), width)[0]
+        active = (selected < n) & ~overflow[:, None]
+        indices = jnp.where(active, selected, 0)
+        delta = jnp.where(active[..., None], points[:, None] - nodes[indices], 0)
+        kernel = jnp.where(active, _wendland(jnp.sum(delta**2, axis=-1), radius), 0)
+        return evaluate(delta, kernel, indices), overflow
+
+    chunk = min(chunk_size, max(1, len(rays)))
+    padded = jnp.pad(rays, ((0, -len(rays) % chunk), (0, 0)))
+    result = jax.lax.map(query, padded.reshape(-1, chunk, 2))
+    return jax.tree_util.tree_map(
+        lambda a: a.reshape((-1, *a.shape[2:]))[: len(rays)], result
+    )
+
+
+@dataclass(frozen=True)
+class SparseWendlandMapping:
+    """Fixed-width local MLS tables for gather and transpose scatter."""
+
+    grid: UnstructuredGrid
+    config: UnstructuredConfig
+
+    def stencil(self, x, y, *, interpolation):
+        stencil, _ = self.stencil_with_overflow(x, y)
+        return stencil
+
+    def stencil_with_overflow(self, x, y):
+        """Return the usual stencil plus a per-ray capacity failure flag."""
+        return self._query(x, y, None)
+
+    def sample(self, x, y, pixels):
+        """Gather within chunks to avoid retaining whole-raster stencils."""
+        samples, _ = self._query(x, y, jnp.asarray(pixels))
+        return samples
+
+    def _query(self, x, y, pixels):
+        config = self.config
+        radius = config.bandwidth_scale * jnp.sqrt(jnp.mean(self.grid.areas))
+
+        def interpolate(delta, kernel, indices):
+            weights, valid = _mls(delta, radius, kernel, config.mls_order)
+            if pixels is not None:
+                return jnp.sum(weights * pixels[indices], axis=-1), valid[:, 0]
+            return weights, indices, valid[:, 0]
+
+        return _local_queries(
+            self.grid.nodes,
+            jnp.stack((x, y), axis=-1),
+            radius,
+            config.max_neighbors,
+            config.chunk_size,
+            interpolate,
+        )
