@@ -207,8 +207,8 @@ class PixelizedSourceModel(ck.Module):
                 raise ValueError("Unstructured fits require Wendland interpolation")
             if regularization_type not in ("zero-order", "first-order") or regularization_geometry != "metric_energy":
                 raise ValueError("Unstructured fits require zero-order or first-order metric_energy regularization")
-            if regularization_type == "first-order" and unstructured_config.first_order_method != "mls":
-                raise ValueError("Select first_order_method='mls' for first-order regularization")
+            if regularization_type == "first-order" and unstructured_config.first_order_method is None:
+                raise ValueError("Select first_order_method='mls' or 'graph' for first-order regularization")
             if isinstance(adaptive_reg_rho, ParamU) or adaptive_reg_rho != 0 or adaptive_reg_projection_n is not None:
                 raise ValueError("Unstructured luminosity weighting is not supported")
             n_int = None
