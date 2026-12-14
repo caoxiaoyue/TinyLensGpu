@@ -6,7 +6,10 @@
 [Integrated results and limitations](../../docs/validation/unstructured-release.md) ·
 [Fresh qualification commands](experiments/release/README.md)
 
-Start with ticket 01. Read the parent specification and every prerequisite before claiming work. Each ticket owns its state. Record commands, input generation, model settings, results and retained evidence under Comments. Keep timing, example and core verification in separate processes. Use synthetic scenes and the project environment described in [agent guidance](../../AGENTS.md).
+All 30 tickets are resolved. [Completion record](spec.md#comments) and
+[post-review verification](experiments/release/review.md) describe the
+remaining limitations. Unstructured inference is experimental. Neither
+graph nor MLS qualified as a first-order default.
 
 ## Delivery order
 

@@ -1,7 +1,7 @@
 # Differentiable sparse unstructured source pixelization
 
 **Status:** ready-for-agent
-**State:** open
+**State:** resolved
 
 ## Problem Statement
 
@@ -107,3 +107,22 @@ Dynamic triangulation, explicit Voronoi source reconstruction, all-pairs Gaussia
 ## Further Notes
 
 ADRs 0007 and 0008 record the architecture and prior principles. The agreed numerical targets apply to the stated configurations. Earlier exploratory results motivate the design and do not establish release performance. Record the selected CVT correction, mixing, radii, areas, slope stabilization, prior discretization and damping, luminosity aggregation, preconditioning, strength range, SLQ budget and capacities with reproducible qualification evidence. Keep the spec open until the dependent implementation and verification records are resolved.
+
+## Comments
+
+Reviewed all [30 tickets](README.md#delivery-order) through `a29b4be`.
+All are resolved, with verification recorded for 61 acceptance criteria
+covering all 39 stories. [Ticket 30](issues/30-release.md) resolved the
+[qualification decision](../../docs/validation/unstructured-release.md)
+in `d7d5b71` under the fallback for cases where neither prior qualifies.
+**Unstructured inference remains experimental. There is no first-order
+default.** Users must explicitly select graph or MLS for first order.
+
+The [rechecks](experiments/release/review.md) after `e6ef8ec` passed
+296 unstructured core tests and four demo tests in isolated runs.
+On the 2048² SIS with 20,000 supplied anchors and one 24 GiB RTX 3090,
+graph produced finite evidence and gradients. MLS exhausted 400 PCG
+iterations. Both FP32 operators missed the EPL gradient targets at
+constructor settings. Coverage gaps, strength clipping and slope bias
+remain unresolved in the recovery studies. The [wider suites](experiments/release/suites.md)
+still have reproduced legacy failures and missing example dependencies.
