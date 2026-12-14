@@ -5,7 +5,7 @@
 **Blocked by:** [08 Preserve gradients and diagnose inadequate coverage](08-coverage.md), [23 Inspect native nodes and continuous source maps](23-queries.md)
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 [Specification](../spec.md) · User stories 32, 35, 36
 
@@ -13,3 +13,5 @@
 - [ ] Report scalar counts, neighbor use and area statistics. Generate density, area, support, neighbor and coverage maps on demand without routine likelihood overhead.
 
 ## Comments
+
+Claimed on `t3/fits-interpolation-diagnostics` from integration tip `8aa5366`.
