@@ -25,7 +25,7 @@ def explicit_prior(nodes, areas, scale, damping):
 
 
 def test_sparse_action_and_normalization_under_dilation():
-    from TinyLensGpu.utils.inversion.mls_energy import mls_gradient_prior
+    from TinyLensGpu.utils.inversion.mls_energy import mls_precision
 
     cloud = np.array([[0, 0], [0, 0], [0.3, 0.1], [0.1, 0.4], [0.4, 0.5]])
     nodes = np.vstack((cloud, cloud + [4, 0]))
@@ -44,8 +44,8 @@ def test_sparse_action_and_normalization_under_dilation():
         expected = explicit_prior(nodes, areas, 1.5, 1e-3)
         for k in (1.0, 0.003, 71.0):
             grid = UnstructuredGrid(jnp.asarray(k * nodes)).with_areas(config)
-            prior = mls_gradient_prior(grid, config)
-            action = prior.matvec(values)
+            prior = mls_precision(grid, config)
+            action = prior.apply(values)
             np.testing.assert_allclose(action, expected @ values, rtol=1e-9, atol=1e-9)
             assert values @ action == pytest.approx(
                 values @ expected @ values, rel=1e-8
@@ -142,7 +142,7 @@ def test_sis_dense_evidence_and_mass_and_strength_derivatives():
                 np.testing.assert_allclose(grad, fd, rtol=1e-4, atol=1e-8)
 
 
-@pytest.mark.parametrize("damping", [0, -1, np.inf, np.nan])
+@pytest.mark.parametrize("damping", [0, -1, np.inf, np.nan, True])
 def test_first_order_requires_positive_finite_damping(damping):
     with pytest.raises(ValueError, match="first_order_damping"):
         UnstructuredConfig(first_order_method="mls", first_order_damping=damping)
@@ -154,11 +154,21 @@ def test_invalid_first_order_method():
 
 
 def test_collinear_cloud_has_only_damping_for_constant_brightness_in_fp32():
-    from TinyLensGpu.utils.inversion.mls_energy import mls_gradient_prior
+    from TinyLensGpu.utils.inversion.mls_energy import mls_precision
 
     nodes = jnp.asarray([[0, 0], [1, 1.3], [3, 3.9], [5, 6.5]], dtype=jnp.float32)
     config = UnstructuredConfig(first_order_method="mls")
     grid = UnstructuredGrid(nodes).with_areas(config)
-    prior = mls_gradient_prior(grid, config)
+    prior = mls_precision(grid, config)
     constant = jnp.ones(len(nodes), dtype=nodes.dtype)
-    np.testing.assert_allclose(prior.matvec(constant), prior.damping, atol=1e-6)
+    np.testing.assert_allclose(prior.apply(constant), prior.damping, atol=1e-6)
+
+
+def test_completely_coincident_nodes_with_supplied_areas_keep_only_damping():
+    from TinyLensGpu.utils.inversion.mls_energy import mls_precision
+
+    with jax.experimental.enable_x64():
+        grid = UnstructuredGrid(jnp.zeros((3, 2)), jnp.array([1.0, 2.0, 1.0]))
+        config = UnstructuredConfig(first_order_method="mls")
+        prior = mls_precision(grid, config)
+        np.testing.assert_allclose(prior.matrix(), np.diag([0.00025, 0.0005, 0.00025]))

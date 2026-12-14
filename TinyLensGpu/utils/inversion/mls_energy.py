@@ -9,14 +9,14 @@ from TinyLensGpu.utils.lensing.unstructured import _local_queries
 from .metric_energy import area_precision_diagonal
 
 
-class MLSGradientPrior(NamedTuple):
+class MLSPrecision(NamedTuple):
     """Two gradient rows per node, already weighted by sqrt(area)."""
 
     indices: jax.Array
     rows: jax.Array
     damping: jax.Array
 
-    def matvec(self, values):
+    def apply(self, values):
         """Apply the unit-strength precision with local gather and scatter."""
         values = jnp.asarray(values)
         slopes = jnp.sum(self.rows * values[self.indices, None], axis=1)
@@ -34,7 +34,7 @@ class MLSGradientPrior(NamedTuple):
 
 
 @jax.default_matmul_precision("highest")
-def mls_gradient_prior(grid, config):
+def mls_precision(grid, config):
     """Fit dimensionless slopes and convert to physical derivatives."""
     radius = grid.regularization_radius(config)
 
@@ -57,4 +57,4 @@ def mls_gradient_prior(grid, config):
     )
     measure = jnp.where(overflow, jnp.nan, jnp.sqrt(grid.areas))
     damping = config.first_order_damping * area_precision_diagonal(grid.areas)
-    return MLSGradientPrior(indices, gradients * measure[:, None, None], damping)
+    return MLSPrecision(indices, gradients * measure[:, None, None], damping)
