@@ -289,7 +289,7 @@ class StagePosterior:
             parameter.source_convention = (role, deepcopy(metadata["settings"]))
             if parameter.dynamic and parameter.limits is None:
                 parameter.limits = deepcopy(metadata["strengths"][role]["limits"])
-        elif name in ("log_lambda_reg", "adaptive_reg_rho"):
+        elif {name, parameter.name}.intersection({"log_lambda_reg", "adaptive_reg_rho"}):
             raise ValueError("Missing source metadata for strength transfer. Refit the stage.")
         return parameter
 

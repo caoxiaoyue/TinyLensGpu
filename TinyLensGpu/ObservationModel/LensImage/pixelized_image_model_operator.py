@@ -49,7 +49,6 @@ from TinyLensGpu.utils.schur_apg_solver import (
     schur_apg_nnls_solve_with_implicit_grad,
     SchurAPGInfo,
 )
-from TinyLensGpu.utils.inversion.metric_energy import SourceRegularization
 from TinyLensGpu.utils.inversion._reg_stencils import reg_matvec_2d
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
@@ -64,10 +63,12 @@ from ._evidence_floor import (
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
 from ._inversion_score import penalize_invalid_evidence
 from ._overlap_logdet import OverlapLogdet
-from ._source_slq import SourceLogdets, source_slq
+from ._source_slq import SourceLogdets, second_order_slq_method, source_slq
 from ._slq_exact_small import EXACT_SMALL_GRID_MAX_N
 from ._slq_logdet import ProbingSLQLogdet
 from ._pixelized_regularization import (
+    source_grid_valid,
+    unit_source_prior,
     is_concrete_finite_bbox,
     is_fixed as _is_fixed,
     adaptive_reg_scale,
@@ -817,23 +818,11 @@ class PixelizedImageProbModelOperator(ck.Module):
     # Regularization matrix
     # ------------------------------------------------------------------
 
-    def _unit_source_prior(self, bbox, scale):
-        source = self.source_model
-        grid = getattr(bbox, "grid", None)
-        return SourceRegularization(
-            source.n, self.reg_type,
-            regularization_geometry=source.regularization_geometry,
-            adaptive_reg_weighting=source.adaptive_reg_weighting,
-            source_bbox=bbox,
-            source_axes=None if grid is None else (grid.x_axis, grid.y_axis),
-            scale=scale, strength=1.0,
-        )
-
     def _source_prior_data(self, bbox, scale):
         """Bind unit-strength scaled precision to this proposal's physical axes."""
         inv_scale, _ = safe_inv_scale(scale)
         weighted = self.source_model.adaptive_reg_weighting == "derivative" and self.reg_type != "zero-order"
-        prior = self._unit_source_prior(bbox, scale if weighted else None)
+        prior = unit_source_prior(self.source_model, bbox, scale if weighted else None)
         bands = prior.bands(
             dtype=self._reg_dtype(scale, bbox),
             inv_scale=inv_scale if weighted else None,
@@ -1073,7 +1062,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         if data.regularization.scaled_bands is None:
             rows = self.reg_builder.apply_factor_free(response, RegData())
         else:
-            prior = self._unit_source_prior(bbox, data.regularization.scale)
+            prior = unit_source_prior(self.source_model, bbox, data.regularization.scale)
             rows = jax.vmap(prior.apply_factor_free, in_axes=1, out_axes=1)(response_phys)
         source_factor = jnp.sqrt(data.lambda_reg) * rows
         lens_strength = jnp.asarray(self.lens_light_regularization, dtype=residual.dtype)
@@ -1284,6 +1273,25 @@ class PixelizedImageProbModelOperator(ck.Module):
         )
         return reg_data, reg_blocks
 
+    @property
+    def second_order_slq_factorization(self):
+        """Report the selected prior algorithm for second-order SLQ."""
+        if not self._bind_prior:
+            return "cyclic_reduction_qr_fallback"
+
+        # Trace the same precision bands as the solver. Geometry and luminosity
+        # projection can promote float32 observations when x64 is enabled.
+        def diagonal(theta):
+            with ck.ActiveContext(self):
+                if theta.size:
+                    self.fill_params(theta)
+                bbox, op_data, *_ = self._mapping_terms()
+                scale = self._get_reg_scale(op_data, bbox)
+                return self._source_prior_data(bbox, scale).scaled_bands.diagonal
+
+        theta = jnp.zeros(len(self.get_dynamic_params()))
+        return second_order_slq_method(jax.eval_shape(diagonal, theta).dtype)
+
     def _source_slq_terms(self, operator, op_data, bbox, d_lfull, diagonal=None):
         data = operator.data
         reg = data.regularization
@@ -1299,7 +1307,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             return SourceLogdets(prior, prior + ratio, ratio)
 
         if diagonal is None and self.reg_type == "second-order" and (
-            reg.scaled_bands.diagonal.dtype == jnp.float32
+            second_order_slq_method(reg.scaled_bands.diagonal.dtype) == "paired_slq"
         ):
             diagonal = self._source_diagonal(op_data, reg, data.lambda_reg, True)
         return source_slq(
@@ -1576,7 +1584,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         rho_param = self.source_model.adaptive_reg_rho
         rho = jnp.asarray(getattr(rho_param, "value", rho_param))
         prior_valid = (
-            scale_valid & jnp.isfinite(rho) & (rho >= 0)
+            source_grid_valid(bbox) & scale_valid & jnp.isfinite(rho) & (rho >= 0)
             & jnp.isfinite(lambda_reg) & (lambda_reg > 0)
         )
         primary_converged = solver_info.converged & prior_valid

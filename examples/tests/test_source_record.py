@@ -151,13 +151,47 @@ def test_saved_posterior_transfers_strength_to_operator(tmp_path, include_schema
 def test_resume_requires_matching_source_settings():
     from TinyLensGpu.example_support import require_stage_source
 
-    current = PixelizedSourceModel(5)
-    historical = PixelizedSourceModel(
-        5, regularization_geometry="pixel", regularization_type="second-order",
-        adaptive_reg_weighting="node", strength_prior="historical",
+    current = fit()
+    payload = {"extra": {
+        "source_settings": current.source_model.source_settings,
+        "objective": pixelized_objective_provenance(current),
+    }}
+    require_stage_source(payload, fit())
+    for changed in (fit(strength_prior="historical"), fit(fraction=0.3)):
+        with pytest.raises(ValueError, match="objective"):
+            require_stage_source(payload, changed)
+    del payload["extra"]["objective"]
+    with pytest.raises(ValueError, match="objective"):
+        require_stage_source(payload, current)
+
+
+@pytest.mark.parametrize("x64,legacy,method", [
+    (False, False, "paired_slq"),
+    (True, False, "cyclic_reduction"),
+    (False, True, "cyclic_reduction_qr_fallback"),
+])
+def test_second_order_slq_provenance(x64, legacy, method):
+    import jax
+    from TinyLensGpu.Inference import ParamU
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
     )
-    payload = {"extra": {"source_settings": historical.source_settings}}
-    require_stage_source(payload, historical)
-    for cached in (payload, {"extra": {}}):
-        with pytest.raises(ValueError, match="source settings"):
-            require_stage_source(cached, current)
+
+    with jax.experimental.enable_x64(x64):
+        # Traced ray coordinates can promote the precision above the image dtype.
+        image = np.ones((6, 6), dtype=np.float32)
+        source = PixelizedSourceModel(
+            8, regularization_type="second-order",
+            regularization_geometry="pixel" if legacy else "metric_energy",
+            adaptive_reg_weighting="node" if legacy else "derivative",
+        )
+        gamma = ParamU("gamma1", 0.1, prior_settings=(-0.3, 0.3), limits=(-0.5, 0.5))
+        shear = Shear(gamma, 0.03)
+        shear.gamma1.to_dynamic()
+        model = PixelizedImageProbModelOperator(
+            image, image, image[:1, :1], 0.2,
+            PhysicalModel(lens_mass=[shear], source_light=[source]),
+            evidence_logdet="slq",
+        )
+        record = pixelized_objective_provenance(model)
+        assert record["evidence_slq"]["factorization"] == method

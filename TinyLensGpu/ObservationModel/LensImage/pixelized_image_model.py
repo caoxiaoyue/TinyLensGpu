@@ -23,7 +23,6 @@ from TinyLensGpu.ForwardSimulation.LensImage.pixelized import (
     validate_lens_light_regularization,
 )
 from TinyLensGpu.PhysicalModel.LensImage.composite import PhysicalModel
-from TinyLensGpu.utils.inversion.metric_energy import SourceRegularization
 from TinyLensGpu.utils.inversion.regularization import (
     FiniteDifferenceRegularization,
 )
@@ -32,6 +31,8 @@ from .inversion_result import InversionDiagnostics, InversionResult
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
 from ._inversion_score import penalize_invalid_evidence
 from ._pixelized_regularization import (
+    source_grid_valid,
+    unit_source_prior,
     is_concrete_finite_bbox,
     is_fixed as _is_fixed,
     adaptive_reg_scale,
@@ -547,6 +548,7 @@ class PixelizedImageProbModel(ck.Module):
             primary_valid = (
                 jnp.all(jnp.isfinite(linear_params))
                 & jnp.all(jnp.isfinite(model_1d))
+                & source_grid_valid(source_bbox)
                 & scale_valid
                 & jnp.isfinite(rho)
                 & (rho >= 0)
@@ -587,15 +589,7 @@ class PixelizedImageProbModel(ck.Module):
         source = self.source_model
         if self.reg_builder is not None:
             return self.reg_builder.matrix(scale=scale, dtype=dtype)
-        grid = getattr(source_bbox, "grid", None)
-        prior = SourceRegularization(
-            source.n, self.reg_type,
-            regularization_geometry=source.regularization_geometry,
-            adaptive_reg_weighting=source.adaptive_reg_weighting,
-            source_bbox=source_bbox,
-            source_axes=None if grid is None else (grid.x_axis, grid.y_axis),
-            scale=scale, strength=1.0,
-        )
+        prior = unit_source_prior(source, source_bbox, scale)
         return prior.matrix(dtype=dtype)
 
     def _scaled_precision(self, source_bbox, scale):

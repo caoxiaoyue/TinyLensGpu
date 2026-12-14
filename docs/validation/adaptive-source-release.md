@@ -151,3 +151,71 @@ This archive passed the critical-line case and all 16 example checks.
 Plotting emitted deprecation and noninteractive-backend warnings across
 the runs. All four failures in the initial 541-case selection passed on
 focused reruns after the fixes.
+
+## Post-ticket 25 review
+
+The isolated rerun used `git archive ac9d62f` (SHA-256
+`932151ae157e194e2b59a0c52c51850f37caa958fa63134e79dbe36dc5720ccb`)
+and the selection and device assignments under **Isolated checks** above.
+The summary, pytest logs and exit statuses agreed. All 541 cases passed
+on that integration revision, comprising 189 and 181 core cases, 157
+examples, seven focused cases and seven benchmarks. The CLI exited zero
+with log evidence 1034.782 and x spacing 0.01568–0.36435 arcsec. The
+example process reported 15 plotting warnings.
+
+### Review fixes in `15b5bb3`
+
+- A concentrated reference on a 7×7 detector with a 5×5 seed region,
+  12×12 nodes, pixel regularization and bandwidth multiplier 1e-6
+  yielded finite float32 scores even with repeated nodes. Both backends
+  now reject invalid axes in compiled scoring and host diagnostics.
+  Dynamic and fixed maps share the finite, strictly increasing endpoint
+  checks. Dense and operator priors share the unit-strength binding.
+- Posterior transfer checks the destination strength name as well as
+  the recorded name. A metadata-free `lambda_m1` cannot become
+  `log_lambda_reg` through either a fixed or Gaussian transfer.
+- The dense Stage M, joint Stage B and split M1/M2 callers rebuild the
+  current likelihood and compare the stored objective, including its
+  fingerprint. Coverage includes prior, subpixel and mask changes.
+  The three dense lens-subtraction pipelines and the matching operator
+  split workflow share the 30×30 first-order source factory.
+- The no-lens-light scan, posteriors and model arrays link to validated
+  [replay records](../guides/pixelized-replay.md#finding-the-record-in-example-outputs).
+  Simple dense and operator fits also save the diagnostic record.
+- Second-order SLQ provenance follows the solver's precision bands.
+  The 8×8 metric case uses paired probing in float32 and cyclic reduction
+  in float64, including promotion by ray geometry. The historical
+  pixel-unit node-weighted path retains the QR fallback.
+
+No scientific defaults changed. The working-tree CPU runs passed 101
+core checks (`test_dynamic_mixcdf.py`, `test_pixelized_replay.py`,
+`test_matrix_free_source.py`, `test_stage_posterior.py`), 28 example checks
+(dense shared support, source records and SLQ stage cache) and 18 selected
+export and plotting checks during development. The RTX 3090 run passed
+all ten cases in `test_euclid_mock_no_lens_light.py` and
+`test_dense_shared_support.py`. The M0–M3 mock uses controlled posterior
+points with real inversions and both interpolation modes.
+
+The following targeted checks cover the committed implementation. Use
+the activated environment and thread limits above.
+
+```bash
+root=$(mktemp -d)
+git archive 15b5bb3 | tar -xC "$root"
+cd "$root"
+test ! -e workspace
+export PYTHONPATH="$PWD" XLA_PYTHON_CLIENT_PREALLOCATE=false
+(cd tests && JAX_PLATFORMS=cpu pytest -q --tb=short \
+  test_dynamic_mixcdf.py test_pixelized_replay.py \
+  -k 'unrepresentable or fixed_mixcdf_requires or renamed or fresh_uniform_fit or one_offset_seed')
+(cd examples/tests && JAX_PLATFORMS=cpu pytest -q --tb=short \
+  test_source_record.py test_dense_shared_support.py test_pipeline_source_export.py \
+  -k 'second_order_slq or resume_requires or slacs_stage_transition or no_lens_light_reconstruction or dense_simple_script_artifacts')
+(cd tests && CUDA_VISIBLE_DEVICES=0 pytest -q --tb=short test_dynamic_mixcdf.py -k unrepresentable)
+```
+
+The archive passed all seven CPU core cases and all eight CPU example
+cases, with five plotting deprecation warnings. Both compiled invalid-grid
+cases also passed on RTX 3090 device 0. The full 541-case run predates
+the review fixes. This follow-up did not repeat the full selection or the
+scientific qualification studies.

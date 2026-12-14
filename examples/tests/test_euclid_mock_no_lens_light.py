@@ -1,6 +1,7 @@
 """Stage transfer in the standalone Euclid mock pixelized fit."""
 
 import importlib.util
+import pickle
 import runpy
 import sys
 
@@ -9,6 +10,7 @@ import pytest
 from astropy.io import fits
 
 from TinyLensGpu.Inference import StagePosterior
+from TinyLensGpu.ObservationModel.LensImage.source_record import validate_source_record
 
 
 @pytest.mark.integration
@@ -71,6 +73,16 @@ def test_pixelized_fit_reaches_m3_from_mock_fits(examples_dir, tmp_path, monkeyp
     else:
         example.main(data, output)
 
+    for tag in ("m0", "m1", "m2", "m3"):
+        kind = "evidence" if tag == "m0" else "posterior"
+        with np.load(output / f"stage_{tag}_{kind}.npz") as arrays:
+            with (output / arrays["source_record"].item()).open("rb") as stream:
+                record = pickle.load(stream)
+            validate_source_record(record)
+            assert record["source"]["interpolation"] == interpolation
+            assert record["observation"]["nsub"] == 1
+            if tag != "m0":
+                np.testing.assert_allclose(record["theta"], arrays["medians"])
     assert sampled_stages == ["Stage A", "Stage M1", "Stage M2", "Stage M3"]
     assert [mode for mode, _ in operator_inputs] == [interpolation] * 4
     with np.load(output / "stage_m2_posterior.npz") as posterior:

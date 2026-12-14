@@ -31,6 +31,7 @@ from TinyLensGpu.example_support import (
     draw_image_panel,
     posterior_quantiles,
     require_valid_reconstruction,
+    save_source_record,
     source_interpolation_metadata,
     run_sampling,
 )
@@ -229,6 +230,7 @@ result, diagnostics = prob_model.evaluate_with_diagnostics(
 require_valid_reconstruction(
     result, diagnostics, context="plotting reconstruction",
 )
+save_source_record("output_pos_like/source_record.pkl", diagnostics)
 
 xmin, xmax, ymin, ymax = result.source_bbox
 source_pixels_np = np.asarray(result.source_pixels)

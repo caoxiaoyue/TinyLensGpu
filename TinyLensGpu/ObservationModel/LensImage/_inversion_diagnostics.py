@@ -9,6 +9,7 @@ from dataclasses import replace
 import jax.numpy as jnp
 import numpy as np
 
+from ._pixelized_regularization import source_grid_valid
 from .source_record import source_fit_record
 from .inversion_result import InversionDiagnostics, PositionDiagnostics
 
@@ -28,6 +29,8 @@ def reconstruction_diagnostics(model, result, scale) -> InversionDiagnostics:
     reason = None
     if result.solver_info is not None and not bool(result.solver_info.converged):
         reason = f"Operator reconstruction did not converge: {result.solver_info}"
+    if not source_grid_valid(result.source_bbox):
+        reason = "MixCDF axes must be finite, strictly increasing and span their bounds"
     if not finite:
         detail = "Reconstruction contains nonfinite model, source, or lens-light values"
         reason = detail if reason is None else f"{reason}; {detail}"

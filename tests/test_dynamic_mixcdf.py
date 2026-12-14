@@ -64,7 +64,7 @@ def test_sparse_marginals_are_normalized_and_invertible(mix, weight):
 
 
 def _model(reference, interpolation="bilinear", backend=None, *,
-           projection_n=None, rho=0.0, n=7, **kwargs):
+           projection_n=None, rho=0.0, n=7, source_options=None, **kwargs):
     from TinyLensGpu.Inference import ParamU
     from TinyLensGpu.ObservationModel import PixelizedImageProbModel
     from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
@@ -78,6 +78,7 @@ def _model(reference, interpolation="bilinear", backend=None, *,
         log_lambda_reg=0.0,
         source_grid_type="mixture_cdf",
         interpolation=interpolation,
+        **(source_options or {}),
     )
     phys = PhysicalModel(lens_mass=[Shear(gamma, 0.03)], source_light=[source])
     detector = np.zeros((7, 7), bool)
@@ -286,6 +287,8 @@ def test_fixed_mixcdf_requires_complete_consistent_reference_geometry():
         grid._replace(y_map=grid.y_map._replace(coefficients=None)),
         grid._replace(y_axis=grid.y_axis[:-1]),
         grid._replace(x_axis=grid.x_axis[::-1]),
+        grid._replace(y_axis=grid.y_axis.at[-1].set(1.1)),
+        grid._replace(x_axis=grid.x_axis.at[0].set(-jnp.inf)),
         grid._replace(y_map=grid.x_map),
     ):
         with pytest.raises(ValueError, match="fixed_source_grid"):
@@ -392,3 +395,27 @@ def test_mixcdf_projection_uses_unit_coordinates_and_tracks_shear():
         evaluate = jax.jit(score)
         difference = (evaluate(g + step) - evaluate(g - step)) / (2 * step)
         np.testing.assert_allclose(slope, difference, rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operator", [False, True])
+def test_unrepresentable_dynamic_nodes_reject_pixel_evidence(operator):
+    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+        PixelizedImageProbModelOperator,
+    )
+
+    with jax.experimental.disable_x64():
+        reference = np.zeros((7, 7))
+        reference[3, 3] = 10
+        model = _model(
+            reference, n=12, backend=PixelizedImageProbModelOperator if operator else None,
+            source_options=dict(
+                regularization_geometry="pixel",
+                mixture_cdf_config=MixtureCDFConfig(bandwidth_multiplier=1e-6),
+            ),
+        )
+        theta = jnp.array([0.0])
+        result = jax.jit(model.evaluate)(theta)
+        assert result.log_evidence <= -1e10
+        _, info = model.evaluate_with_diagnostics(theta)
+        assert not info.valid and not info.evidence_valid

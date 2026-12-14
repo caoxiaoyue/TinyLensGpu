@@ -438,6 +438,7 @@ def test_simple_plot_block_uses_public_diagnostics(
     exec(compile(ast.Module(body=_simple_plot_block(path), type_ignores=[]),
                  str(path), "exec"), namespace)
     assert _plot_artifacts(tmp)
+    assert list(tmp.glob("output*/source_record.pkl"))
 
 
 @pytest.mark.unit
@@ -717,3 +718,24 @@ def test_simple_plot_overlay_uses_fitted_parameters(
                  str(path), "exec"), namespace)
     assert _plot_artifacts(tmp)
     assert captured["theta_E"] == pytest.approx(0.45)
+
+
+def test_no_lens_light_reconstruction_links_replay_record(tmp_path, monkeypatch):
+    import pickle
+    import numpy as np
+    from examples.pix_src_demo_operator.pipe.no_lens_light import pix_src_fit
+    from TinyLensGpu.ObservationModel.LensImage.source_record import validate_source_record
+
+    model = _small_source_export_model()
+    monkeypatch.setattr(pix_src_fit, "SOURCE_N", 3)
+    point = np.array([0.12, 0.0, 0.6])
+    pix_src_fit.save_reconstruction("M2", model, point, 0.08, tmp_path)
+    with np.load(tmp_path / "stage_m2_model.npz") as arrays:
+        with (tmp_path / str(arrays["source_record"])).open("rb") as stream:
+            record = pickle.load(stream)
+        validate_source_record(record)
+        np.testing.assert_allclose(record["theta"], point)
+        np.testing.assert_allclose(record["grid"].x_axis, arrays["source_x_axis"])
+        np.testing.assert_allclose(record["grid"].y_axis, arrays["source_y_axis"])
+        assert record["source"]["regularization_geometry"] == "pixel"
+        assert record["observation"]["adapt_image"] is not None

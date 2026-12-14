@@ -32,6 +32,7 @@ from TinyLensGpu.example_support import (
     posterior_quantiles,
     draw_image_panel,
     require_valid_reconstruction,
+    save_source_record,
     source_interpolation_metadata,
 )
 from TinyLensGpu.PhysicalModel import PhysicalModel, SIE, GaussianEllipse
@@ -273,6 +274,7 @@ result, diagnostics = prob_model.evaluate_with_diagnostics(
     best_params, include_components=True,
 )
 require_valid_reconstruction(result, diagnostics, context="plotting joint fit")
+save_source_record("output/source_record.pkl", diagnostics)
 source_pixels = result.source_pixels
 lens_amplitudes = result.lens_amplitudes
 xmin, xmax, ymin, ymax = result.source_bbox

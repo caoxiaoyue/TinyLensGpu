@@ -55,6 +55,7 @@ from TinyLensGpu.example_support import (
     draw_image_panel,
     load_stage,
     require_stage_source,
+    stage_source_metadata,
     run_sampling,
     save_stage,
     require_valid_reconstruction,
@@ -799,7 +800,7 @@ def run_stage_m(image_data, noise_map, psf_kernel, feature_mask,
         weights,
         names,
         logz,
-        extra=dict(source_settings=likelihood.source_model.source_settings, medians=medians, time_taken=t1 - t0),
+        extra=dict(**stage_source_metadata(likelihood), medians=medians, time_taken=t1 - t0),
         source_interpolation=likelihood.source_model.interpolation,
     )
     try:
@@ -873,10 +874,25 @@ def main(skip_done: bool = False, *, source_interpolation=None):
 
     # ---- stage M ---------------------------------------------------- #
     time_m = 0.0
+    def current_likelihood():
+        passer_m = StagePosterior(samples_a, weights_a, names_a)
+        return build_stage_m_likelihood(
+            lens_subtracted,
+            noise_map,
+            psf_kernel,
+            feature_mask,
+            passer_m,
+            position_likelihood,
+            circular_mask=circular_mask,
+            **source_options,
+        )
+
+    lkl_m = None
     if skip_done and (OUT_DIR / "stage_m.pkl").exists():
         print("[stage-M] loading cached output/stage_m.pkl")
         d = _load_stage("m", **source_options)
-        require_stage_source(d, _pixelized_source(source_interpolation))
+        lkl_m = current_likelihood()
+        require_stage_source(d, lkl_m)
         samples_m, weights_m, names_m = d["samples"], d["weights"], d["param_names"]
         medians_m = d["extra"]["medians"]
         time_m = d["extra"].get("time_taken", 0.0)
@@ -890,17 +906,8 @@ def main(skip_done: bool = False, *, source_interpolation=None):
         time_m = _load_stage("m", **source_options)["extra"].get("time_taken", 0.0)
 
     if not (OUT_DIR / "stage_m_model.png").exists():
-        passer_m = StagePosterior(samples_a, weights_a, names_a)
-        lkl_m = build_stage_m_likelihood(
-            lens_subtracted,
-            noise_map,
-            psf_kernel,
-            feature_mask,
-            passer_m,
-            position_likelihood,
-            circular_mask=circular_mask,
-            **source_options,
-        )
+        if lkl_m is None:
+            lkl_m = current_likelihood()
         try:
             _plot_pix_stage("stage-M", lkl_m, medians_m, names_m,
                             str(OUT_DIR / "stage_m_model.png"))

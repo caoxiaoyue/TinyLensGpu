@@ -36,6 +36,7 @@ from TinyLensGpu.example_support import (
     posterior_quantiles,
     run_sampling,
     require_valid_reconstruction,
+    save_source_record,
     source_interpolation_metadata,
 )
 from TinyLensGpu.utils import load_lens_data
@@ -251,6 +252,7 @@ result, diagnostics = prob_model.evaluate_with_diagnostics(
     best_params, include_components=True,
 )
 require_valid_reconstruction(result, diagnostics, context="plotting reconstruction")
+save_source_record("output/source_record.pkl", diagnostics)
 
 # Build 2D images
 npix = image_data.shape[0]

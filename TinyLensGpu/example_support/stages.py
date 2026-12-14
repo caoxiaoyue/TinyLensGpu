@@ -128,10 +128,22 @@ def stage_from_payload(payload: dict) -> StagePosterior:
     )
 
 
-def require_stage_source(payload, source):
-    """Guard simple posterior caches without a full pixelized objective."""
-    if (payload.get("extra") or {}).get("source_settings") != source.source_settings:
+def stage_source_metadata(likelihood):
+    """Capture the resolved observation, priors and numerical objective."""
+    from .adaptation import pixelized_objective_provenance
+
+    return dict(
+        source_settings=likelihood.source_model.source_settings,
+        objective=pixelized_objective_provenance(likelihood),
+    )
+
+
+def require_stage_source(payload, likelihood):
+    """Reject legacy or stale fits before reusing their posteriors."""
+    extra = payload.get("extra") or {}
+    expected = stage_source_metadata(likelihood)
+    if any(extra.get(key) != value for key, value in expected.items()):
         raise ValueError(
-            "Missing or incompatible source settings. Refit without --skip-done "
-            "or replay the original source configuration."
+            "Missing or incompatible source settings or objective. Refit without "
+            "--skip-done or replay the original configuration."
         )
