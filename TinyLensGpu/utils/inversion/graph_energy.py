@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 
 from TinyLensGpu.utils.lensing.unstructured import _local_queries
+
 from .metric_energy import area_precision_diagonal
 
 
@@ -57,7 +58,10 @@ def graph_precision(grid, config, *, scale=None):
     def edges(delta, kernel, indices):
         measure = kernel * areas[indices]
         moment = (measure * jnp.sum((delta / radius) ** 2, axis=-1)).sum(axis=1)
-        denominator = jnp.hypot(moment, 1e-3 * measure.sum(axis=1))
+        # Real rows include their own node. Zero-padded queries can be
+        # outside every kernel, where even a discarded 0/0 poisons the VJP.
+        mass = measure.sum(axis=1)
+        denominator = jnp.hypot(moment, 1e-3 * jnp.where(mass == 0, 1, mass))
         return indices, measure / denominator[:, None]
 
     (indices, factors), overflow = _local_queries(
