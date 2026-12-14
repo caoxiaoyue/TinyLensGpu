@@ -123,10 +123,15 @@ class PixelizedImageProbModel(ck.Module):
         back-projects them to an unstructured source grid. To freeze a
         projection, pass its result.source_grid as fixed_source_grid instead.
         With neither input, unstructured fits place n_nodes anchors once
-        by uniform image-plane centroidal Voronoi relaxation on unmasked
+        by image-plane centroidal Voronoi relaxation on unmasked
         source_seed_mask pixels (the fitted pixels by default). The seed
         in UnstructuredConfig controls initialization. Noise, adapt_image,
-        PSF halo and nsub do not affect this placement.
+        PSF halo and nsub do not affect default uniform placement.
+    source_seed_weights : array_like, optional
+        Nonnegative native pixel weights for custom placement.
+    source_seed_image : array_like, optional
+        Native brightness reference for brightness or SNR placement. Defaults
+        to adapt_image. Does not change luminosity-weighted regularization.
     fixed_source_bbox : tuple, optional
         Fixed square ``(xmin, xmax, ymin, ymax)`` for uniform grids. When
         no geometry is supplied, infer a bbox from seed rays (fixed-mass
@@ -179,6 +184,8 @@ class PixelizedImageProbModel(ck.Module):
         source_bbox_outlier_frac: float = 0.0,
         *,
         fixed_source_grid: MixtureCDFGrid | UnstructuredGrid | None = None,
+        source_seed_image: Union[np.ndarray, Array, None] = None,
+        source_seed_weights: Union[np.ndarray, Array, None] = None,
         image_plane_anchors: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
         source_support_mask: Union[np.ndarray, Array, None] = None,
@@ -208,6 +215,8 @@ class PixelizedImageProbModel(ck.Module):
             source_support_mask=source_support_mask,
             fixed_source_grid=fixed_source_grid,
             image_plane_anchors=image_plane_anchors,
+            source_seed_image=source_seed_image,
+            source_seed_weights=source_seed_weights,
             adapt_image=adapt_image,
             noise_map=self.noise_map,
         )

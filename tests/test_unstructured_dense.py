@@ -39,7 +39,6 @@ def test_scattered_count_and_immutable_configuration():
         {"n_nodes": True},
         {"unstructured_config": None},
         {"unstructured_config": object()},
-        {"unstructured_config": UnstructuredConfig(mls_order=0, placement="snr")},
         {"regularization_type": "first-order"},
         {"regularization_geometry": "pixel"},
         {"interpolation": "bilinear"},
