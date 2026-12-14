@@ -11,7 +11,7 @@ import jax.numpy as jnp
 
 @dataclass(frozen=True)
 class UnstructuredConfig:
-    """Scattered grid settings for dynamic and fixed dense fits.
+    """Scattered grid settings for dynamic and fixed dense or operator fits.
 
     The mapping uses bandwidth_scale times sqrt(mean area)
     as its base radius. A Wendland density below 0.25 within 1.2 base
@@ -121,6 +121,20 @@ class UnstructuredGrid(NamedTuple):
             )
         spacing = jnp.sqrt(squared_extent) / self.nodes.shape[0]
         return config.reg_bandwidth_scale * spacing
+
+    def regularization_diagnostics(self, config):
+        """Count KDE and first-order neighbors without assembling prior rows."""
+        width = config.max_reg_neighbors
+        candidates, active = _local_queries(
+            self.nodes, self.nodes, self.regularization_radius(config),
+            width, config.chunk_size, evaluate=None,
+        )
+        return {
+            "reg_candidate_overflow": jnp.any(candidates > 4 * width),
+            "reg_active_overflow": jnp.any(active > width),
+            "max_reg_candidates": jnp.max(candidates),
+            "max_reg_neighbors": jnp.max(active),
+        }
 
     @property
     def valid(self):
@@ -292,6 +306,8 @@ def _local_queries(nodes, rays, radius, width, chunk_size, evaluate, *, adaptive
         candidate_overflow = candidates > capacity
         # A partial density estimate cannot determine active membership.
         count = jnp.where(candidate_overflow, 0, inside.sum(axis=1))
+        if evaluate is None:
+            return candidates, count
         overflow = candidate_overflow | (count > width)
         # Keep original coefficient order across changes in bin membership.
         selected = -jax.lax.top_k(jnp.where(inside, -ids, -n), width)[0]
@@ -338,10 +354,12 @@ class SparseWendlandMapping:
         if required is None:
             required = jnp.ones_like(total, dtype=bool)
         width = self.config.max_neighbors
-        candidate = required & (candidates > 4 * width)
-        active = required & (count > width)
-        uncovered = required & ~candidate & ~active & ~(total > _MIN_NORMALIZATION)
-        complete = required & ~candidate
+        # A failed KDE leaves no interpolation radius to diagnose.
+        checkable = required & self.grid.valid
+        candidate = checkable & (candidates > 4 * width)
+        active = checkable & (count > width)
+        uncovered = checkable & ~candidate & ~active & ~(total > _MIN_NORMALIZATION)
+        complete = checkable & ~candidate
         areas = jnp.asarray(self.grid.areas)
         return {
             "n_nodes": jnp.asarray(len(areas)),
@@ -356,8 +374,8 @@ class SparseWendlandMapping:
             "uncovered_rays": uncovered.sum(),
             "candidate_overflow": candidate.any(),
             "active_overflow": active.any(),
-            "max_candidates": jnp.max(jnp.where(required, candidates, 0), initial=0),
-            "max_neighbors": jnp.max(jnp.where(required, count, 0), initial=0),
+            "max_candidates": jnp.max(jnp.where(checkable, candidates, 0), initial=0),
+            "max_neighbors": jnp.max(jnp.where(checkable, count, 0), initial=0),
         }
 
     def diagnostic_maps(self, x, y):

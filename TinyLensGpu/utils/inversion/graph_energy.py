@@ -24,6 +24,13 @@ class GraphPrecision(NamedTuple):
     def apply(self, values):
         return self.differences(values) + self.anchor * values
 
+    matvec = apply
+
+    @property
+    def diagonal(self):
+        # Self edges already have zero weight. Count both endpoints.
+        return (self.anchor + self.weights.sum(axis=1)).at[self.indices].add(self.weights)
+
     def matrix(self):
         """Assemble only for dense inversion."""
         rows = jnp.arange(len(self.anchor))[:, None]

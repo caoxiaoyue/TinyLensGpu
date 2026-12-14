@@ -20,7 +20,16 @@ PSF = np.array([[0, 1, 0], [2, 5, 0], [0, 1, 1]]) / 10
 
 
 def fit(
-    cls=PixelizedImageProbModelOperator, frozen=False, width=32, data=DATA, **kwargs
+    cls=PixelizedImageProbModelOperator,
+    frozen=False,
+    width=32,
+    data=DATA,
+    method=None,
+    areas=None,
+    reg_width=32,
+    radius=3,
+    bandwidth=3.0,
+    **kwargs,
 ):
     mass = Shear(0.1, 0.05)
     mass.gamma1.to_dynamic()
@@ -28,14 +37,19 @@ def fit(
         source_grid_type="unstructured",
         n_nodes=len(ANCHORS),
         unstructured_config=UnstructuredConfig(
-            max_neighbors=width, chunk_size=13, reg_bandwidth_scale=3
+            max_neighbors=width,
+            chunk_size=13,
+            reg_bandwidth_scale=radius,
+            bandwidth_scale=bandwidth,
+            first_order_method=method,
+            max_reg_neighbors=reg_width,
         ),
-        regularization_type="zero-order",
+        regularization_type="first-order" if method else "zero-order",
         log_lambda_reg=np.log(25.0),
     )
     source.log_lambda_reg.to_dynamic()
     geometry = (
-        dict(fixed_source_grid=UnstructuredGrid(ANCHORS))
+        dict(fixed_source_grid=UnstructuredGrid(ANCHORS, areas))
         if frozen
         else dict(image_plane_anchors=ANCHORS)
     )
@@ -53,10 +67,14 @@ def fit(
 
 
 @pytest.mark.parametrize("frozen", [False, True])
-def test_pcg_matches_cholesky_and_reports_true_residual(frozen):
+@pytest.mark.parametrize("method", [None, "mls", "graph"])
+def test_pcg_matches_cholesky_and_reports_true_residual(frozen, method):
+    from .test_unstructured_graph import explicit_precision
+    from .test_unstructured_mls_energy import explicit_prior
+
     with jax.experimental.enable_x64():
-        model = fit(frozen=frozen)
-        dense = fit(PixelizedImageProbModel, frozen)
+        model = fit(frozen=frozen, method=method)
+        dense = fit(PixelizedImageProbModel, frozen, method=method)
         theta = model.get_values()
         result = jax.jit(model.reconstruct)(theta)
         reference = dense.evaluate(theta)
@@ -69,13 +87,24 @@ def test_pcg_matches_cholesky_and_reports_true_residual(frozen):
         response = np.asarray(design / dense.noise_1d[:, None])
         rhs = response.T @ np.asarray(dense.data_1d / dense.noise_1d)
         areas = np.asarray(reference.source_grid.areas)
-        curvature = response.T @ response + np.diag(25 * areas / areas.sum())
+        grid = reference.source_grid
+        if method == "graph":
+            prior = explicit_precision(grid, model.source_model.unstructured_config)
+        elif method == "mls":
+            prior = explicit_prior(np.asarray(grid.nodes), areas, 3, 1e-3)
+        else:
+            prior = np.diag(areas / areas.sum())
+        curvature = response.T @ response + 25 * prior
         operator, diagonal = model.source_curvature(theta)
         np.testing.assert_allclose(diagonal, np.diag(curvature), rtol=1e-10)
         probe = jnp.linspace(-1, 1, len(areas))
         np.testing.assert_allclose(
-            operator.matvec(probe), curvature @ probe, atol=1e-10
+            operator.matvec(probe), curvature @ probe, rtol=1e-9, atol=1e-10
         )
+        source = result.source_pixels
+        energy = source @ (operator.matvec(source) - response.T @ (response @ source))
+        expected = 25 * reference.source_pixels @ prior @ reference.source_pixels
+        np.testing.assert_allclose(energy, expected, rtol=1e-5)
         residual = np.linalg.norm(curvature @ result.source_pixels - rhs)
         error = np.linalg.norm(result.source_pixels - reference.source_pixels)
         relative = error / np.linalg.norm(reference.source_pixels)
@@ -127,10 +156,11 @@ def test_failed_pcg_rejects_gradients_and_only_zeroes_failed_forward(failure):
 
 
 @pytest.mark.parametrize("frozen", [False, True])
-def test_implicit_shear_and_strength_gradients(frozen):
+@pytest.mark.parametrize("method", [None, "graph", "mls"])
+def test_implicit_shear_and_strength_gradients(frozen, method):
     with jax.experimental.enable_x64():
-        model = fit(frozen=frozen)
-        dense = fit(PixelizedImageProbModel, frozen)
+        model = fit(frozen=frozen, method=method)
+        dense = fit(PixelizedImageProbModel, frozen, method=method)
         theta = model.get_values()
         gradient = jax.jit(jax.grad(lambda t: objective(model.reconstruct(t))))(theta)
         reference = jax.jit(lambda t: objective(dense.evaluate(t)))
@@ -145,7 +175,8 @@ def test_implicit_shear_and_strength_gradients(frozen):
             np.testing.assert_allclose(gradient, fd, rtol=1e-4, atol=1e-8)
 
 
-def test_large_moving_pcg_forward_and_gradient_fit_local_storage():
+@pytest.mark.parametrize("method", [None, "graph", "mls"])
+def test_large_moving_pcg_forward_and_gradient_fit_local_storage(method):
     side = 100
     count = side**2
     anchors = np.indices((side, side)).reshape(2, -1).T - (side - 1) / 2
@@ -155,13 +186,14 @@ def test_large_moving_pcg_forward_and_gradient_fit_local_storage():
         source_grid_type="unstructured",
         n_nodes=count,
         unstructured_config=UnstructuredConfig(
+            first_order_method=method,
             max_neighbors=32,
             max_reg_neighbors=32,
             chunk_size=128,
             reg_bandwidth_scale=3,
         ),
-        regularization_type="zero-order",
-        log_lambda_reg=np.log(count),
+        regularization_type="first-order" if method else "zero-order",
+        log_lambda_reg=np.log(0.1 if method else count),
     )
     model = PixelizedImageProbModelOperator(
         np.linspace(0, 1, count).reshape(side, side),
@@ -210,3 +242,98 @@ def test_zero_rhs_is_a_valid_zero_iteration_solution():
     result = jax.jit(model.reconstruct)(model.get_values())
     assert result.solver_info.converged
     assert result.solver_info.n_iter == result.solver_info.residual_norm == 0
+
+
+@pytest.mark.parametrize("method", ["mls", "graph"])
+@pytest.mark.parametrize("width,kind", [(1, "candidate"), (14, "active")])
+@pytest.mark.parametrize("supplied", [True, False])
+def test_prior_capacity_failure_is_distinct_from_ray_coverage(
+    method, width, kind, supplied
+):
+    model = fit(
+        method=method,
+        data=np.zeros_like(DATA),
+        radius=6,
+        reg_width=width,
+        frozen=supplied,
+        areas=np.full(len(ANCHORS), 0.09) if supplied else None,
+    )
+    theta = model.get_values()
+    for stats in (
+        model.initial_grid_diagnostics,
+        jax.jit(model.grid_diagnostics)(theta),
+    ):
+        assert stats["reg_candidate_overflow"] == (kind == "candidate")
+        assert stats["reg_active_overflow"] == (kind == "active")
+        assert not stats["valid"]
+        assert not stats["candidate_overflow"] and not stats["active_overflow"]
+        assert stats["uncovered_rays"] == 0
+        if kind == "candidate":
+            assert stats["max_reg_candidates"] > 4 * width
+        else:
+            assert stats["max_reg_neighbors"] > width
+    result = jax.jit(model.reconstruct)(theta)
+    assert not result.solver_info.converged
+
+
+@pytest.mark.parametrize("method", ["mls", "graph"])
+def test_independent_radii_and_capacity_invariance(method):
+    # Supply areas so changing KDE support cannot rescale interpolation.
+    def stats(**options):
+        return fit(
+            frozen=True, areas=np.full(len(ANCHORS), 0.09), method=method, **options
+        ).initial_grid_diagnostics
+
+    base = stats()
+    narrow = stats(bandwidth=2)
+    broad = stats(radius=6)
+    assert base["valid"] and narrow["valid"] and broad["valid"]
+    assert narrow["max_neighbors"] < base["max_neighbors"] == broad["max_neighbors"]
+    assert (
+        broad["max_reg_neighbors"]
+        > base["max_reg_neighbors"]
+        == narrow["max_reg_neighbors"]
+    )
+    limited = stats(width=1)
+    assert limited["candidate_overflow"] and not limited["reg_candidate_overflow"]
+    assert not limited["reg_active_overflow"]
+
+    with jax.experimental.enable_x64():
+
+        def solve(**options):
+            model = fit(method=method, **options)
+
+            def evaluate(theta):
+                result = model.reconstruct(theta)
+                return objective(result), result.source_pixels
+
+            (_, source), grad = jax.jit(jax.value_and_grad(evaluate, has_aux=True))(
+                model.get_values()
+            )
+            assert np.isfinite(grad).all() and np.linalg.norm(source) > 0
+            return np.concatenate([source, grad])
+
+        reference = solve()
+        for options in (dict(width=48), dict(reg_width=48)):
+            np.testing.assert_allclose(
+                solve(**options), reference, rtol=1e-6, atol=1e-8
+            )
+
+
+@pytest.mark.parametrize("width,kind", [(1, "candidate"), (14, "active")])
+def test_fixed_kde_reports_prior_capacity_before_fitting(width, kind):
+    with pytest.raises(ValueError, match=f"{kind} overflow.*max_reg_neighbors"):
+        fit(frozen=True, method="graph", radius=6, reg_width=width)
+
+
+def test_moving_prior_can_exceed_capacity_after_valid_preflight():
+    model = fit(method="graph", radius=4, reg_width=14, width=56)
+    assert model.initial_grid_diagnostics["valid"]
+    theta = model.get_values()
+    trial = jnp.where(theta == 0.1, 0.5, theta)
+    check = jax.jit(model.grid_diagnostics)
+    stats = check(trial)
+    assert stats["reg_active_overflow"] and not stats["reg_candidate_overflow"]
+    assert not stats["valid"] and stats["uncovered_rays"] == 0
+    assert not jax.jit(model.reconstruct)(trial).solver_info.converged
+    assert check(theta)["valid"]

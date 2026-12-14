@@ -530,7 +530,12 @@ class PixelizedLensOperator:
         mapping = self.grid_builder(bbox, self.ray_trace_seed)
         x, y = self._render_coords
         beta = self.phys_model.deflection(x=x, y=y)
-        return mapping.diagnostics(*beta, required=self._render_support_sub)
+        stats = mapping.diagnostics(*beta, required=self._render_support_sub)
+        if self.source_model.regularization_type == "first-order" or self.grid_builder.fixed is None:
+            reg = mapping.grid.regularization_diagnostics(mapping.config)
+            stats.update(reg)
+            stats["valid"] &= ~(reg["reg_candidate_overflow"] | reg["reg_active_overflow"])
+        return stats
 
     def precompute_operator_data(
         self, xmin, xmax, ymin, ymax, *,
