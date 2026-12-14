@@ -35,11 +35,13 @@ def test_invalid_candidate_options(options):
         UnstructuredConfig(**options)
 
 
-def explicit_precision(grid, config):
+def explicit_precision(grid, config, strengths=None):
     from scipy.spatial.distance import cdist
 
     x, a = map(np.asarray, grid)
     h = config.reg_bandwidth_scale * np.sqrt(np.var(x, axis=0).sum() / len(x))
+    if strengths is None:
+        strengths = np.ones(len(x))
     distances = cdist(x, x)
     q = distances / h
     measure = a * np.maximum(1 - q, 0) ** 4 * (1 + 4 * q)
@@ -50,8 +52,9 @@ def explicit_precision(grid, config):
         norm = np.sqrt(moment**2 + (0.001 * h**2) ** 2)
         for j in np.flatnonzero(row):
             weight = 2 * a[i] * row[j] / (row.sum() * norm)
+            weight *= np.sqrt(strengths[i] * strengths[j])
             rows.append(np.sqrt(weight) * (eye[i] - eye[j]))
-    return np.transpose(rows) @ rows + config.first_order_damping * np.diag(a / a.sum())
+    return np.transpose(rows) @ rows + config.first_order_damping * np.diag(strengths * a / a.sum())
 
 
 def test_dense_sis_fit_and_evidence_include_graph_and_damping():

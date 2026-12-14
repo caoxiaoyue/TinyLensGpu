@@ -88,6 +88,9 @@ class PixelizedSourceModel(ck.Module):
         Reference projection nodes per axis (at least two, defaults to n).
         Brightness is bilinearly sampled at the source nodes in computational
         coordinates before applying the regularization envelope.
+        Scattered grids default to direct projection with squared Wendland
+        stencil weights. An explicit size uses a uniform bilinear raster
+        spanning the source nodes and fitted subrays on each physical axis.
     source_grid_type : str, optional
         "uniform" (default), "mixture_cdf" or "unstructured". Dynamic MixCDF uses the observed
         adapt_image and noise_map even with adaptive_reg_rho set to zero.
@@ -209,8 +212,6 @@ class PixelizedSourceModel(ck.Module):
                 raise ValueError("Unstructured fits require zero-order or first-order metric_energy regularization")
             if regularization_type == "first-order" and unstructured_config.first_order_method is None:
                 raise ValueError("Select first_order_method='mls' or 'graph' for first-order regularization")
-            if isinstance(adaptive_reg_rho, ParamU) or adaptive_reg_rho != 0 or adaptive_reg_projection_n is not None:
-                raise ValueError("Unstructured luminosity weighting is not supported")
             n_int = None
             interpolation = "wendland"
         else:
@@ -225,6 +226,7 @@ class PixelizedSourceModel(ck.Module):
 
             if adaptive_reg_projection_n is None:
                 adaptive_reg_projection_n = n_int
+        if adaptive_reg_projection_n is not None:
             if not isinstance(adaptive_reg_projection_n, Integral) or adaptive_reg_projection_n < 2:
                 raise ValueError("adaptive_reg_projection_n must be an integer >= 2")
             adaptive_reg_projection_n = int(adaptive_reg_projection_n)

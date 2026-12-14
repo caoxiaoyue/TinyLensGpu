@@ -77,6 +77,7 @@ from ._pixelized_regularization import (
     unit_source_prior,
     is_concrete_finite_bbox,
     is_fixed as _is_fixed,
+    adaptive_reg_enabled,
     adaptive_reg_scale,
     prepare_adapt_image,
     project_adapt_image,
@@ -510,6 +511,8 @@ class PixelizedImageProbModelOperator(ck.Module):
         if self._unstructured:
             if slq_probing_stride is not None:
                 raise ValueError("Use slq_probe_count for unstructured grids")
+            if adaptive_reg_enabled(self.source_model.adaptive_reg_rho):
+                raise ValueError("Unstructured luminosity weighting requires dense inversion")
             if self.has_lens_light or solver_type != "pcg" or preconditioner_type != "jacobi":
                 raise ValueError("Unstructured reconstruction requires source-only Jacobi PCG")
             if evidence_logdet != "slq" or initial_source is not None:

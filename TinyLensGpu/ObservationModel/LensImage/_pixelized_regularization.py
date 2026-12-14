@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from TinyLensGpu.utils.lensing.mapping import UniformSourceGrid
 from TinyLensGpu.utils.inversion.metric_energy import SourceRegularization
 from TinyLensGpu.utils.inversion.regularization import _source_template_scale_from_normalized
 
@@ -149,23 +150,41 @@ def project_adapt_image(simulator, ray_brightness, bbox, weights, indices):
     response = simulator.psf_response
     if size == n:
         weights, indices = response.fit_stencil(weights, indices)
+        return _project_rays(
+            ray_brightness, weights, indices, source.n_nodes if n is None else n**2,
+            simulator.nsub, interpolation=interpolation,
+        )
+
+    beta_x, beta_y = simulator.phys_model.deflection(
+        x=simulator.image_x_active_sub, y=simulator.image_y_active_sub,
+    )
+    if n is None:
+        # Retain fitted rays outside the node extent. A collapsed axis
+        # samples a single coordinate, even for coincident fixed nodes.
+        def bounds(nodes, rays):
+            points = jnp.concatenate((nodes, rays.ravel()))
+            lower, upper = points.min(), points.max()
+            return lower, jnp.where(upper > lower, upper, lower + 1)
+
+        x, y = bbox.grid.nodes.T
+        extent = (*bounds(x, beta_x), *bounds(y, beta_y))
+        grid = UniformSourceGrid.from_bbox(size, extent)
+        interpolation = "bilinear"
     else:
         grid = simulator.grid_builder(bbox, simulator.ray_trace_seed)
-        beta_x, beta_y = simulator.phys_model.deflection(
-            x=simulator.image_x_active_sub, y=simulator.image_y_active_sub,
-        )
-        weights, indices, _ = grid.stencil(
-            beta_x, beta_y, interpolation=interpolation, n=size,
-        )
-        if simulator.source_support_active_mask is not None:
-            allowed = simulator.source_support_active_mask.ravel()[simulator.flat_indices]
-            weights = jnp.where(response.expand_fit_values(allowed)[:, None], weights, 0.0)
+    weights, indices, _ = grid.stencil(
+        beta_x, beta_y, interpolation=interpolation, n=size,
+    )
+    if simulator.source_support_active_mask is not None:
+        allowed = simulator.source_support_active_mask.ravel()[simulator.flat_indices]
+        weights = jnp.where(response.expand_fit_values(allowed)[:, None], weights, 0.0)
 
     brightness = _project_rays(
         ray_brightness, weights, indices, size**2, simulator.nsub, interpolation=interpolation,
     )
-    if size == n:
-        return brightness
+    if n is None:
+        sample_weights, sample_indices, _ = grid.stencil(x, y)
+        return (sample_weights * brightness[sample_indices]).sum(axis=1)
 
     # Both grids include the endpoints of the same computational interval.
     axis = jnp.linspace(0, size - 1, n, dtype=brightness.dtype)
@@ -178,18 +197,18 @@ def project_adapt_image(simulator, ray_brightness, bbox, weights, indices):
 def _project_rays(ray_brightness, weights, indices, n_source, nsub, *, interpolation):
     """Project the reference before the signed imaging stencil is integrated.
 
-    Hermite projection squares each ray's weights and uses an offset to
-    smooth the transition to uncovered nodes.
+    For Hermite and Wendland stencils, square each ray's weights and
+    use an offset to smooth the transition to uncovered nodes.
     """
-    hermite = interpolation == "cubic_hermite"
+    signed = interpolation in ("cubic_hermite", "wendland")
     ray_weights = weights.astype(jnp.result_type(weights, ray_brightness))
-    if hermite:
+    if signed:
         ray_weights = jnp.square(ray_weights)
     ray_weights = ray_weights / nsub**2
     zeros = jnp.zeros(n_source, dtype=ray_weights.dtype)
     coverage = zeros.at[indices].add(ray_weights)
     signal = zeros.at[indices].add(ray_weights * ray_brightness[:, None])
-    if hermite:
+    if signed:
         return signal / (coverage + HERMITE_COVERAGE_OFFSET)
     covered = coverage > BILINEAR_COVERAGE_THRESHOLD
     return jnp.where(covered, signal / jnp.where(covered, coverage, 1.0), 0.0)

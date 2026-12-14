@@ -44,8 +44,8 @@ def test_scattered_count_and_immutable_configuration():
         {"regularization_type": "first-order"},
         {"regularization_geometry": "pixel"},
         {"interpolation": "bilinear"},
-        {"adaptive_reg_rho": 1.0},
-        {"adaptive_reg_projection_n": 3},
+        {"adaptive_reg_rho": -1.0},
+        {"adaptive_reg_projection_n": 1},
         {"mixture_cdf_config": object()},
     ],
 )

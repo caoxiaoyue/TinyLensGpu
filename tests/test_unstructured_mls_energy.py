@@ -8,10 +8,12 @@ import pytest
 from TinyLensGpu.utils.lensing import UnstructuredConfig, UnstructuredGrid
 
 
-def explicit_prior(nodes, areas, scale, damping):
+def explicit_prior(nodes, areas, scale, damping, strengths=None, *, equal=False):
     """Exhaustive local plane fits with an unpenalized intercept."""
     h = scale * np.linalg.norm(nodes - nodes.mean(axis=0)) / len(nodes)
-    precision = np.diag(damping * areas / areas.sum())
+    if strengths is None:
+        strengths = np.ones(len(nodes))
+    precision = np.diag(damping * strengths * areas / areas.sum())
     for point, area in zip(nodes, areas):
         delta = (nodes - point) / h
         r = np.linalg.norm(delta, axis=1)
@@ -20,7 +22,10 @@ def explicit_prior(nodes, areas, scale, damping):
         rhs = design.T * (w / w.sum())
         fit = np.linalg.solve(rhs @ design + np.diag([0, 1e-7, 1e-7]), rhs)
         gradients = fit[1:] / h
-        precision += area * gradients.T @ gradients
+        participation = (w > 0) if equal else np.linalg.norm(gradients, axis=0)**2
+        if participation.sum():
+            strength = np.exp(np.average(np.log(strengths), weights=participation))
+            precision += strength * area * gradients.T @ gradients
     return precision
 
 
