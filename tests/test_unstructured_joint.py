@@ -27,6 +27,7 @@ def fit(
     data=DATA,
     dynamic=False,
     joint=True,
+    order=0,
     precision=PRECISION,
     flux=1.0,
     source_support_mask=SUPPORT_MASK,
@@ -39,7 +40,7 @@ def fit(
     source = PixelizedSourceModel(
         source_grid_type="unstructured",
         n_nodes=len(ANCHORS),
-        unstructured_config=UnstructuredConfig(mls_order=0, reg_bandwidth_scale=3),
+        unstructured_config=UnstructuredConfig(mls_order=order, reg_bandwidth_scale=3),
         regularization_type="zero-order",
         log_lambda_reg=np.log(2.5),
     )
@@ -66,7 +67,7 @@ def fit(
     )
 
 
-def explicit_system(radius, log_strength=np.log(2.5), *, joint=True):
+def explicit_design(radius, log_strength, *, joint=True, order=0):
     def trace(xy):
         return xy - radius * xy / np.linalg.norm(xy, axis=-1, keepdims=True)
 
@@ -82,6 +83,12 @@ def explicit_system(radius, log_strength=np.log(2.5), *, joint=True):
     rays = trace(np.stack([x, y], axis=-1))
     weights = kernel(rays[..., None, :] - nodes, 3 * np.sqrt(areas.mean()))
     source = weights / weights.sum(axis=-1, keepdims=True)
+    if order:
+        offsets = (nodes - rays[..., None, :]) / (3 * np.sqrt(areas.mean()))
+        plane = np.concatenate([np.ones_like(source[..., None]), offsets], axis=-1)
+        rhs = plane.swapaxes(-1, -2) * source[..., None, :]
+        normal = rhs @ plane + np.diag([0, 1e-7, 1e-7])
+        source = np.linalg.solve(normal, rhs)[..., 0, :]
     columns = list(np.moveaxis(source, -1, 0))
     prior = list(np.exp(log_strength) * areas / areas.sum())
     if joint:
@@ -93,6 +100,11 @@ def explicit_system(radius, log_strength=np.log(2.5), *, joint=True):
     native = np.array(columns).reshape(len(columns), 4, 2, 4, 2).mean(axis=(2, 4))
     native[: len(nodes), SUPPORT_MASK] = 0
     design = np.stack([convolve2d(c, PSF, "same")[~MASK] for c in native], axis=1)
+    return design, np.array(prior), nodes, areas
+
+
+def explicit_system(radius, log_strength=np.log(2.5), *, joint=True):
+    design, prior, nodes, _ = explicit_design(radius, log_strength, joint=joint)
     F = design / NOISE[~MASK, None]
     d = DATA[~MASK] / NOISE[~MASK]
     curvature = F.T @ F + np.diag(prior)
@@ -170,13 +182,10 @@ def test_joint_rejects_dynamic_or_scaled_basis(flux):
         fit(flux=flux)
 
 
-def test_frozen_joint_replay_supports_only_cholesky():
+@pytest.mark.parametrize("solver_type", ["cholesky", "nnls"])
+def test_frozen_joint_replay(solver_type):
     with jax.experimental.enable_x64():
-        result = fit().evaluate()
-        frozen = fit(fixed_source_grid=result.source_grid).evaluate()
+        result = fit(solver_type=solver_type).evaluate()
+        frozen = fit(fixed_source_grid=result.source_grid, solver_type=solver_type).evaluate()
         np.testing.assert_allclose(frozen.lens_amplitudes, result.lens_amplitudes)
         np.testing.assert_allclose(frozen.log_evidence, result.log_evidence)
-        with pytest.raises(ValueError, match="source-only"):
-            fit(fixed_source_grid=result.source_grid, solver_type="nnls")
-        with pytest.raises(ValueError, match="fixed_source_grid"):
-            fit(joint=False, solver_type="nnls")

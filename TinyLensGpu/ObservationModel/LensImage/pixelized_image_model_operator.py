@@ -202,6 +202,13 @@ class PixelizedImageProbModelOperator(ck.Module):
     ``reconstruct()`` and ``forward_model()``. Pass a fixed UnstructuredGrid,
     image_plane_anchors or the same automatic seed inputs as the dense model.
     PCG reports the recomputed residual norm and iteration count.
+    PNPG constrains both blocks for either MLS order. Only order zero
+    preserves nonnegativity between nodes. The reported
+    ``unconstrained_curvature`` approximation uses the full determinants
+    including binding variables and omits truncated Gaussian normalization.
+    Fixed probes do not eliminate SLQ error in the score or its gradient.
+    Check ``solver_info.gradient_valid`` for KKT and active-set stability.
+    A failed adjoint solve can still return NaNs during reverse mode.
     Set pcg_max_iter, pcg_backward_max_iter and pcg_rtol before tracing.
     For evidence, call evaluate() or differentiate the scalar model with
     jax.value_and_grad. Both determinants use paired, diagonally equilibrated
@@ -291,7 +298,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         Source tile width for Overlap (default: 10), independent of
         the solver preconditioner block size.
     preconditioner_type : {"gmg", "block", "jacobi"}, optional
-        Unstructured PCG defaults to Jacobi. Select "block" for spatial
+        Unstructured PCG and PNPG default to Jacobi. Select "block" for spatial
         block Jacobi with up to block_size nodes per Morton-order group,
         recomputed at each proposal. Square-grid source-only PCG
         supports SLQ with all three preconditioners.
@@ -516,11 +523,20 @@ class PixelizedImageProbModelOperator(ck.Module):
             adapt_image, self.image_data, self.noise_map, self.sim_obj,
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
         )
+        self.pnpg_max_iter = int(pnpg_max_iter)
+        self.pnpg_rtol = float(pnpg_rtol)
+        self.pnpg_power_iter = int(pnpg_power_iter)
+        if not np.isfinite(pnpg_comp_rel_tol) or pnpg_comp_rel_tol < 0.0:
+            raise ValueError("pnpg_comp_rel_tol must be finite and non-negative")
+        self.pnpg_comp_rel_tol = float(pnpg_comp_rel_tol)
         if self._unstructured:
             if slq_probing_stride is not None:
                 raise ValueError("Use slq_probe_count for unstructured grids")
-            if solver_type != "pcg" or preconditioner_type == "gmg":
-                raise ValueError("Unstructured reconstruction requires Jacobi or block PCG")
+            if solver_type == "schur_apg" or preconditioner_type == "gmg":
+                raise ValueError(
+                    "Unstructured reconstruction requires PCG or PNPG "
+                    "with Jacobi or block preconditioning"
+                )
             if preconditioner_type == "block":
                 if (
                     isinstance(block_size, bool)
@@ -530,7 +546,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     raise ValueError("block_size must be a positive integer")
                 self.block_size = min(int(block_size), self.source_model.n_nodes)
             if evidence_logdet != "slq" or initial_source is not None:
-                raise ValueError("Unstructured PCG does not support block/overlap evidence or initial_source")
+                raise ValueError("Unstructured inversion does not support block/overlap evidence or initial_source")
             self.reg_type = self.source_model.regularization_type
             self.slq_probe_count = 16 if slq_probe_count is None else int(slq_probe_count)
             self.slq_lanczos_steps = 24 if slq_lanczos_steps is None else int(slq_lanczos_steps)
@@ -601,12 +617,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         # PCG settings
         self.pcg_max_iter = 400
         self.pcg_rtol = 1e-5
-        self.pnpg_max_iter = int(pnpg_max_iter)
-        self.pnpg_rtol = float(pnpg_rtol)
-        self.pnpg_power_iter = int(pnpg_power_iter)
-        if not np.isfinite(pnpg_comp_rel_tol) or pnpg_comp_rel_tol < 0.0:
-            raise ValueError("pnpg_comp_rel_tol must be finite and non-negative")
-        self.pnpg_comp_rel_tol = float(pnpg_comp_rel_tol)
         self.schur_apg_max_iter = int(schur_apg_max_iter)
         self.schur_apg_rtol = float(schur_apg_rtol)
         if schur_apg_polish is not None and not isinstance(schur_apg_polish, bool):
@@ -1331,32 +1341,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 initial_z = z_init_source
 
         if self.solver_type == "pnpg":
-            warm_start = initial_z
-            if warm_start is None:
-                warm_start, warm_info = pcg_solve(
-                    operator,
-                    b,
-                    preconditioner,
-                    max_iter=self.pcg_max_iter,
-                    rtol=self.pcg_rtol,
-                )
-                warm_start = jnp.where(
-                    warm_info.converged & jnp.all(jnp.isfinite(warm_start)),
-                    warm_start,
-                    jnp.zeros_like(warm_start),
-                )
-            linear_z, solver_info = pnpg_nnls_solve_with_implicit_grad(
-                operator,
-                b,
-                preconditioner,
-                x0=warm_start,
-                max_iter=self.pnpg_max_iter,
-                rtol=self.pnpg_rtol,
-                power_iter=self.pnpg_power_iter,
-                comp_rel_tol=self.pnpg_comp_rel_tol,
-                backward_pcg_max_iter=2 * self.pcg_max_iter,
-                backward_pcg_rtol=min(self.pcg_rtol, 1e-7),
-            )
+            linear_z, solver_info = self._solve_pnpg(operator, b, preconditioner, initial_z)
         elif self.solver_type == "schur_apg":
             linear_z, solver_info = schur_apg_nnls_solve_with_implicit_grad(
                 operator,
@@ -1559,6 +1544,37 @@ class PixelizedImageProbModelOperator(ck.Module):
             )
         return source_preconditioner, block_chols, block_masks
 
+    def _solve_pnpg(self, operator, b, preconditioner, initial_z=None):
+        warm_start = initial_z
+        if warm_start is None:
+            warm_start, warm_info = pcg_solve(
+                operator,
+                b,
+                preconditioner,
+                max_iter=self.pcg_max_iter,
+                rtol=self.pcg_rtol,
+            )
+            warm_start = jnp.where(
+                warm_info.converged & jnp.all(jnp.isfinite(warm_start)),
+                warm_start,
+                jnp.zeros_like(warm_start),
+            )
+        backward_budget = 2 * self.pcg_max_iter
+        if self._unstructured and self.pcg_backward_max_iter is not None:
+            backward_budget = self.pcg_backward_max_iter
+        return pnpg_nnls_solve_with_implicit_grad(
+            operator,
+            b,
+            preconditioner,
+            x0=warm_start,
+            max_iter=self.pnpg_max_iter,
+            rtol=self.pnpg_rtol,
+            power_iter=self.pnpg_power_iter,
+            comp_rel_tol=self.pnpg_comp_rel_tol,
+            backward_pcg_max_iter=backward_budget,
+            backward_pcg_rtol=min(self.pcg_rtol, 1e-7),
+        )
+
     def _unstructured_system(self, bbox, data):
         """Build the physical operator and one numerical PCG preconditioner."""
         if self.preconditioner_type == "jacobi":
@@ -1628,12 +1644,15 @@ class PixelizedImageProbModelOperator(ck.Module):
                 preconditioner, operator.data, lens_matrix,
             )
         rhs = jnp.where(valid, rhs, jnp.nan)
-        solution, info = pcg_solve_with_implicit_grad(
-            system, rhs, numerical,
-            max_iter=self.pcg_max_iter, rtol=self.pcg_rtol,
-            backward_max_iter=self.pcg_backward_max_iter,
-            backward_rtol=self.pcg_rtol, check_true_residual=True,
-        )
+        if self.solver_type == "pnpg":
+            solution, info = self._solve_pnpg(system, rhs, numerical)
+        else:
+            solution, info = pcg_solve_with_implicit_grad(
+                system, rhs, numerical,
+                max_iter=self.pcg_max_iter, rtol=self.pcg_rtol,
+                backward_max_iter=self.pcg_backward_max_iter,
+                backward_rtol=self.pcg_rtol, check_true_residual=True,
+            )
         solution = jnp.where(info.converged, solution, 0)
         source = solution[:sim.n_source_pixels]
         model_source = sim.forward_model(source, *bbox, op_data=data)
@@ -2094,7 +2113,14 @@ class PixelizedImageProbModelOperator(ck.Module):
                 diagnostics,
                 source_regularization_energy=float(details.source_energy),
                 grid_diagnostics=self.sim_obj.grid_diagnostics(details.bbox),
-                gradient_valid=None if diagnostics.evidence_valid else False,
+                gradient_valid=(
+                    bool(diagnostics.evidence_valid and result.solver_info.gradient_valid)
+                    if self.solver_type == "pnpg"
+                    else None if diagnostics.evidence_valid else False
+                ),
+                evidence_approximation=(
+                    "unconstrained_curvature" if self.solver_type == "pnpg" else None
+                ),
             )
         if include_effective_dof:
             if self._unstructured:
