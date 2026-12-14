@@ -29,6 +29,7 @@ from TinyLensGpu.example_support import (
     draw_image_panel,
     posterior_quantiles,
     require_valid_reconstruction,
+    save_source_record,
     source_interpolation_metadata,
 )
 from TinyLensGpu.utils import generate_radial_basis_knots, load_lens_data
@@ -317,6 +318,7 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
     params = jnp.asarray([med[name] for name in stage.param_names])
     result, diag = model.evaluate_with_diagnostics(params, include_components=True)
     require_valid_reconstruction(result, diag, context="plotting joint reconstruction")
+    save_source_record(Path(path).with_suffix(".source.pkl"), diag)
     if diag.evidence_valid is False:
         raise RuntimeError(f"Invalid joint evidence: {diag.evidence_invalid_reason}")
     n_data = int((~mask).sum())

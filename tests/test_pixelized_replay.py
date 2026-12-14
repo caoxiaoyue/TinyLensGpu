@@ -167,3 +167,16 @@ def test_legacy_record_cannot_inherit_new_defaults():
     record["fingerprint"] = artifact_fingerprint(record)
     with pytest.raises(ValueError, match="source record"):
         replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+
+
+def test_renamed_strength_requires_source_metadata():
+    stage = StagePosterior.from_schema(
+        np.array([[0.1], [0.2]]), np.ones(2), param_names=["lambda_m1"]
+    )
+    with pytest.raises(ValueError, match="source metadata"):
+        stage.fixed("lambda_m1", target="log_lambda_reg")
+    with pytest.raises(ValueError, match="source metadata"):
+        stage.gaussian(
+            "lambda_m1", model="PixelizedSource", attr="log_lambda_reg",
+            target="log_lambda_reg",
+        )

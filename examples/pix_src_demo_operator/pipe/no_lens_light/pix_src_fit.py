@@ -25,7 +25,7 @@ from TinyLensGpu.Inference.build_likelihood import make_likelihood
 from TinyLensGpu.ObservationModel import ImageProbModel, PointSourceProbModel
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import PixelizedImageProbModelOperator
 from TinyLensGpu.PhysicalModel import EPL, SIE, GaussianEllipse, PhysicalModel, PixelizedSourceModel, Shear
-from TinyLensGpu.example_support import SamplingConfig, require_valid_reconstruction, run_sampling
+from TinyLensGpu.example_support import SamplingConfig, require_valid_reconstruction, run_sampling, save_source_record
 from TinyLensGpu.utils import generate_radial_basis_knots, load_lens_data
 from TinyLensGpu.visualizer import plot_model_results, plot_pixelized_source_results
 
@@ -103,11 +103,16 @@ def sample_stage(tag, likelihood, out_dir, n_live, n_eff):
     )
     stage = run_sampling(likelihood, config, tag=f"Stage {tag}")
     point = np.array(list(stage.medians().values()))
+    links = {}
+    model = None
+    if stage.source_metadata is not None:
+        model = save_reconstruction(tag, likelihood, point, likelihood.sim_obj.sim_config.dpix, out_dir)
+        links["source_record"] = f"stage_{tag.lower()}_source.pkl"
     np.savez_compressed(
         out_dir / f"stage_{tag.lower()}_posterior.npz", samples=stage.samples,
-        weights=stage.weights, names=stage.param_names, log_z=stage.log_z, medians=point,
+        weights=stage.weights, names=stage.param_names, log_z=stage.log_z, medians=point, **links,
     )
-    return stage, point
+    return stage, point, model
 
 
 def calibrate_uniform_regularization(likelihood, out_dir):
@@ -121,9 +126,10 @@ def calibrate_uniform_regularization(likelihood, out_dir):
     fine = np.linspace(peak - half_width, peak + half_width, 200)
     fine_scores = np.asarray(loglike(fine[:, None]))
     best = fine[np.argmax(fine_scores)]
+    save_reconstruction("M0", likelihood, np.array([best]), likelihood.sim_obj.sim_config.dpix, out_dir)
     np.savez_compressed(
         out_dir / "stage_m0_evidence.npz", log_lambda=best,
-        coarse=coarse, coarse_scores=coarse_scores, fine=fine, fine_scores=fine_scores,
+        source_record="stage_m0_source.pkl", coarse=coarse, coarse_scores=coarse_scores, fine=fine, fine_scores=fine_scores,
     )
     return float(best)
 
@@ -140,9 +146,13 @@ def save_reconstruction(tag, likelihood, point, dpix, out_dir):
     mask = ~np.asarray(likelihood.unmask)
     print(f"[Stage {tag}] χ²/pixel = {diagnostics.chi2 / (~mask).sum():.3f}")
 
+    record_path = out_dir / f"stage_{tag.lower()}_source.pkl"
+    save_source_record(record_path, diagnostics)
     stem = out_dir / f"stage_{tag.lower()}_model"
     np.savez_compressed(
         stem.with_suffix(".npz"), model_image=model, source_image=source, source_bbox=bbox,
+        source_record=record_path.name, source_x_axis=result.source_grid.x_axis,
+        source_y_axis=result.source_grid.y_axis,
         normalized_residuals=residuals, chi2=diagnostics.chi2, lambda_reg=diagnostics.lambda_reg,
         adaptive_reg_rho=diagnostics.adaptive_reg_rho, source_interpolation=likelihood.source_model.interpolation,
     )
@@ -166,7 +176,7 @@ def main(data_dir=DATA_DIR, out_dir=OUT_DIR, *, interpolation="bilinear"):
     circular_mask = axis[:, None]**2 + axis[None, :]**2 > MASK_RADIUS**2
 
     likelihood_a = build_stage_a_likelihood(image, noise, psf, dpix, circular_mask)
-    stage_a, point_a = sample_stage("A", likelihood_a, out_dir, 200, 800)
+    stage_a, point_a, _ = sample_stage("A", likelihood_a, out_dir, 200, 800)
     fig, _ = plot_model_results(
         likelihood_a, point_a, save_path=out_dir / "stage_a_model.png", title="Stage A · MGE source",
     )
@@ -210,15 +220,13 @@ def main(data_dir=DATA_DIR, out_dir=OUT_DIR, *, interpolation="bilinear"):
         fixed_sie(stage_a, center), sampled("log_lambda_reg", 0.0, "uniform", m0_bounds, m0_bounds),
     )
     log_lambda = calibrate_uniform_regularization(m0, out_dir)
-    save_reconstruction("M0", m0, np.array([log_lambda]), dpix, out_dir)
 
     m1 = pixel_likelihood(
         sampled_mass(stage_a, center, SIE),
         sampled("log_lambda_reg", log_lambda, "truncated_gaussian", (log_lambda, 0.15),
                 (log_lambda - 0.5, log_lambda + 0.5)),
     )
-    stage_m1, point_m1 = sample_stage("M1", m1, out_dir, 300, 600)
-    reference_arc = save_reconstruction("M1", m1, point_m1, dpix, out_dir)
+    stage_m1, _, reference_arc = sample_stage("M1", m1, out_dir, 300, 600)
 
     m2_bounds = (-6 * np.log(10), 6 * np.log(10))
     m2 = pixel_likelihood(
@@ -227,15 +235,13 @@ def main(data_dir=DATA_DIR, out_dir=OUT_DIR, *, interpolation="bilinear"):
         rho=sampled("adaptive_reg_rho", 2.0, "uniform", (0.0, 8.0), (0.0, 8.0)),
         adapt_image=reference_arc,
     )
-    stage_m2, point_m2 = sample_stage("M2", m2, out_dir, 250, 600)
-    save_reconstruction("M2", m2, point_m2, dpix, out_dir)
+    stage_m2, _, _ = sample_stage("M2", m2, out_dir, 250, 600)
 
     m3 = pixel_likelihood(
         sampled_mass(stage_m1, center, EPL, gamma=sampled("gamma", 2.0, "uniform", (1.0, 3.0), (1.0, 3.0))),
         stage_m2.fixed("log_lambda_reg"), rho=stage_m2.median("adaptive_reg_rho"), adapt_image=reference_arc,
     )
-    _, point_m3 = sample_stage("M3", m3, out_dir, 300, 600)
-    save_reconstruction("M3", m3, point_m3, dpix, out_dir)
+    sample_stage("M3", m3, out_dir, 300, 600)
 
 
 if __name__ == "__main__":

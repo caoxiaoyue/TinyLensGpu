@@ -95,6 +95,17 @@ class MarginalCDF(NamedTuple):
     coefficients: jax.Array
     fraction: jax.Array
 
+    def valid_axis(self, axis):
+        """Require distinct physical nodes spanning the finite map extent."""
+        return (
+            jnp.all(jnp.isfinite(axis))
+            & jnp.all(jnp.diff(axis) > 0)
+            & (axis[0] == self.lower)
+            & (axis[-1] == self.upper)
+            & jnp.isfinite(self.upper - self.lower)
+            & (self.upper > self.lower)
+        )
+
     def _cdf(self, u):
         values = jax.scipy.special.ndtr((u[..., None] - self.centers) / self.width)
         adaptive = (values - self.low) @ self.coefficients
@@ -148,6 +159,11 @@ class MixtureCDFGrid(NamedTuple):
     y_axis: jax.Array
     x_map: MarginalCDF
     y_map: MarginalCDF
+
+    @property
+    def valid(self):
+        """Check representability after inversion in the actual device dtype."""
+        return self.x_map.valid_axis(self.x_axis) & self.y_map.valid_axis(self.y_axis)
 
     @property
     def coordinates(self):

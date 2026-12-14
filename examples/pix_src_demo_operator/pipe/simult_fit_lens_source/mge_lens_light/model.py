@@ -57,6 +57,7 @@ from TinyLensGpu.example_support import (
     save_stage,
     load_stage,
     require_stage_source,
+    stage_source_metadata,
     resolve_source_interpolation,
     resolve_stage_source_interpolation,
     require_valid_reconstruction,
@@ -732,7 +733,7 @@ def run_stage_b(image_data, noise_map, psf_kernel,
     medians = stage.medians()
     _dump_stage(
         "b", samples, weights, names, logz,
-        extra=dict(source_settings=likelihood.source_model.source_settings, medians=medians),
+        extra=dict(**stage_source_metadata(likelihood), medians=medians),
         source_interpolation=likelihood.source_model.interpolation,
     )
     try:
@@ -780,7 +781,10 @@ def main(skip_done: bool = False, *, source_interpolation=None):
     if skip_done and (OUT_DIR / "stage_b.pkl").exists():
         print("[stage-B] loading cached output/stage_b.pkl")
         d = _load_stage("b", source_interpolation=source_interpolation)
-        require_stage_source(d, _pixelized_source(source_interpolation))
+        require_stage_source(d, build_stage_b_likelihood(
+            image_data, noise_map, psf_kernel, StagePosterior(samples_a, weights_a, names_a),
+            position_likelihood, feature_mask, source_interpolation=source_interpolation,
+        ))
         samples_b, weights_b, names_b = d["samples"], d["weights"], d["param_names"]
         medians_b = d["extra"]["medians"]
     else:

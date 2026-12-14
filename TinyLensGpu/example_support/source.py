@@ -84,6 +84,19 @@ def require_valid_reconstruction(result, diagnostics, *, context):
         )
 
 
+def save_source_record(path, diagnostics):
+    """Write the complete replay record next to a trusted local fit artifact."""
+    import pickle
+    from pathlib import Path
+
+    from TinyLensGpu.ObservationModel.LensImage.source_record import validate_source_record
+
+    record = diagnostics.source_record
+    validate_source_record(record)
+    with Path(path).open("wb") as stream:
+        pickle.dump(record, stream, protocol=pickle.HIGHEST_PROTOCOL)
+
+
 def export_source_package(
     likelihood, medians, param_names, *, n, context="exporting source package",
     record_source_interpolation=False, record_adapt_image=False,
@@ -250,3 +263,15 @@ def validate_source_package(
             raise ValueError("Source scale_map values must be finite and positive.")
         package["scale_map"] = scale_map
     return package
+
+
+def pre_subtracted_source(source_interpolation, lam):
+    """Shared source for the 30-by-30 lens-subtraction examples."""
+    from TinyLensGpu.PhysicalModel import PixelizedSourceModel
+
+    return PixelizedSourceModel(
+        n=30,
+        log_lambda_reg=lam,
+        regularization_type="first-order",
+        interpolation=resolve_source_interpolation(source_interpolation),
+    )

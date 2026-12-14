@@ -26,6 +26,7 @@ from TinyLensGpu.example_support import (
     draw_image_panel,
     posterior_quantiles,
     require_valid_reconstruction,
+    save_source_record,
     source_interpolation_metadata,
     run_sampling,
 )
@@ -180,6 +181,7 @@ def plot_stage_b(model, pix_src, stage, image_data, mask, path):
     params = jnp.array([medians[name] for name in stage.param_names])
     result, diagnostics = model.evaluate_with_diagnostics(params, include_effective_dof=True)
     require_valid_reconstruction(result, diagnostics, context="plotting stage B")
+    save_source_record(Path(path).with_suffix(".source.pkl"), diagnostics)
 
     xmin, xmax, ymin, ymax = result.source_bbox
     image_extent = [-image_data.shape[0] * DPIX / 2, image_data.shape[0] * DPIX / 2] * 2

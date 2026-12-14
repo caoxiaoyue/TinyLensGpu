@@ -374,7 +374,7 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         "regularization_units": source.regularization_geometry,
     }
     if evidence == "slq" and source.regularization_type == "second-order" and source.n > 6:
-        record["evidence_slq"]["factorization"] = "cyclic_reduction_qr_fallback"
+        record["evidence_slq"]["factorization"] = likelihood.second_order_slq_factorization
     record = _json_value(record)
     return {**record, "fingerprint": artifact_fingerprint(record)}
 

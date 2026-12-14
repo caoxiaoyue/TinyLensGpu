@@ -170,6 +170,13 @@ def test_dense_slacs_stage_transition_and_plot_data(
     assert plot.exists()
     assert len(ControlledSampler.instances) == sampler_count
     assert stage_path.read_bytes() == original
+    monkeypatch.setattr(module, "NSUB_PIX", 2)
+    with pytest.raises(ValueError, match="objective"):
+        module.main(skip_done=True)
+    monkeypatch.setattr(module, "NSUB_PIX", 1)
+    feature_mask[1, 1] = True
+    with pytest.raises(ValueError, match="objective"):
+        module.main(skip_done=True)
     np.testing.assert_allclose(recorded[-1][1], inversion.model_image, rtol=1e-5, atol=1e-6)
 
 

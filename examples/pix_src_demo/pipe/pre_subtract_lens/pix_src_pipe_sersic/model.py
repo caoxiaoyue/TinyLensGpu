@@ -39,7 +39,6 @@ from TinyLensGpu.ObservationModel.LensImage.parametric_image_model import ImageP
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model import PixelizedImageProbModel
 from TinyLensGpu.PhysicalModel import (
     PhysicalModel,
-    PixelizedSourceModel,
     SersicEllipse,
     Shear,
 )
@@ -54,7 +53,9 @@ from TinyLensGpu.example_support import (
     StageStorageConfig,
     draw_image_panel,
     load_stage,
+    pre_subtracted_source,
     require_stage_source,
+    stage_source_metadata,
     run_sampling,
     save_stage,
     require_valid_reconstruction,
@@ -81,15 +82,6 @@ def _run_sampler(likelihood, n_live: int, n_eff: int, tag: str, vectorized: bool
             n_batch=n_live if vectorized else None,
         ),
         tag=tag, sampler_factory=Sampler,
-    )
-
-
-def _pixelized_source(source_interpolation, lam=None):
-    return PixelizedSourceModel(
-        n=30,
-        log_lambda_reg=lam,
-        regularization_type="first-order",
-        interpolation=resolve_source_interpolation(source_interpolation),
     )
 
 
@@ -696,7 +688,7 @@ def build_stage_m_likelihood(
     )
     lam.to_dynamic()
 
-    pix_src = _pixelized_source(source_interpolation, lam)
+    pix_src = pre_subtracted_source(source_interpolation, lam)
     phys = PhysicalModel(
         lens_mass=[epl, shear],
         source_light=[pix_src],
@@ -755,7 +747,7 @@ def run_stage_m(
         weights,
         names,
         logz,
-        extra=dict(source_settings=likelihood.source_model.source_settings, medians=medians),
+        extra=dict(**stage_source_metadata(likelihood), medians=medians),
         source_interpolation=likelihood.source_model.interpolation,
     )
     try:
@@ -818,10 +810,24 @@ def main(skip_done: bool = False, *, source_interpolation=None):
     position_likelihood = _position_likelihood_from_stage_a(medians_a)
 
     # ---- stage M ---------------------------------------------------- #
+    def current_likelihood():
+        passer_m = StagePosterior(samples_a, weights_a, names_a)
+        return build_stage_m_likelihood(
+            lens_subtracted,
+            noise_map,
+            psf_kernel,
+            feature_mask,
+            passer_m,
+            position_likelihood,
+            **source_options,
+        )
+
+    lkl_m = None
     if skip_done and (OUT_DIR / "stage_m.pkl").exists():
         print("[stage-M] loading cached output/stage_m.pkl")
         d = _load_stage("m", **source_options)
-        require_stage_source(d, _pixelized_source(source_interpolation))
+        lkl_m = current_likelihood()
+        require_stage_source(d, lkl_m)
         samples_m, weights_m, names_m = d["samples"], d["weights"], d["param_names"]
         medians_m = d["extra"]["medians"]
     else:
@@ -833,16 +839,8 @@ def main(skip_done: bool = False, *, source_interpolation=None):
         )
 
     if not (OUT_DIR / "stage_m_model.png").exists():
-        passer_m = StagePosterior(samples_a, weights_a, names_a)
-        lkl_m = build_stage_m_likelihood(
-            lens_subtracted,
-            noise_map,
-            psf_kernel,
-            feature_mask,
-            passer_m,
-            position_likelihood,
-            **source_options,
-        )
+        if lkl_m is None:
+            lkl_m = current_likelihood()
         try:
             _plot_pix_stage("stage-M", lkl_m, medians_m, names_m,
                             str(OUT_DIR / "stage_m_model.png"),

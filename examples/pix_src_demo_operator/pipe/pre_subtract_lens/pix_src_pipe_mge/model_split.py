@@ -40,7 +40,9 @@ from TinyLensGpu.example_support import (
     run_sampling,
     save_stage,
     load_stage,
+    pre_subtracted_source,
     require_stage_source,
+    stage_source_metadata,
     draw_image_panel,
     require_valid_reconstruction,
     resolve_source_interpolation,
@@ -53,7 +55,6 @@ from TinyLensGpu.ObservationModel.LensImage.parametric_image_model import ImageP
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import PixelizedImageProbModelOperator
 from TinyLensGpu.PhysicalModel import (
     PhysicalModel,
-    PixelizedSourceModel,
     Shear,
 )
 from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import GaussianEllipse
@@ -84,15 +85,6 @@ def _run_sampler(likelihood, n_live: int, n_eff: int, tag: str, vectorized: bool
         SamplingConfig(n_live=n_live, n_eff=n_eff, vectorized=vectorized,
                        n_batch=100 if vectorized else None),
         tag=tag, sampler_factory=Sampler,
-    )
-
-
-def _pixelized_source(source_interpolation, lam=None):
-    return PixelizedSourceModel(
-        n=30,
-        log_lambda_reg=lam,
-        regularization_type="first-order",
-        interpolation=resolve_source_interpolation(source_interpolation),
     )
 
 
@@ -764,7 +756,7 @@ def build_stage_m1_likelihood(
     )
     lam.to_dynamic()
 
-    pix_src = _pixelized_source(source_interpolation, lam)
+    pix_src = pre_subtracted_source(source_interpolation, lam)
     phys = PhysicalModel(
         lens_mass=[sie, shear],
         source_light=[pix_src],
@@ -845,7 +837,7 @@ def run_stage_m1(image_data, noise_map, psf_kernel, feature_mask,
     _dump_stage(
         "m1", None, None, ["log_lambda_reg"], log_ev_best,
         extra=dict(
-            source_settings=likelihood.source_model.source_settings,
+            **stage_source_metadata(likelihood),
             lambda_best=lam_best,  # log-space
             lambda_grid_coarse=np.asarray(lam_grid_coarse, dtype=np.float64),
             log_ev_coarse=np.asarray(log_ev_coarse, dtype=np.float64),
@@ -881,7 +873,7 @@ def build_stage_m2_likelihood(
     # ParamU(name, value) with non-None value is static by construction
     lam = ParamU("log_lambda_reg", float(lambda_fixed))
 
-    pix_src = _pixelized_source(source_interpolation, lam)
+    pix_src = pre_subtracted_source(source_interpolation, lam)
     phys = PhysicalModel(
         lens_mass=[epl, shear],
         source_light=[pix_src],
@@ -930,7 +922,7 @@ def run_stage_m2(image_data, noise_map, psf_kernel, feature_mask,
     _dump_stage(
         "m2", samples, weights, names, logz,
         extra=dict(
-            source_settings=likelihood.source_model.source_settings,
+            **stage_source_metadata(likelihood),
             medians=medians,
             lambda_fixed=lambda_fixed,
         ),
@@ -999,7 +991,10 @@ def main(skip_done: bool = False, *, source_interpolation=None):
     if skip_done and (OUT_DIR / "stage_m1.pkl").exists():
         print("[stage-M1] loading cached output/stage_m1.pkl")
         d = _load_stage("m1", **source_options)
-        require_stage_source(d, _pixelized_source(source_interpolation))
+        require_stage_source(d, build_stage_m1_likelihood(
+            lens_subtracted, noise_map, psf_kernel, feature_mask,
+            medians_a, position_likelihood, **source_options,
+        ))
         lambda_m1 = d["extra"]["lambda_best"]
     else:
         lambda_m1 = run_stage_m1(
@@ -1015,10 +1010,25 @@ def main(skip_done: bool = False, *, source_interpolation=None):
         )
 
     # ---- stage M2 --------------------------------------------------- #
+    def current_likelihood():
+        passer_m2 = StagePosterior(samples_a, weights_a, names_a)
+        return build_stage_m2_likelihood(
+            lens_subtracted,
+            noise_map,
+            psf_kernel,
+            feature_mask,
+            passer_m2,
+            position_likelihood,
+            lambda_m1,
+            **source_options,
+        )
+
+    lkl_m2 = None
     if skip_done and (OUT_DIR / "stage_m2.pkl").exists():
         print("[stage-M2] loading cached output/stage_m2.pkl")
         d = _load_stage("m2", **source_options)
-        require_stage_source(d, _pixelized_source(source_interpolation))
+        lkl_m2 = current_likelihood()
+        require_stage_source(d, lkl_m2)
         if d["extra"].get("lambda_fixed") != lambda_m1:
             raise ValueError("Cached M2 strength differs from M1. Refit without --skip-done.")
         samples_m2, weights_m2, names_m2 = d["samples"], d["weights"], d["param_names"]
@@ -1033,17 +1043,8 @@ def main(skip_done: bool = False, *, source_interpolation=None):
 
     # Re-plot M2 if the png is missing but posteriors exist
     if not (OUT_DIR / "stage_m2_model.png").exists():
-        passer_m2 = StagePosterior(samples_a, weights_a, names_a)
-        lkl_m2 = build_stage_m2_likelihood(
-            lens_subtracted,
-            noise_map,
-            psf_kernel,
-            feature_mask,
-            passer_m2,
-            position_likelihood,
-            lambda_m1,
-            **source_options,
-        )
+        if lkl_m2 is None:
+            lkl_m2 = current_likelihood()
         try:
             _plot_pix_stage("stage-M2", lkl_m2, medians_m2, names_m2,
                             str(OUT_DIR / "stage_m2_model.png"))

@@ -38,6 +38,11 @@ def _prior_factor(bands, n):
     return factor_cr(rows, lower, allow_jitter=False)
 
 
+def second_order_slq_method(dtype):
+    """Single precision probes both operators without factoring the prior."""
+    return "paired_slq" if dtype == jnp.float32 else "cyclic_reduction"
+
+
 def source_slq(operator, diagonal, simulator, *, stride, steps, seed):
     """Compute scaled log determinants using the proposal's precision bands.
 
@@ -56,7 +61,7 @@ def source_slq(operator, diagonal, simulator, *, stride, steps, seed):
     dtype = bands.diagonal.dtype
     steps = min(steps, n * n)
 
-    if len(bands.horizontal) == 2 and bands.diagonal.dtype == jnp.float32:
+    if len(bands.horizontal) == 2 and second_order_slq_method(dtype) == "paired_slq":
         return _paired_slq(operator, diagonal, jnp.asarray(probes, dtype=dtype), steps)
 
     if bands.horizontal:

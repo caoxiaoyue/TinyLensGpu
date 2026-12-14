@@ -57,10 +57,7 @@ class SourceGridBuilder:
             or not 0 <= marginal.fraction < 1
             or np.any(np.asarray(marginal.coefficients) < 0)
             or np.shape(axis) != (self.n,)
-            or not np.all(np.isfinite(axis))
-            or not np.all(np.diff(axis) > 0)
-            or axis[0] != marginal.lower
-            or axis[-1] != marginal.upper
+            or not marginal.valid_axis(axis)
         ):
             raise ValueError(
                 "fixed_source_grid requires complete maps and increasing axes of length n"

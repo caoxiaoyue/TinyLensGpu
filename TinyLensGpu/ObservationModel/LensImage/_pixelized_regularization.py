@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from TinyLensGpu.utils.inversion.metric_energy import SourceRegularization
 from TinyLensGpu.utils.inversion.regularization import _source_template_scale_from_normalized
 
 
@@ -14,6 +15,24 @@ ADAPT_REFERENCE_PERCENTILE = 99.5
 ADAPT_REFERENCE_FLOOR = 1e-10
 BILINEAR_COVERAGE_THRESHOLD = 1e-8
 HERMITE_COVERAGE_OFFSET = 1e-4
+
+
+def source_grid_valid(bbox):
+    grid = getattr(bbox, "grid", None)
+    return True if grid is None else grid.valid
+
+
+def unit_source_prior(source, bbox, scale):
+    """Bind the physical precision to the current source coordinates."""
+    grid = getattr(bbox, "grid", None)
+    return SourceRegularization(
+        source.n, source.regularization_type,
+        regularization_geometry=source.regularization_geometry,
+        adaptive_reg_weighting=source.adaptive_reg_weighting,
+        source_bbox=bbox,
+        source_axes=None if grid is None else (grid.x_axis, grid.y_axis),
+        scale=scale, strength=1.0,
+    )
 
 
 def is_fixed(value):
