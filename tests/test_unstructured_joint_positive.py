@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from scipy.optimize import nnls
+
 from TinyLensGpu.Inference.build_likelihood import make_likelihood
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
     PixelizedImageProbModelOperator,
@@ -79,19 +80,22 @@ def test_mixed_constraints(solver, order, joint, fixed):
 
 
 @pytest.mark.parametrize("solver", ["pnpg", "nnls"])
-def test_stable_joint_derivatives(solver):
+@pytest.mark.parametrize("joint", [True, False])
+def test_stable_derivatives(solver, joint):
     with jax.experimental.enable_x64():
-        _, _, data, _ = scene(1, True)
+        _, _, data, _ = scene(1, joint)
         options = (
             {"preconditioner_type": "block", "block_size": 3}
             if solver == "pnpg"
             else {}
         )
-        model = positive(solver, order=1, data=data, **options)
+        model = positive(solver, order=1, joint=joint, data=data, **options)
         theta = model.get_values()
 
         def amplitudes(params):
             result = model.evaluate(params)
+            if not joint:
+                return result.source_pixels
             return jnp.concatenate((result.source_pixels, result.lens_amplitudes))
 
         jacobian = jax.jit(jax.jacrev(amplitudes))(theta)
@@ -100,7 +104,7 @@ def test_stable_joint_derivatives(solver):
         assert np.isfinite(jacobian).all() and np.isfinite(gradient).all()
 
         def reference(params):
-            design, prior, *_ = explicit_design(*params, order=1)
+            design, prior, *_ = explicit_design(*params, order=1, joint=joint)
             x, _, score, *_ = reference_nnls(design, prior, data)
             return np.r_[x, score]
 
