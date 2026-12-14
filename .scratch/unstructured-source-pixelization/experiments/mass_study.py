@@ -87,11 +87,11 @@ def build(family, scene, side, sigma, seed, method, placement, weighting="deriva
                 seed=41,
                 power=1,
                 mixing_fraction=0.8,
-                bandwidth_scale=5,
+                bandwidth_scale=10,
                 reg_bandwidth_scale=4,
                 first_order_method=method,
                 first_order_damping=0.001,
-                chunk_size=256,
+                chunk_size=1536,
                 max_neighbors=side**2,
                 max_reg_neighbors=side**2,
             ),
@@ -145,7 +145,7 @@ def inputs(model):
     )
 
 
-def compile_fit(model):
+def compile_fit(model, *, coverage=False):
     """Expose observation-dependent constants during tracing, then restore them."""
     builder = model.sim_obj.grid_builder
 
@@ -161,12 +161,14 @@ def compile_fit(model):
         try:
             vars(model).update(fields)
             vars(builder).update(geometry)
+            if coverage:
+                return model.grid_diagnostics(theta)["uncovered_rays"]
             return model(theta)
         finally:
             vars(model).update(saved)
             vars(builder).update(original)
 
-    return jax.jit(jax.value_and_grad(score))
+    return jax.jit(score if coverage else jax.value_and_grad(score))
 
 
 def outcome(start, end, gain, success):
@@ -179,7 +181,7 @@ def outcome(start, end, gain, success):
     return "recovered"
 
 
-def fit(model, evaluate, family, rho, sign):
+def fit(model, evaluate, family, rho, sign, uncovered=None):
     epl = family == "EPL"
     truth = np.array([RADIUS, SLOPE, 0.0] if epl else [RADIUS, 0.0])
     scale = np.array([0.05, 0.15, 2.0] if epl else [0.05, 2.0])
@@ -194,6 +196,9 @@ def fit(model, evaluate, family, rho, sign):
         if not np.isfinite(score) or score <= -1e10 or not np.isfinite(grad).all():
             if score > -1e10 and np.isfinite(score):
                 reason = "gradient"
+            elif uncovered is not None and (count := int(uncovered(theta, *args))):
+                reason = "coverage"
+                failed.update(uncovered=count)
             else:
                 _, diag = model.evaluate_with_diagnostics(jnp.asarray(theta))
                 reason = (
@@ -285,7 +290,12 @@ def run(cases):
         if group != key:
             key = group
             evaluate = compile_fit(model)
-        result = fit(model, evaluate, case.family, case.rho, case.sign)
+            uncovered = (
+                compile_fit(model, coverage=True)
+                if model.sim_obj.grid_builder.anchors is not None
+                else None
+            )
+        result = fit(model, evaluate, case.family, case.rho, case.sign, uncovered)
         print(json.dumps(case._asdict() | result, allow_nan=False), flush=True)
 
 

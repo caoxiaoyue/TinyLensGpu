@@ -52,3 +52,29 @@ def test_aggregation_control_only_changes_mls_derivative_participation():
         if c.method == "mls" and c.weighting == "derivative" and c.rho > 0
     ]
     assert list(study.aggregation_control()) == baseline
+
+
+def test_paired_errors_use_best_score_not_nearest_truth_and_cluster_by_seed():
+    import mass_report as report
+
+    best = report.select(
+        [
+            dict(state="stationary", score=20, radius=0.54),
+            dict(state="recovered", score=10, radius=0.55),
+            dict(state="miss", score=15, radius=0.59),
+        ]
+    )
+    assert best["radius"] == 0.59
+    # Two independent seeds, means 1 and 3. Repeats don't shrink the SE.
+    assert report.estimate([(29, 0.0), (29, 2.0), (30, 3.0), (30, 3.0)]) == (2.0, 1.0)
+
+
+def test_brightness_pilot_covers_sis_at_injected_radius():
+    with jax.experimental.enable_x64():
+        model = study.build("SIS", "extended", 6, 0.02, 30, "graph", "brightness")
+        assert (
+            jax.jit(model.grid_diagnostics)(jnp.array([0.55, 0.0, 1.5]))[
+                "uncovered_rays"
+            ]
+            == 0
+        )
