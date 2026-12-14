@@ -104,14 +104,18 @@ class PixelizedImageProbModel(ck.Module):
         (default) uses unconstrained normal equations; ``"nnls"`` enforces
         non-negativity on both blocks via NNLS. The NNLS score uses the
         constrained solution with the same full Gaussian determinants as
-        Cholesky. It does not integrate a truncated Gaussian.
+        Cholesky. It does not integrate a truncated Gaussian. Unstructured
+        joint fits require Cholesky and static unit-amplitude lens-light bases.
+    lens_light_regularization : float, optional
+        Finite positive prior precision for each fitted lens-light intensity
+        (default 1e-6), independent of the source regularization strength.
     fixed_source_grid : MixtureCDFGrid or UnstructuredGrid, optional
         Pass a reference inversion's ``result.source_grid`` to freeze both
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
         For a fixed unstructured source, supply (x, y) nodes and optional
-        positive physical areas. This small dense reference supports source-only
-        Cholesky with either MLS order and zero-order regularization. Fixed
-        nodes also support NNLS. Only order-zero MLS guarantees nonnegative
+        positive physical areas. Cholesky supports source-only and joint fits
+        with either MLS order and zero-order regularization. Fixed nodes also
+        support source-only NNLS. Only order-zero MLS guarantees nonnegative
         brightness from nonnegative coefficients.
         Mutually exclusive with ``fixed_source_bbox``.
     image_plane_anchors : array_like, optional

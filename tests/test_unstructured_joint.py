@@ -28,6 +28,7 @@ def fit(
     precision=PRECISION,
     flux=1.0,
     source_support_mask=SUPPORT_MASK,
+    fixed_source_grid=None,
     **options
 ):
     mass = SIS(0.42, 0.0, 0.0)
@@ -55,7 +56,8 @@ def fit(
         PhysicalModel(lens_mass=[mass], source_light=[source], lens_light=light),
         mask=MASK,
         nsub=2,
-        image_plane_anchors=ANCHORS,
+        image_plane_anchors=ANCHORS if fixed_source_grid is None else None,
+        fixed_source_grid=fixed_source_grid,
         source_support_mask=source_support_mask,
         lens_light_regularization=precision,
         **options,
@@ -166,6 +168,13 @@ def test_joint_rejects_dynamic_or_scaled_basis(flux):
         fit(flux=flux)
 
 
-def test_joint_nnls_is_not_enabled_by_joint_cholesky():
-    with pytest.raises(ValueError, match="Cholesky|source-only"):
-        fit(solver_type="nnls")
+def test_frozen_joint_replay_supports_only_cholesky():
+    with jax.experimental.enable_x64():
+        result = fit().evaluate()
+        frozen = fit(fixed_source_grid=result.source_grid).evaluate()
+        np.testing.assert_allclose(frozen.lens_amplitudes, result.lens_amplitudes)
+        np.testing.assert_allclose(frozen.log_evidence, result.log_evidence)
+        with pytest.raises(ValueError, match="source-only"):
+            fit(fixed_source_grid=result.source_grid, solver_type="nnls")
+        with pytest.raises(ValueError, match="fixed_source_grid"):
+            fit(joint=False, solver_type="nnls")
