@@ -5,7 +5,7 @@
 **Blocked by:** 19 Verify operator gradients, cache reuse and batched inference
 
 **Status:** ready-for-agent
-**State:** open
+**State:** claimed
 
 - [ ] Record GPU and software configuration, inputs, precision, seeds and budgets. Separate compilation from warmed, synchronized steady-state timings.
 - [ ] Measure memory and throughput over grid and batch sizes, including geometry refresh, projection, iterative convergence and dynamic determinant costs.
@@ -32,3 +32,5 @@ is to run `CUDA_VISIBLE_DEVICES=0 benchmarks/adaptive_source_sweep.sh gpu`,
 retain the rows, review device memory peaks, convergence, precision and
 stage timings against these controls, and publish the GPU findings before
 resolving. No driver, device or system configuration was changed.
+
+Resumed by `t3/qualify-gpu-pixelization` from integration tip `9b088cf`.
