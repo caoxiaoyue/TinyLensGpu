@@ -348,21 +348,12 @@ class PixelizedLensSimulator:
             return self._render_support_sub
         return self._source_support_active_sub.ravel()[response.render_subpixels]
 
-    def unstructured_interpolation_failure(self, source_bbox):
-        """Explain invalid required render rays during host-side diagnostics."""
+    def grid_diagnostics(self, source_bbox):
+        """Check all required subrays, including the pre-convolution halo."""
         grid = self.grid_builder(source_bbox, self.ray_trace_seed)
         x, y = self._render_coords
         beta = self.phys_model.deflection(x=x, y=y)
-        (_, _, valid), overflow = grid.stencil_with_overflow(*beta)
-        required = self._render_support_sub_mask(self._psf_response)
-        if required is not None:
-            overflow &= required
-            valid |= ~required
-        if jnp.any(overflow):
-            return "Unstructured interpolation capacity overflow. Increase max_neighbors."
-        if not jnp.all(valid):
-            return "Insufficient coverage for unstructured source interpolation."
-        return None
+        return grid.diagnostics(*beta, required=self._render_support_sub_mask(self._psf_response))
 
     def source_stencil(self, source_bbox=None, *, _response=None) -> tuple[Array, Array, tuple]:
         """Ray-trace the render subpixels and prepare their interpolation stencil."""

@@ -254,6 +254,23 @@ class PixelizedImageProbModel(ck.Module):
             resolve_position_likelihood_attrs(position_likelihood)
         object.__setattr__(self, "_cached_source_bbox", None)
         self._store_fixed_grid_cache()
+        initial = None
+        if getattr(self.source_model, "unstructured_config", None) is not None:
+            if all(param.value is not None for param in self.get_dynamic_params()):
+                initial = self.grid_diagnostics()
+        object.__setattr__(self, "initial_grid_diagnostics", initial)
+
+    @ck.forward
+    def grid_diagnostics(self):
+        """Check scattered interpolation at a proposal without solving.
+
+        initial_grid_diagnostics holds the setup check when all initial
+        parameters are available. Preflight the intended mass range before
+        sampling and increase max_neighbors on either overflow flag.
+        """
+        if getattr(self.source_model, "unstructured_config", None) is None:
+            return None
+        return self.sim_obj.grid_diagnostics(self._inversion_source_bbox())
 
     @staticmethod
     def _validate_fixed_source_bbox(
@@ -729,16 +746,24 @@ class PixelizedImageProbModel(ck.Module):
         diagnostics = evidence_diagnostics(
             reconstruction_diagnostics(self, result, scale), "exact", evidence_valid,
         )
-        if (
-            not diagnostics.valid
-            and isinstance(result.source_grid, UnstructuredGrid)
-            and result.source_grid.valid
-        ):
-            # Check the render rays only on failure. A nonfinite solve alone
-            # does not imply a gap in interpolation support.
-            failure = self.sim_obj.unstructured_interpolation_failure(result.source_bbox)
-            if failure is not None:
-                diagnostics = replace(diagnostics, invalid_reason=failure)
+        if isinstance(result.source_grid, UnstructuredGrid) and result.source_grid.valid:
+            stats = self.sim_obj.grid_diagnostics(result.source_bbox)
+            diagnostics = replace(diagnostics, grid_diagnostics=stats)
+            failures = [
+                f"{kind} overflow"
+                for kind in ("candidate", "active")
+                if stats[f"{kind}_overflow"]
+            ]
+            if failures:
+                reason = "Unstructured interpolation " + " and ".join(failures)
+                diagnostics = replace(
+                    diagnostics, invalid_reason=reason + ". Increase max_neighbors."
+                )
+            elif stats["uncovered_rays"]:
+                diagnostics = replace(
+                    diagnostics,
+                    invalid_reason="Insufficient coverage for unstructured source interpolation.",
+                )
         if not 0 <= diagnostics.adaptive_reg_rho < np.inf:
             diagnostics = replace(
                 diagnostics,
