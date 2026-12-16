@@ -10,7 +10,7 @@ Run `pipeline.py` on a directory with `data.fits`, `noise_map.fits`, `psf.fits`
 and optionally a binary `contamination_mask.fits` (`1` means excluded).
 The mock's `image.fits` and `noise.fits` are accepted as alternative names
 for the same inputs. The pipeline does not load `truth.json`, the simulated
-arc or light, or the simulator's fit and source-seed masks.
+arc or light, or the simulator's fit and arc masks.
 
 Stage A needs positions for at least two counterimages of one source
 feature, in arcseconds relative to the cutout center (x increases with

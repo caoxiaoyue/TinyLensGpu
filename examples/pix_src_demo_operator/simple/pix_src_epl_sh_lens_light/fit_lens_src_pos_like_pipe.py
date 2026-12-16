@@ -29,7 +29,7 @@ from epl_lens_light_utils import (
 )
 
 
-def save_stage_a_mask_preview(image, lens_light, noise, seed_mask, data_mask, path):
+def save_stage_a_mask_preview(image, lens_light, noise, arc_mask, data_mask, path):
     residual = image - lens_light
     extent = [-image.shape[1] * DPIX / 2, image.shape[1] * DPIX / 2,
               -image.shape[0] * DPIX / 2, image.shape[0] * DPIX / 2]
@@ -37,7 +37,7 @@ def save_stage_a_mask_preview(image, lens_light, noise, seed_mask, data_mask, pa
     for ax, data, title, cmap, vmin, vmax in (
         (axes[0], lens_light, "Stage A lens light", "viridis", 0, None),
         (axes[1], np.where(data_mask, np.nan, residual / noise), "Residual / noise", "RdBu_r", -5, 5),
-        (axes[2], seed_mask, "Arc seed mask (white = excluded)", "gray", 0, 1),
+        (axes[2], arc_mask, "Arc mask (white = excluded)", "gray", 0, 1),
     ):
         im = ax.imshow(data, origin="lower", extent=extent, cmap=cmap, vmin=vmin, vmax=vmax)
         ax.set_title(title)
@@ -72,10 +72,10 @@ def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800):
     fits.writeto(out / "stage_a_lens_light.fits", lens_light_a.astype(np.float32), overwrite=False)
     fits.writeto(out / "stage_a_lensed_source.fits", source_a.astype(np.float32), overwrite=False)
     residual = image - lens_light_a
-    seed_mask, (inner, outer) = annular_source_seed(residual, noise, data_mask)
-    save_seed(out / "stage_b_source_seed_mask.fits", seed_mask)
-    save_stage_a_mask_preview(image, lens_light_a, noise, seed_mask, data_mask, out / "stage_a_seed.png")
-    print(f"[Stage A] Residual arc seed: {inner:.3f}-{outer:.3f} arcsec, {(~seed_mask).sum()} pixels")
+    arc_mask, (inner, outer) = annular_source_seed(residual, noise, data_mask)
+    save_seed(out / "stage_b_arc_mask.fits", arc_mask)
+    save_stage_a_mask_preview(image, lens_light_a, noise, arc_mask, data_mask, out / "stage_a_seed.png")
+    print(f"[Stage A] Residual arc seed: {inner:.3f}-{outer:.3f} arcsec, {(~arc_mask).sum()} pixels")
     print(f"[Stage A] NNLS intensities: {amplitudes_a}")
     try:
         params_a = jnp.asarray([stage_a.median(name) for name in stage_a.param_names])
@@ -91,7 +91,7 @@ def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800):
     positions = stage_a_positions(stage_a)
     print(f"[Stage A] Predicted image positions:\n{positions}")
     model_b, source, pos_config = build_joint(
-        image, noise, psf, data_mask, seed_mask, positions, stage=stage_a,
+        image, noise, psf, data_mask, arc_mask, positions, stage=stage_a,
     )
     print("\n[Stage B] EPL + shear + pixelized source + Sersic lens light")
     start = time.time()

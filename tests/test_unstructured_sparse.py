@@ -145,6 +145,7 @@ def explicit_fit(shear, order, frozen):
     rays = (np.indices((8, 8))[::-1].reshape(2, -1).T - 3.5) / 5
     mapping = full_matrix(nodes, trace(rays, shear), 3 * np.sqrt(areas.mean()), order)
     native = mapping.reshape(4, 2, 4, 2, -1).mean(axis=(1, 3))
+    native[MASK] = 0
     blurred = np.stack(
         [convolve2d(col, PSF, "same") for col in np.moveaxis(native, -1, 0)], -1
     )

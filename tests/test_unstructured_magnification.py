@@ -45,22 +45,22 @@ def test_uniform_anchors_ignore_noise_reference_and_render_sampling():
 
 
 def test_centroid_between_disconnected_pixels_stays_on_eligible_area():
-    seed_mask = np.ones((8, 8), dtype=bool)
+    arc_mask = np.ones((8, 8), dtype=bool)
     # With two anchors, one centroid must represent disconnected pixels.
-    seed_mask[1, [1, 3, 6]] = False
-    model = fit(count=2, source_seed_mask=seed_mask)
+    arc_mask[1, [1, 3, 6]] = False
+    model = fit(count=2, arc_mask=arc_mask)
     x, y = np.asarray(model.sim_obj.ray_trace_seed())
     row, col = np.floor(np.array([y, x]) / 0.1 + 4).astype(int)
-    assert not seed_mask[row, col].any()
+    assert not arc_mask[row, col].any()
     assert len(np.unique(col)) == 2
 
 
 @pytest.mark.parametrize(
     "options, message",
     [
-        (dict(source_seed_mask=np.ones((8, 8), bool)), "source_seed_mask"),
-        (dict(source_seed_mask=np.zeros((7, 8), bool)), "source_seed_mask"),
-        (dict(mask=np.eye(8, dtype=bool), source_seed_mask=np.zeros((8, 8), bool)), "subset"),
+        (dict(arc_mask=np.ones((8, 8), bool)), "arc_mask"),
+        (dict(arc_mask=np.zeros((7, 8), bool)), "arc_mask"),
+        (dict(mask=np.eye(8, dtype=bool), arc_mask=np.zeros((8, 8), bool)), "subset"),
         (dict(source_bbox_padding=0.1), "Bounding box"),
         (dict(source_bbox_outlier_frac=0.1), "Bounding box"),
     ],
@@ -76,7 +76,7 @@ def test_irregular_seed_regions_sample_area_including_subpixel_positions():
     mask[2:6, 1:3] = False
     mask[2:6, 8:15] = False
     mask[3:5, 10:12] = True
-    model = fit(side=16, count=127, source_seed_mask=mask)
+    model = fit(side=16, count=127, arc_mask=mask)
     x, y = np.asarray(model.sim_obj.ray_trace_seed())
     row, col = np.floor(np.array([y, x]) / 0.1 + 8).astype(int)
     assert not mask[row, col].any()
@@ -93,17 +93,17 @@ def test_sis_projected_density_counts_both_images():
         assert np.mean(radius < r) == pytest.approx(4 * np.pi * r / 16, abs=0.02)
 
 
-def test_psf_halo_renders_without_becoming_a_seed_region():
+def test_psf_halo_does_not_emit_source_light():
     mask = np.ones((8, 8), dtype=bool)
     mask[3:5, 3:5] = False
     with jax.experimental.enable_x64():
         reference = None
-        for support, expected in ((None, 1.0), (mask, 4 / 9)):
+        for support, expected in ((None, 4 / 9), (mask, 4 / 9)):
             model = fit(
                 count=7,
                 mask=mask,
                 psf=np.ones((3, 3)) / 9,
-                source_support_mask=support,
+                arc_mask=support,
                 nsub=2,
             )
             result = model.evaluate()

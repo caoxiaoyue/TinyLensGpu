@@ -165,7 +165,7 @@ prob_model = PixelizedImageProbModelOperator(
     dpix=DPIX,
     phys_model=phys_model,
     mask=mask,
-    source_seed_mask=mask,
+    arc_mask=mask,
     nsub=4,
     position_likelihood=position_likelihood,
 )

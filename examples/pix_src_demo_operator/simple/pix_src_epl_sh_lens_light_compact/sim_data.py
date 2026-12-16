@@ -1,6 +1,6 @@
 """Generate a mock with a single Sersic source.
 
-The saved source-seed mask uses the simulated, PSF-convolved ideal arc.
+The saved source-arc mask uses the simulated, PSF-convolved ideal arc.
 It is therefore an idealized input intended for the single-stage mock fit.
 """
 
@@ -68,12 +68,12 @@ def main(data_dir=ROOT / "data"):
     xgrid, ygrid = make_grid_2d(NPIX, DPIX)
     radius = np.hypot(np.asarray(xgrid), np.asarray(ygrid))
     mask = radius > RADIUS
-    seed_mask, (inner, outer) = annular_source_seed(arc, noise_map, mask)
+    arc_mask, (inner, outer) = annular_source_seed(arc, noise_map, mask)
 
     data_dir.mkdir(parents=True, exist_ok=True)
     for name, array in (
         ("image.fits", image), ("noise.fits", noise_map), ("psf.fits", psf),
-        ("mask.fits", mask.astype(np.uint8)), ("source_seed_mask.fits", seed_mask.astype(np.uint8)),
+        ("mask.fits", mask.astype(np.uint8)), ("arc_mask.fits", arc_mask.astype(np.uint8)),
         ("arc_ideal.fits", arc), ("lens_light_ideal.fits", lens_light),
     ):
         fits.writeto(data_dir / name, np.asarray(array, dtype=np.float32), overwrite=False)
@@ -89,7 +89,7 @@ def main(data_dir=ROOT / "data"):
         (arc, "Ideal lensed source", "viridis", 0, np.max(arc)),
         (np.where(mask, np.nan, arc / noise_map), "Ideal arc / total noise", "viridis", 0, None),
         (mask, "Data mask (white = excluded)", "gray", 0, 1),
-        (seed_mask, "Ideal arc seed mask (white = excluded)", "gray", 0, 1),
+        (arc_mask, "Ideal arc mask (white = excluded)", "gray", 0, 1),
     )
     for ax, (values, title, cmap, vmin, vmax) in zip(axes.flat, panels):
         im = ax.imshow(values, origin="lower", extent=extent, cmap=cmap, vmin=vmin, vmax=vmax)

@@ -45,7 +45,7 @@ mask, info = build_lensed_arc_mask(
 )
 print(info["diagnostics"]["mode"], info["diagnostics"]["n_kept"])
 
-# Recommended: pass as BOTH source_seed_mask and source_support_mask
+# Recommended: pass as arc_mask
 prob_model = PixelizedImageProbModelOperator(
     image_data=lens_subtracted_image,
     noise_map=noise_map,
@@ -54,8 +54,7 @@ prob_model = PixelizedImageProbModelOperator(
     nsub=4,
     phys_model=phys_model,
     mask=annular_fit_mask,
-    source_seed_mask=mask,
-    source_support_mask=mask,
+    arc_mask=mask,
 )
 ```
 

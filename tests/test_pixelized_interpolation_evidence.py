@@ -108,6 +108,7 @@ def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
         posterior = design.T @ (design / sigma[:, None] ** 2) + prior
         pixel_weights = np.where(mask, 0, noise**-2)
         effective_weights = convolve2d(pixel_weights, psf[::-1, ::-1] ** 2, mode="same")
+        effective_weights[mask] = 0
         native_posterior = native.T @ (effective_weights.reshape(-1, 1) * native) + prior
 
         args = image, noise, psf, dpix, physical

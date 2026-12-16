@@ -22,10 +22,10 @@ def _make_models(joint=False, operator=False):
     axis = (np.arange(npix) - (npix - 1) / 2) * dpix
     radius = np.hypot(axis[:, None], axis[None, :])
     mask = radius > 0.85
-    seed_mask = mask | (radius < 0.23)
+    arc_mask = mask | (radius < 0.23)
     psf = np.array([[0.0, 0.03, 0.0], [0.11, 0.67, 0.08], [0.0, 0.11, 0.0]])
     geometry = dict(dpix=dpix, nsub=nsub, psf_kernel=psf, mask=mask,
-                    source_seed_mask=seed_mask, source_support_mask=seed_mask)
+                    arc_mask=arc_mask)
 
     def physical_model(dynamic):
         theta_e, gamma, log_lambda = 0.47, 2.25, -3.2
@@ -93,7 +93,13 @@ def test_dynamic_source_bbox_evidence_gradient_matches_finite_difference(operato
             for offset in step * jnp.eye(theta.size)
         ])
 
-    assert np.isfinite(float(value))
+    # CPU float64 reference from 8c3e3a5, both legacy masks equal to arc_mask.
+    # PCG uses the same fixed SLQ seed, stride and depth as the old model.
+    if operator:
+        expected = [130.16947150, -27568.74901273, -380.14722055, 27.74421793]
+    else:
+        expected = [136.35511099, -27409.33100586, -365.84976996, 27.28812408]
+    np.testing.assert_allclose(np.r_[value, gradient], expected, rtol=2e-6, atol=2e-6)
     np.testing.assert_allclose(gradient, numeric, rtol=3e-4, atol=2e-4)
 
 

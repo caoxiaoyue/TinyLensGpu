@@ -103,7 +103,7 @@ def test_source_package_helper_uses_public_diagnostics(relative_path, converged,
                 self.noise_map = jnp.ones((5, 5))
                 mask = jnp.zeros((5, 5), dtype=bool)
                 self.sim_obj = SimpleNamespace(sim_config=SimpleNamespace(
-                    psf_kernel=jnp.ones((1, 1)), mask=mask, source_seed_mask=mask,
+                    psf_kernel=jnp.ones((1, 1)), mask=mask, arc_mask=mask,
                     dpix=0.1, nsub=1,
                 ))
                 self.phys_model = SimpleNamespace(lens_mass=[], lens_light=[])

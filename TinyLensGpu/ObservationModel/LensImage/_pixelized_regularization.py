@@ -189,9 +189,8 @@ def project_adapt_image(simulator, ray_brightness, bbox, weights, indices):
     weights, indices, _ = grid.stencil(
         beta_x, beta_y, interpolation=interpolation, n=size,
     )
-    if simulator.source_support_active_mask is not None:
-        allowed = simulator.source_support_active_mask.ravel()[simulator.flat_indices]
-        weights = jnp.where(response.expand_fit_values(allowed)[:, None], weights, 0.0)
+    allowed = simulator.arc_active_mask.ravel()[simulator.flat_indices]
+    weights = jnp.where(response.expand_fit_values(allowed)[:, None], weights, 0.0)
 
     brightness = _project_rays(
         ray_brightness, weights, indices, size**2, simulator.nsub, interpolation=interpolation,

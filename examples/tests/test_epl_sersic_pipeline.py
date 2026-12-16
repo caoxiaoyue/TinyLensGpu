@@ -59,11 +59,11 @@ def test_snr_seed_is_an_annulus_inside_data_mask_and_ignores_islands(modules):
     data_mask = radius > 1.8
     signal = np.where((radius > 0.7) & (radius < 1.0), 5.0, 0.0)
     signal[20, 37] = 20.0
-    seed_mask, bounds = utils.annular_source_seed(signal, np.ones_like(signal), data_mask, dpix=0.1)
-    assert seed_mask[20, 20]
-    assert not seed_mask[20, 28]
-    assert seed_mask[20, 37]
-    assert np.all(seed_mask[data_mask])
+    arc_mask, bounds = utils.annular_source_seed(signal, np.ones_like(signal), data_mask, dpix=0.1)
+    assert arc_mask[20, 20]
+    assert not arc_mask[20, 28]
+    assert arc_mask[20, 37]
+    assert np.all(arc_mask[data_mask])
     assert 0.4 < bounds[0] < 0.7
     assert 1.0 < bounds[1] < 1.4
     with pytest.raises(ValueError, match="No arc seed"):
@@ -115,7 +115,7 @@ def test_stage_b_transfers_sersic_and_mass_but_not_linear_amplitudes(modules, st
     assert float(model.phys_model.lens_light[0].Ie.value) == 1.0
     assert position_like["positions"] == positions
     assert model.sim_obj.sim_config.source_bbox_padding == 0.0
-    np.testing.assert_array_equal(np.asarray(model.sim_obj.source_support_mask), mask)
+    np.testing.assert_array_equal(np.asarray(model.sim_obj.arc_mask), mask)
 
 
 def test_two_stage_seed_uses_only_fitted_lens_light_residual(modules, stage_a, data, tmp_path, monkeypatch):
@@ -124,8 +124,8 @@ def test_two_stage_seed_uses_only_fitted_lens_light_residual(modules, stage_a, d
     image = np.full_like(image, 5.0)
     lens = np.full_like(image, 2.0)
     source_a = np.full_like(image, 1.0)
-    seed_mask = np.zeros_like(data_mask)
-    seed_mask[:3, :] = True
+    arc_mask = np.zeros_like(data_mask)
+    arc_mask[:3, :] = True
     stage_b = StagePosterior(np.array([[2.1], [2.3], [2.5]]), np.array([0.2, 0.6, 0.2]), ["gamma"])
     monkeypatch.setattr(pipeline, "read_data", lambda path: (image, noise, psf, data_mask))
     monkeypatch.setattr(pipeline, "new_output_dir", lambda name: tmp_path)
@@ -139,11 +139,11 @@ def test_two_stage_seed_uses_only_fitted_lens_light_residual(modules, stage_a, d
     def make_seed(residual, actual_noise, actual_mask):
         np.testing.assert_allclose(residual, image - lens)
         np.testing.assert_array_equal(actual_mask, data_mask)
-        return seed_mask, (0.4, 1.7)
+        return arc_mask, (0.4, 1.7)
 
     def make_joint(actual_image, actual_noise, actual_psf, actual_mask, actual_seed, positions, *, stage):
         np.testing.assert_array_equal(actual_image, image)
-        np.testing.assert_array_equal(actual_seed, seed_mask)
+        np.testing.assert_array_equal(actual_seed, arc_mask)
         assert stage is stage_a
         return object(), SimpleNamespace(n=40, interpolation="bilinear"), {"positions": positions.tolist()}
 

@@ -205,15 +205,9 @@ class PotentialCorrectionRenderer:
                 jnp.asarray(sim_config.psf_kernel, dtype=self.dtype),
                 self.nsub,
             )
-            support_mask = getattr(sim_config, "source_support_mask", None)
-            self._render_support = None
-            if support_mask is not None:
-                allowed = jnp.repeat(
-                    jnp.repeat(~support_mask, self.nsub, 0), self.nsub, 1
-                )
-                self._render_support = allowed.ravel()[
-                    self._psf_response.render_subpixels
-                ]
+            self._render_support = sim_config.arc_active_subpixels.ravel()[
+                self._psf_response.render_subpixels
+            ]
             x, y = self._psf_response.ray_coordinates(sim_config)
             self.query_x = jnp.asarray(x, dtype=self.dtype)
             self.query_y = jnp.asarray(y, dtype=self.dtype)
@@ -318,9 +312,8 @@ class PotentialCorrectionRenderer:
             weights, indices, valid = self.source_grid.stencil(
                 bx, by, interpolation=interpolation
             )
-            if self._render_support is not None:
-                valid = valid & self._render_support
-                weights = jnp.where(self._render_support[:, None], weights, 0.0)
+            valid = valid & self._render_support
+            weights = jnp.where(self._render_support[:, None], weights, 0.0)
             return SourceMapping(weights, indices, valid, bx, by)
 
     def _frozen_source_gradient_mask(self, mapping):
@@ -376,9 +369,8 @@ class PotentialCorrectionRenderer:
                 self.source_n,
                 interpolation=interpolation,
             )
-            if self._render_support is not None:
-                gx = jnp.where(self._render_support, gx, 0.0)
-                gy = jnp.where(self._render_support, gy, 0.0)
+            gx = jnp.where(self._render_support, gx, 0.0)
+            gy = jnp.where(self._render_support, gy, 0.0)
             return gx * dx, gy * dy
 
     def _source_render_brightness(self, source_values, mapping):

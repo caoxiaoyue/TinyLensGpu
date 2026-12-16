@@ -143,6 +143,7 @@ def explicit_system(areas, nodes=NODES, radius=1.8, shear=0.1):
         r = np.linalg.norm(nodes - beta, axis=1) / radius
         kernel = np.where(r < 1, (1 - r) ** 4 * (1 + 4 * r), 0)
         response[i // 2, j // 2] += kernel / (4 * sum(kernel))
+    response[MASK] = 0
     blurred = np.stack(
         [convolve2d(col, PSF, "same") for col in np.moveaxis(response, -1, 0)], -1
     )

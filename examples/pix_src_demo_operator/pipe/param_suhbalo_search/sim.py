@@ -2,7 +2,7 @@
 
 The pixel scale and circular Gaussian PSF approximate Euclid VIS, but the
 noise is inherited from the EPL+shear mock, not calibrated to Euclid. The
-source-seed mask uses the ideal arc and is only intended for mock fits.
+source-arc mask uses the ideal arc and is only intended for mock fits.
 """
 
 import argparse
@@ -97,7 +97,7 @@ def annular_source_seed(arc, noise, mask, radius):
     return mask | (radius < inner) | (radius > outer), (inner, outer)
 
 
-def save_preview(path, image, noise, arc_smooth, arc, lens, mask, seed_mask, position):
+def save_preview(path, image, noise, arc_smooth, arc, lens, mask, arc_mask, position):
     delta = arc - arc_smooth
     arc_max = max(arc_smooth.max(), arc.max())
     delta_max = np.abs(delta).max()
@@ -111,7 +111,7 @@ def save_preview(path, image, noise, arc_smooth, arc, lens, mask, seed_mask, pos
         (np.where(mask, np.nan, arc / noise), "Ideal arc / total noise", "viridis", 0, None, None),
         (delta, "Arc difference: with minus without", "RdBu_r", -delta_max, delta_max, "black"),
         (mask, "Data mask (white = excluded)", "gray", 0, 1, None),
-        (seed_mask, "Ideal arc seed mask (white = excluded)", "gray", 0, 1, None),
+        (arc_mask, "Ideal arc mask (white = excluded)", "gray", 0, 1, None),
     )
     fig, axes = plt.subplots(2, 4, figsize=(16, 8), layout="constrained")
     fig.suptitle("Euclid-like mock: rings mark the injected Pseudo-Jaffe subhalo")
@@ -147,7 +147,7 @@ def main(data_dir=ROOT / "data"):
     ideal = arc + lens
     noise = np.sqrt(np.maximum(ideal, 0.0) / EXP_TIME + BACK_RMS**2)
     image = ideal + np.random.default_rng(SEED).normal(0.0, noise)
-    seed_mask, (inner, outer) = annular_source_seed(arc, noise, mask, radius)
+    arc_mask, (inner, outer) = annular_source_seed(arc, noise, mask, radius)
 
     truth = {
         **TRUTH,
@@ -167,7 +167,7 @@ def main(data_dir=ROOT / "data"):
     data_dir.mkdir(parents=True, exist_ok=True)
     for name, array in (
         ("image", image), ("noise", noise), ("psf", psf),
-        ("mask", mask), ("source_seed_mask", seed_mask),
+        ("mask", mask), ("arc_mask", arc_mask),
         ("arc_ideal", arc), ("arc_no_subhalo_ideal", arc_smooth), ("lens_light_ideal", lens),
     ):
         dtype = np.uint8 if array.dtype == np.bool_ else np.float32
@@ -177,7 +177,7 @@ def main(data_dir=ROOT / "data"):
         stream.write("\n")
     save_preview(
         data_dir / "sim_preview.png", image, noise, arc_smooth, arc, lens,
-        mask, seed_mask, (x_sub, y_sub),
+        mask, arc_mask, (x_sub, y_sub),
     )
     print(f"Saved mock to {data_dir}")
     print(f"Injected b_sub={B_SUB:.2f} arcsec at (x, y)=({x_sub:.2f}, {y_sub:.2f}) arcsec")

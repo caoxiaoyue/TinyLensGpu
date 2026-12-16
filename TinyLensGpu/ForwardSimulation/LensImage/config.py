@@ -137,10 +137,10 @@ class SimulatorConfig:
         psf_kernel: Optional[Array] = None,
         nsub: int = 1,
         mask: Optional[Array] = None,
-        source_seed_mask: Optional[Array] = None,
+        arc_mask: Array | None = None,
         source_bbox_padding: float = 0.0,
         source_bbox_outlier_frac: float = 0.0,
-        source_support_mask: Optional[Array] = None,
+        *,
         adapt_image: Optional[Array] = None,
         noise_map: Optional[Array] = None,
         fixed_source_grid: Optional[MixtureCDFGrid | UnstructuredGrid] = None,
@@ -163,8 +163,8 @@ class SimulatorConfig:
             Subsampling factor for higher resolution ray-tracing (default: 1).
         mask : array_like, optional
             Boolean mask array. True values are masked out. Default: no mask.
-        source_seed_mask : array_like, optional
-            Boolean mask for automatic anchors or source bounding box inference.
+        arc_mask : array_like, optional
+            Region for automatic grid construction and pre-PSF source light.
             True values are masked out. If None, defaults to ``mask``.
             This mask should be a subset of ``mask`` (i.e. have the same or
             fewer unmasked pixels) and only cover the lensed arc region.
@@ -175,11 +175,6 @@ class SimulatorConfig:
             Fraction of extreme points trimmed from each tail when inferring
             the source-plane bounding box (default: 0.0 — use absolute
             min/max).
-        source_support_mask : array_like, optional
-            Boolean mask restricting which image-plane pixels may receive
-            pre-PSF pixelized source brightness. ``True`` pixels are explicitly
-            zeroed in the pre-PSF lens mapping before PSF convolution; ``None``
-            (default) imposes no explicit image-plane support restriction.
         adapt_image, noise_map : array_like, optional
             Native reference for brightness and SNR weighting. Only SNR weighting
             uses noise for grid placement. Uniform weights need neither array.
@@ -213,20 +208,15 @@ class SimulatorConfig:
             mask = jnp.zeros((npix, npix))
         self.mask = jnp.array(mask, dtype=bool)
 
-        if source_seed_mask is None:
-            source_seed_mask = self.mask
-        self.source_seed_mask = jnp.array(source_seed_mask, dtype=bool)
-
-        if source_support_mask is None:
-            self.source_support_mask = None
-        else:
-            support_mask = jnp.array(source_support_mask, dtype=bool)
-            if support_mask.shape != self.mask.shape:
-                raise ValueError(
-                    f"source_support_mask shape {support_mask.shape} must match "
-                    f"mask shape {self.mask.shape}."
-                )
-            self.source_support_mask = support_mask
+        self.arc_mask = self.mask if arc_mask is None else jnp.asarray(arc_mask, dtype=bool)
+        if self.arc_mask.shape != self.mask.shape:
+            raise ValueError(
+                f"arc_mask shape {self.arc_mask.shape} must match mask shape {self.mask.shape}."
+            )
+        if arc_mask is not None and jnp.any(self.mask & ~self.arc_mask):
+            raise ValueError("arc_mask active region must be a subset of mask active region.")
+        if arc_mask is not None and jnp.all(self.arc_mask):
+            raise ValueError("arc_mask must include at least one unmasked pixel.")
 
         self.source_bbox_padding = float(source_bbox_padding)
         self.source_bbox_outlier_frac = float(source_bbox_outlier_frac)
@@ -235,6 +225,14 @@ class SimulatorConfig:
         self.xgrid_sub, self.ygrid_sub = make_grid_2d(self.npix, self.dpix, self.nsub)
 
         self._prepare_1d_subgrid()
+
+    @property
+    def arc_active_subpixels(self) -> Array:
+        """Same native selection for grid rays and pre-convolution emission."""
+        active = ~self.arc_mask
+        if self.nsub == 1:
+            return active
+        return jnp.repeat(jnp.repeat(active, self.nsub, axis=0), self.nsub, axis=1)
 
     def _prepare_1d_subgrid(self):
         """Precompute flattened unmasked sub-grid coordinates."""
@@ -267,6 +265,6 @@ class SimulatorConfig:
             Human-readable summary including image size, pixel scale, subsampling,
             and PSF shape.
         """
-        psf_shape = np.shape(self.psf_kernel)
+        psf_shape = self.psf_kernel.shape
         return (f"SimulatorConfig(npix={self.npix}, dpix={self.dpix}, "
                 f"nsub={self.nsub}, psf_shape={psf_shape})")

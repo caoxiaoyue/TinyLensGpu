@@ -481,11 +481,11 @@ def test_congruence_overflowed_scale_rejects_across_all_backends(envelope, backe
 
 @pytest.mark.integration
 @pytest.mark.parametrize("backend, expected_score", [
-    ("cholesky", 131.64145384394033),
-    ("pcg", 134.81381990219325),
+    ("cholesky", 122.3920686026687),
+    ("pcg", 125.03134481546249),
 ])
 def test_historical_pixel_prior_fit(backend, expected_score):
-    """Replay eddd504 in float64. Block and exact scores have distinct baselines."""
+    """Replay 8c3e3a5 with both legacy masks set to the fit in float64. Block and exact scores have distinct baselines."""
     with jax.experimental.enable_x64():
         image, noise, psf, dpix, mask, phys, bbox, reference = _build_fixture(
             n_src=4, npix=16, reg_type="second-order", envelope="asinh", rho=1.5,
@@ -507,10 +507,10 @@ def test_historical_pixel_prior_fit(backend, expected_score):
         result, diagnostics = model.evaluate_with_diagnostics()
         assert diagnostics.valid and diagnostics.evidence_valid
         expected_source = [
-            0.096309026137, 0.103513183544, 0.080736086475, 0.047247448914,
-            0.211827667610, 0.417236931563, 0.307780064842, 0.093858395351,
-            0.279537113224, 0.619747150927, 0.447933217327, 0.125919495025,
-            0.194737395895, 0.284953350352, 0.226838682230, 0.111773335358,
+            0.101876126537, 0.107034544503, 0.085222778842, 0.052403591109,
+            0.221237239255, 0.422621721074, 0.309997194638, 0.101658716680,
+            0.281238113141, 0.619274450632, 0.450199316338, 0.130904790655,
+            0.193306102770, 0.280677452048, 0.228050590573, 0.114294376468,
         ]
         # Allow iterative solve error and backend differences in reduction order.
         np.testing.assert_allclose(result.source_pixels, expected_source, rtol=1e-7, atol=1e-8)
@@ -518,5 +518,5 @@ def test_historical_pixel_prior_fit(backend, expected_score):
         energy = diagnostics.lambda_reg * prior.quadratic_form_free(
             result.source_pixels, scale=diagnostics.regularization_scale.ravel(),
         )
-        np.testing.assert_allclose(energy, 511.20264461413143, rtol=1e-7)
+        np.testing.assert_allclose(energy, 527.5033570240931, rtol=1e-7)
         np.testing.assert_allclose(result.log_evidence, expected_score, rtol=1e-7)

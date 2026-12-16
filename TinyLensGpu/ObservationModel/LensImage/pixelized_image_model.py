@@ -91,7 +91,11 @@ class PixelizedImageProbModel(ck.Module):
         Physical model accepted by :class:`PixelizedLensSimulator`.
     mask : array_like, optional
         Boolean mask where ``True`` pixels are excluded from the fit after PSF
-        convolution. They can still contribute light to fitted pixels.
+        convolution. Lens light there can still reach fitted pixels.
+    arc_mask : array_like, optional
+        Fixed image-plane selection for automatic source grids and pre-PSF
+        source light. True excludes a pixel. Defaults to mask; active pixels
+        must be a nonempty subset of the fit. Does not mask lens light.
     nsub : int, optional
         Subsampling factor for image-plane ray-tracing (default: 1).
     position_likelihood : dict, optional
@@ -126,7 +130,7 @@ class PixelizedImageProbModel(ck.Module):
         projection, pass its result.source_grid as fixed_source_grid instead.
         With neither input, unstructured fits place n_nodes anchors once
         by image-plane centroidal Voronoi relaxation on unmasked
-        source_seed_mask pixels (the fitted pixels by default). The seed
+        arc_mask pixels (the fitted pixels by default). The seed
         in UnstructuredConfig controls initialization. Noise, adapt_image,
         PSF halo and nsub do not affect explicit uniform placement.
     source_seed_weights : array_like, optional
@@ -153,7 +157,7 @@ class PixelizedImageProbModel(ck.Module):
         for brightness (default) and SNR weighting, but not uniform weighting.
         Each seed pixel shares its weight equally among its rays. Zero total
         weight produces uniform source spacing on the seed extent.
-        An empty seed mask cannot define an extent and is rejected.
+        An empty arc region cannot define an extent and is rejected.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
         no fixed geometry is supplied (default: 0.0 — no extra padding).
@@ -161,11 +165,6 @@ class PixelizedImageProbModel(ck.Module):
         Fraction of ray-traced source-plane points trimmed from each tail
         during bbox inference when no fixed geometry is supplied
         (default: 0.0 — use absolute min/max).
-    source_support_mask : array_like, optional
-        Boolean mask restricting which image-plane pixels may receive pre-PSF
-        pixelized source brightness. ``True`` pixels are explicitly zeroed in
-        the pre-PSF lens mapping before PSF convolution; ``None`` (default)
-        imposes no explicit image-plane support restriction.
     """
 
     def __init__(
@@ -176,7 +175,7 @@ class PixelizedImageProbModel(ck.Module):
         dpix: float,
         phys_model: PhysicalModel,
         mask: Union[np.ndarray, Array, None] = None,
-        source_seed_mask: Union[np.ndarray, Array, None] = None,
+        arc_mask: Union[np.ndarray, Array, None] = None,
         nsub: int = 1,
         position_likelihood: Optional[Dict] = None,
         solver_type: str = "cholesky",
@@ -190,7 +189,6 @@ class PixelizedImageProbModel(ck.Module):
         source_seed_weights: Union[np.ndarray, Array, None] = None,
         image_plane_anchors: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
-        source_support_mask: Union[np.ndarray, Array, None] = None,
     ) -> None:
         super().__init__("pixelized_image_prob_model")
         if solver_type not in ("nnls", "cholesky"):
@@ -211,10 +209,9 @@ class PixelizedImageProbModel(ck.Module):
             psf_kernel=psf_kernel,
             nsub=nsub,
             mask=mask,
-            source_seed_mask=source_seed_mask,
+            arc_mask=arc_mask,
             source_bbox_padding=source_bbox_padding,
             source_bbox_outlier_frac=source_bbox_outlier_frac,
-            source_support_mask=source_support_mask,
             fixed_source_grid=fixed_source_grid,
             image_plane_anchors=image_plane_anchors,
             source_seed_image=source_seed_image,

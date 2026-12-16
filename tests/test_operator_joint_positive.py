@@ -220,8 +220,19 @@ def test_joint_score_includes_foreground_schur_complement(solver):
         expected, ref = dense.evaluate_with_diagnostics(theta)
         result, diag = fit.evaluate_with_diagnostics(theta)
         assert diag.valid and diag.evidence_valid
+        # Compare the Schur normalization independently of the small objective
+        # gap between interior-point NNLS and the projected solution.
+        prior = precision(expected.source_grid, np.asarray(ref.regularization_scale).ravel(),
+                          "metric_energy", 1, "derivative", 3.7)
+
+        def objective(solution, info):
+            s, a = np.asarray(solution.source_pixels), np.asarray(solution.lens_amplitudes)
+            return info.chi2 + s @ prior @ s + EPSILON * (a @ a)
+
+        gap = objective(result, diag) - objective(expected, ref)
+        assert abs(gap) < (1e-7 if solver == "pcg" else 1e-5)
         np.testing.assert_allclose(
-            result.log_evidence, expected.log_evidence, rtol=0, atol=1e-7
+            result.log_evidence, expected.log_evidence - 0.5 * gap, rtol=0, atol=1e-7
         )
         np.testing.assert_allclose(
             [diag.scaled_prior_logdet, diag.scaled_curvature_logdet],

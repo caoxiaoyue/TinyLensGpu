@@ -27,7 +27,7 @@ def test_fits_entry_uses_observation_not_simulator_masks(pipeline, tmp_path, nam
     fits.writeto(tmp_path / f"{names[0]}.fits", image)
     fits.writeto(tmp_path / f"{names[1]}.fits", noise)
     fits.writeto(tmp_path / "psf.fits", np.array([[-1.0, 1.0, 2.0]]))
-    for name in ("truth.json", "arc_ideal.fits", "source_seed_mask.fits", "mask.fits"):
+    for name in ("truth.json", "arc_ideal.fits", "arc_mask.fits", "mask.fits"):
         (tmp_path / name).write_text("not an observation")
 
     contamination = np.zeros(image.shape, dtype=np.uint8)
@@ -78,7 +78,7 @@ def test_comparison_nested_limit_and_shared_objective(pipeline):
     noise = np.full_like(image, 0.2)
     psf = np.array([[0.0, 0.1, 0.0], [0.1, 0.6, 0.1], [0.0, 0.1, 0.0]])
     mask = radius > 0.9
-    seed_mask = mask | (radius < 0.35) | (radius > 0.85)
+    arc_mask = mask | (radius < 0.35) | (radius > 0.85)
     medians_d = dict(
         center_x_lens=0.0, center_y_lens=0.0,
         R_sersic_1=0.8, e1_lens_1=0.10, e2_lens_1=0.05,
@@ -96,7 +96,7 @@ def test_comparison_nested_limit_and_shared_objective(pipeline):
 
     def build(with_subhalo, noise_map=noise):
         return pipeline.build_comparison_likelihood(
-            image, noise_map, psf, mask, seed_mask, medians_d, summary, cfg, comparison,
+            image, noise_map, psf, mask, arc_mask, medians_d, summary, cfg, comparison,
             with_subhalo=with_subhalo,
         )
 

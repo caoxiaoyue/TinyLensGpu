@@ -46,8 +46,7 @@ def make_fit(adaptive, fixed=None, *, mix_config=None):
         0.2,
         PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[source]),
         mask=mask,
-        source_seed_mask=mask | mask[::-1],
-        source_support_mask=np.roll(mask, 1, 0),
+        arc_mask=mask | mask[::-1],
         nsub=2,
         adapt_image=image**2,
         **options,
@@ -74,6 +73,34 @@ def test_replay_fitted_source(adaptive):
     # Float32 CUDA reductions can differ by a few ulps on host round trips.
     np.testing.assert_allclose(repeated.source_pixels, result.source_pixels, atol=2e-6)
     np.testing.assert_allclose(repeated.log_evidence, result.log_evidence, rtol=2e-6)
+
+
+def test_legacy_masks_migrate_only_when_rendering_is_identical():
+    from TinyLensGpu.utils.provenance import artifact_fingerprint
+
+    fit = make_fit(False)
+    _, diagnostics = fit.evaluate_with_diagnostics(jnp.array([0.7]))
+    record = dict(diagnostics.source_record)
+    assert record.pop("version") == 2
+    record.pop("fingerprint")
+    observation = dict(record["observation"])
+    arc = observation.pop("arc_mask")
+
+    def replay(**changes):
+        legacy = {**record, "version": 1, "observation": {**observation, **changes}}
+        legacy["fingerprint"] = artifact_fingerprint(legacy)
+        return replay_source_fit(legacy, lens_mass=[Shear(0.1, 0.03)])[0]
+
+    restored = replay(source_seed_mask=arc, source_support_mask=arc)
+    np.testing.assert_array_equal(restored.sim_obj.arc_mask, arc)
+    # Delta PSF: no extra halo rays when the seed is the entire fit.
+    np.testing.assert_array_equal(replay().sim_obj.arc_mask, observation["mask"])
+    with pytest.raises(ValueError, match="masks differ"):
+        replay(source_seed_mask=arc, source_support_mask=observation["mask"])
+    with pytest.raises(ValueError, match="PSF rendering"):
+        replay(source_seed_mask=arc)
+    with pytest.raises(ValueError, match="PSF rendering"):
+        replay(psf_kernel=np.ones((3, 3)) / 9)
 
 
 def test_replay_pre_rename_mixcdf_preserves_snr_weights():

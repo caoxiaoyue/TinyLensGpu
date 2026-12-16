@@ -5,7 +5,7 @@ for manual reconstruction and cache migration.
 
 Both image inversion backends capture the fitted point in host diagnostics.
 The record includes the input observation and reference image, detector,
-seed and support masks, physical axes, MixCDF maps, numerical settings,
+fit and arc masks, physical axes, MixCDF maps, numerical settings,
 natural-log strength and its actual prior limits. Keep the record with the
 result. It can be large because it includes the native arrays.
 
@@ -72,3 +72,13 @@ current likelihood with the saved objective before reusing a posterior.
 Changing a strength prior, image, mask, PSF, integration factor or upstream
 model can require a refit. For a missing or mismatched objective, keep
 the historical output and run in a fresh directory without `--skip-done`.
+
+## Arc mask migration
+
+Source fit records v2 store `mask` and `arc_mask`. Replay verifies the original
+fingerprint before translating a v1 record. An omitted seed means the fit.
+An explicit support must match the effective seed exactly. With no support,
+the old model emitted on the entire PSF render footprint: replay is safe only
+if every such pixel is in the effective seed. A delta PSF with the whole fit
+as seed is one example. Otherwise refit rather than relabeling a checkpoint.
+Objective fingerprints have changed; cached sampler stages must be regenerated.

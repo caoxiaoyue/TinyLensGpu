@@ -57,8 +57,11 @@ def _scientific_control():
             potential_spacing=0.075,
             dtype="float64",
         )
+        # The analytic mock bypasses source interpolation, so impose the
+        # same pre-PSF emission region as the pixelized fit explicitly.
+        arc = renderer.sim_config.arc_active_subpixels.ravel()[renderer.psf_response.render_subpixels]
         image = renderer.image_forward(
-            brightness(*renderer.macro_mapping), full_image=True
+            jnp.where(arc, brightness(*renderer.macro_mapping), 0.0), full_image=True
         )
         image = image + jnp.asarray(
             np.random.default_rng(17).standard_normal((64, 64)) * 0.01

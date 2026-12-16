@@ -1,5 +1,9 @@
 # Support unstructured source pixelization in both inversion backends
 
+**Mask decision superseded by [ADR 0009](0009-unify-pixelized-source-arc-mask.md):**
+automatic placement and pre-PSF source emission now share the arc mask.
+Only arc subrays require source coverage.
+
 **Placement default superseded:** To make the same arc reference usable when
 switching between MixCDF and unstructured grids, both now default to
 `weighting="brightness"` and `power=1`. This replaces the uniform default

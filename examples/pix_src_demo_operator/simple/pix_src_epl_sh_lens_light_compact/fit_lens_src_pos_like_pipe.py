@@ -28,7 +28,7 @@ from TinyLensGpu.example_support import SamplingConfig, run_sampling, source_int
 ROOT = Path(__file__).resolve().parent
 
 
-def save_stage_a_mask_preview(image, lens_light, noise, seed_mask, data_mask, path):
+def save_stage_a_mask_preview(image, lens_light, noise, arc_mask, data_mask, path):
     from epl_lens_light_utils import DPIX
 
     residual = image - lens_light
@@ -38,7 +38,7 @@ def save_stage_a_mask_preview(image, lens_light, noise, seed_mask, data_mask, pa
     for ax, data, title, cmap, vmin, vmax in (
         (axes[0], lens_light, "Stage A lens light", "viridis", 0, None),
         (axes[1], np.where(data_mask, np.nan, residual / noise), "Residual / noise", "RdBu_r", -5, 5),
-        (axes[2], seed_mask, "Arc seed mask (white = excluded)", "gray", 0, 1),
+        (axes[2], arc_mask, "Arc mask (white = excluded)", "gray", 0, 1),
     ):
         im = ax.imshow(data, origin="lower", extent=extent, cmap=cmap, vmin=vmin, vmax=vmax)
         ax.set_title(title)
@@ -86,10 +86,10 @@ def main(
     fits.writeto(out / "stage_a_lens_light.fits", lens_light_a.astype(np.float32), overwrite=False)
     fits.writeto(out / "stage_a_lensed_source.fits", source_a.astype(np.float32), overwrite=False)
     residual = image - lens_light_a
-    seed_mask, (inner, outer) = annular_source_seed(residual, noise, data_mask)
-    save_seed(out / "stage_b_source_seed_mask.fits", seed_mask)
-    save_stage_a_mask_preview(image, lens_light_a, noise, seed_mask, data_mask, out / "stage_a_seed.png")
-    print(f"[Stage A] Residual arc seed: {inner:.3f}-{outer:.3f} arcsec, {(~seed_mask).sum()} pixels")
+    arc_mask, (inner, outer) = annular_source_seed(residual, noise, data_mask)
+    save_seed(out / "stage_b_arc_mask.fits", arc_mask)
+    save_stage_a_mask_preview(image, lens_light_a, noise, arc_mask, data_mask, out / "stage_a_seed.png")
+    print(f"[Stage A] Residual arc seed: {inner:.3f}-{outer:.3f} arcsec, {(~arc_mask).sum()} pixels")
     print(f"[Stage A] NNLS intensities: {amplitudes_a}")
     try:
         params_a = jnp.asarray([stage_a.median(name) for name in stage_a.param_names])
@@ -108,7 +108,7 @@ def main(
     rho = uniform_param("adaptive_reg_rho", 0.0, 20.0) if adaptive_reg else 0.0
     adapt_image = residual if source_grid == "mixture_cdf" or adaptive_reg else None
     model_b, source, pos_config = build_joint(
-        image, noise, psf, data_mask, seed_mask, positions, stage=stage_a,
+        image, noise, psf, data_mask, arc_mask, positions, stage=stage_a,
         adaptive_reg_rho=rho, adapt_image=adapt_image, source_grid_type=source_grid,
     )
     reg_metadata = {"regularization": regularization}

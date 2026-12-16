@@ -2,7 +2,7 @@
 Fit lens mass + pixelized source + lens light with Nautilus nested sampling.
 
 Joint model: SIE mass + MGE lens light (linear amplitudes) + pixelized source
-Dual masking: data_mask for likelihood, source_seed_mask for bounding box
+Dual masking: data_mask for likelihood, arc_mask for pre-PSF light and bounding box
 Set TINYLENS_SOURCE_INTERPOLATION=cubic_hermite to opt in to Hermite.
 """
 
@@ -97,8 +97,8 @@ image_data, noise_map, psf_kernel, mask = load_lens_data(
     mask_path="data/mask.fits",
 )
 
-# Load source seed mask
-source_seed_mask = np.asarray(fits.getdata("data/source_seed_mask.fits"), dtype=bool)
+# Load source arc mask
+arc_mask = np.asarray(fits.getdata("data/arc_mask.fits"), dtype=bool)
 
 # ------------------------------------------------------------------ #
 # Physical model
@@ -206,7 +206,7 @@ prob_model = PixelizedImageProbModelOperator(
     dpix=DPIX,
     phys_model=phys_model,
     mask=mask,
-    source_seed_mask=source_seed_mask,
+    arc_mask=arc_mask,
     nsub=4,
     source_bbox_padding=0.2,
     position_likelihood=position_likelihood,

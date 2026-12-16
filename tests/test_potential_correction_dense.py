@@ -341,6 +341,7 @@ def test_frozen_response_has_lens_equation_sign_and_quadratic_linearization_erro
 
         def convolve_and_select(values):
             native = np.asarray(values).reshape(5, 3, 5, 3).mean(axis=(1, 3))
+            native[mask] = 0
             return convolve2d(native, np.asarray(kernel), mode="same")[~mask]
 
         expected_response = convolve_and_select(-(0.7 + 0.4 * by) * ax - (-0.3 + 0.4 * bx) * ay)

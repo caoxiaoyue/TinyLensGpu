@@ -231,7 +231,7 @@ def test_source_light_interpolation_is_fixed_at_construction():
 
 
 @pytest.mark.parametrize("nsub", [1, 2])
-def test_dense_jitted_psf_override_can_expand_the_render_footprint(nsub):
+def test_dense_jitted_psf_override_preserves_the_arc_selection(nsub):
     from TinyLensGpu.ForwardSimulation import SimulatorConfig
     from TinyLensGpu.ForwardSimulation.LensImage.pixelized import PixelizedLensSimulator
     from TinyLensGpu.PhysicalModel import PhysicalModel, PixelizedSourceModel
@@ -255,9 +255,9 @@ def test_dense_jitted_psf_override_can_expand_the_render_footprint(nsub):
         image = dense.simulate(source, source_bbox=bbox, psf_kernel=psf)
 
     expected_gradient = (
-        np.array([[1.0, 0.0, 0.0]])
+        np.array([[0.0, 0.0, 0.0]])
         if nsub == 1
-        else np.array([[9.0 / 16.0, 3.0 / 32.0, 0.0]])
+        else np.array([[0.0, 3.0 / 32.0, 0.0]])
     )
     expected_value = float(np.sum(np.asarray(psf) * expected_gradient))
     np.testing.assert_allclose(value, expected_value, atol=2e-15)
@@ -278,8 +278,8 @@ def test_dense_reconstruction_matches_masked_subpixel_brightness(interpolation):
     dpix, noise, strength = 0.2, 0.04, 0.15
     mask = np.zeros((size, size), dtype=bool)
     mask[1, 3] = mask[5, 2] = True
-    seed_mask = np.ones_like(mask)
-    seed_mask[2:5, 2:5] = False
+    arc_mask = np.ones_like(mask)
+    arc_mask[2:5, 2:5] = False
     psf = np.array([[0, 0.04, 0], [0.09, 0.65, 0.12], [0.06, 0.04, 0]])
 
     with jax.experimental.enable_x64():
@@ -296,11 +296,12 @@ def test_dense_reconstruction_matches_masked_subpixel_brightness(interpolation):
         )
         source.log_lambda_reg.to_static()
         physical = PhysicalModel(lens_mass=[], source_light=[source], lens_light=[])
-        config = SimulatorConfig(dpix, size, psf, nsub, mask, seed_mask)
+        config = SimulatorConfig(dpix, size, psf, nsub, mask, arc_mask)
         basis = np.eye(n * n)
         direct = np.stack([
             source.light(config.xgrid_sub, config.ygrid_sub, values, bbox) for values in basis
         ])
+        direct[:, np.repeat(np.repeat(arc_mask, nsub, axis=0), nsub, axis=1)] = 0
         native = direct.reshape(n * n, size, nsub, size, nsub).mean(axis=(2, 4))
         expected_design = np.stack(
             [convolve2d(column, psf, mode="same")[~mask] for column in native], axis=1,
@@ -315,7 +316,7 @@ def test_dense_reconstruction_matches_masked_subpixel_brightness(interpolation):
         for fixed_bbox in (None, bbox):
             model = PixelizedImageProbModel(
                 image_data, np.full_like(image_data, noise), psf, dpix, physical,
-                mask=mask, source_seed_mask=seed_mask, nsub=nsub,
+                mask=mask, arc_mask=arc_mask, nsub=nsub,
                 source_bbox_padding=0.0, fixed_source_bbox=fixed_bbox,
                 solver_type="cholesky",
             )

@@ -63,8 +63,8 @@ def _reference_projection(image, mask, reference, psf, dpix, nsub, bbox, n, shif
                                    np.maximum(0, 1 - abs(gx - nodes)))
             else:
                 continue
-            mapping[iy, ix] += weights.ravel() / nsub**2
             if not mask[iy, ix]:
+                mapping[iy, ix] += weights.ravel() / nsub**2
                 projected[iy, ix] += (weights.ravel()**2 if hermite else weights.ravel()) / nsub**2
 
     coverage = projected.sum(axis=(0, 1))

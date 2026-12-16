@@ -1,7 +1,7 @@
 """Single-stage joint mock fit using luminosity-weighted adaptive source regularization.
 
 Idealized control paired with ``fit_lens_src_pos_like.py``: uses the same
-truth-derived image positions, ideal arc seed/support mask, and mass priors,
+truth-derived image positions, ideal arc mask, and mass priors,
 while sampling ``adaptive_reg_rho`` jointly with ``arc_ideal.fits`` as the
 reference ``adapt_image``.
 """
@@ -31,7 +31,7 @@ from epl_lens_light_utils import (
 def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800):
     data_dir = Path(data_dir)
     image, noise, psf, data_mask = read_data(data_dir)
-    seed_mask = np.asarray(fits.getdata(data_dir / "source_seed_mask.fits"), dtype=bool)
+    arc_mask = np.asarray(fits.getdata(data_dir / "arc_mask.fits"), dtype=bool)
     adapt_image = np.asarray(fits.getdata(data_dir / "arc_ideal.fits"), dtype=np.float32)
     with (data_dir / "truth.json").open() as stream:
         truth = json.load(stream)
@@ -40,7 +40,7 @@ def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800):
 
     rho = uniform_param("adaptive_reg_rho", 0.0, 20.0)
     model, source, pos_config = build_joint(
-        image, noise, psf, data_mask, seed_mask, positions,
+        image, noise, psf, data_mask, arc_mask, positions,
         truth=truth, adaptive_reg_rho=rho, adapt_image=adapt_image,
     )
     out = new_output_dir("output_single_adpt_reg")

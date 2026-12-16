@@ -17,8 +17,8 @@ The source grid defaults to 40 x 40 and bilinear interpolation; set
 
 The circular data mask includes the lens galaxy center and defines all image
 pixels participating in the joint lens-light + source fit. A separate annular
-source-seed mask infers the dynamic source-plane bounding box (from subpixel
-rays with zero extra padding) and is also passed as `source_support_mask` to
+source-arc mask infers the dynamic source-plane bounding box (from subpixel
+rays with zero extra padding) and is also passed as `arc_mask` to
 explicitly zero pre-PSF source mapping outside the arc annulus.
 
 The single-stage fit is an idealized control: its seed uses the noiseless

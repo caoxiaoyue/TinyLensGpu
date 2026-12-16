@@ -535,7 +535,7 @@ def _adaptive_source(n=5, *, rho=1.0,
 
 
 def _dense_prob(n=5, *, rho=1.0,
-                image_data=None, noise_map=None, source_seed_mask=None,
+                image_data=None, noise_map=None, arc_mask=None,
                 reg_type="first-order"):
     source = _adaptive_source(
         n, rho=rho, reg_type=reg_type,
@@ -547,12 +547,12 @@ def _dense_prob(n=5, *, rho=1.0,
     noise = noise_map if noise_map is not None else jnp.ones((10, 10)) * 0.1
     return PixelizedImageProbModel(
         image_data=data, noise_map=noise, psf_kernel=_delta_psf(),
-        dpix=0.08, phys_model=phys, source_seed_mask=source_seed_mask,
+        dpix=0.08, phys_model=phys, arc_mask=arc_mask,
     )
 
 
 def _operator_prob(n=5, *, rho=1.0,
-                   image_data=None, noise_map=None, source_seed_mask=None,
+                   image_data=None, noise_map=None, arc_mask=None,
                    reg_type="first-order", fixed_source_bbox=None,
                    adapt_image=None):
     source = _adaptive_source(
@@ -565,7 +565,7 @@ def _operator_prob(n=5, *, rho=1.0,
     noise = noise_map if noise_map is not None else jnp.ones((10, 10)) * 0.1
     return PixelizedImageProbModelOperator(
         image_data=data, noise_map=noise, psf_kernel=_delta_psf(),
-        dpix=0.08, phys_model=phys, source_seed_mask=source_seed_mask,
+        dpix=0.08, phys_model=phys, arc_mask=arc_mask,
         fixed_source_bbox=fixed_source_bbox,
         adapt_image=adapt_image,
     )

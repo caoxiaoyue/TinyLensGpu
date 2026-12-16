@@ -55,8 +55,9 @@ Equal image-plane weights still follow the distribution of back-projected rays.
 They do not imply uniform source spacing. Luminosity-weighted regularization
 requires `adapt_image` regardless of placement mode.
 
-Use `mask` for the post-PSF fit, `source_seed_mask` for grid construction
-and `source_support_mask` for pre-PSF emission. True excludes a pixel.
+Use `mask` for the post-PSF fit and `arc_mask` for both grid construction
+and pre-PSF source emission. True excludes a pixel. The arc defaults to the
+fit and may be narrower. Placement weights do not alter this selection.
 A truncated support can suppress real light that spreads into fitted pixels.
 
 The static `mixture_cdf_config` accepts `MixtureCDFConfig` from

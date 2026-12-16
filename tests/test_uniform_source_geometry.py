@@ -19,16 +19,15 @@ from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceM
 def _masks():
     detector = np.zeros((7, 7), bool)
     detector[0] = True
-    seed = np.ones_like(detector)
-    seed[2:5, 2:5] = False
-    support = np.zeros_like(detector)
-    support[3, 3] = True
-    return dict(mask=detector, source_seed_mask=seed, source_support_mask=support)
+    arc = np.ones_like(detector)
+    arc[2:5, 2:5] = False
+    arc[3, 3] = True
+    return dict(mask=detector, arc_mask=arc)
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
-def test_implicit_mapping_uses_seed_extent_before_support_and_detector_selection(
+def test_implicit_mapping_uses_arc_extent_and_excludes_the_central_hole(
     interpolation,
 ):
     source = PixelizedSourceModel(n=3, log_lambda_reg=0.0, interpolation=interpolation)

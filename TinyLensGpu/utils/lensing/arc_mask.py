@@ -1029,8 +1029,7 @@ def build_lensed_arc_mask(
 
     The returned boolean mask follows TinyLensGpu conventions where ``True``
     marks **excluded** pixels and ``False`` marks **kept** pixels, strictly
-    guaranteeing ``(~mask) <= (~fit_mask)``. It is designed to be passed as both
-    ``source_seed_mask`` and ``source_support_mask`` in
+    guaranteeing ``(~mask) <= (~fit_mask)``. Pass it as ``arc_mask`` in
     :class:`TinyLensGpu.ObservationModel.LensImage.PixelizedImageProbModelOperator`.
 
     Parameters

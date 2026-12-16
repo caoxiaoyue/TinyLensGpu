@@ -1,4 +1,4 @@
-"""Tests for pre-PSF source_support_mask, subpixel seed tracing, and zero default bbox padding."""
+"""Tests for pre-PSF arc_mask, subpixel seed tracing, and zero default bbox padding."""
 
 from __future__ import annotations
 
@@ -30,9 +30,9 @@ def _make_masks(npix: int = 24, dpix: float = 0.1):
     xg, yg = make_grid_2d(npix, dpix, 1)
     r = np.hypot(np.asarray(xg), np.asarray(yg))
     data_mask = r > 1.05
-    seed_mask = data_mask | (r < 0.35) | (r > 0.80)
-    disk_support_mask = data_mask | (r > 0.80)
-    return data_mask, seed_mask, disk_support_mask
+    arc_mask = data_mask | (r < 0.35) | (r > 0.80)
+    disk_mask = data_mask | (r > 0.80)
+    return data_mask, arc_mask, disk_mask
 
 
 def _make_phys(gamma: float = 2.1, source_n: int = 12, interpolation: str = "bilinear", with_lens_light: bool = False):
@@ -55,38 +55,41 @@ def _make_phys(gamma: float = 2.1, source_n: int = 12, interpolation: str = "bil
 
 
 @pytest.mark.unit
-def test_simulator_config_defaults_and_support_mask_validation():
-    data_mask, seed_mask, _ = _make_masks(16, 0.1)
-    cfg = SimulatorConfig(dpix=0.1, npix=16, mask=data_mask, source_seed_mask=seed_mask)
+def test_simulator_config_defaults_and_arc_mask_validation():
+    data_mask, arc_mask, _ = _make_masks(16, 0.1)
+    cfg = SimulatorConfig(dpix=0.1, npix=16, mask=data_mask)
     assert cfg.source_bbox_padding == 0.0
-    assert cfg.source_support_mask is None
+    np.testing.assert_array_equal(cfg.arc_mask, data_mask)
+    cfg_arc = SimulatorConfig(0.1, 16, mask=data_mask, arc_mask=arc_mask)
+    np.testing.assert_array_equal(cfg_arc.arc_mask, arc_mask)
+    with pytest.raises(ValueError, match="subset"):
+        SimulatorConfig(0.1, 16, mask=data_mask, arc_mask=np.zeros_like(data_mask))
+    with pytest.raises(ValueError, match="arc_mask"):
+        SimulatorConfig(0.1, 16, mask=data_mask, arc_mask=np.ones_like(data_mask))
+    for old in ("source_seed_mask", "source_support_mask"):
+        with pytest.raises(TypeError):
+            SimulatorConfig(0.1, 16, **{old: arc_mask})
 
-    cfg_sup = SimulatorConfig(
-        dpix=0.1, npix=16, mask=data_mask, source_seed_mask=seed_mask,
-        source_support_mask=seed_mask,
-    )
-    np.testing.assert_array_equal(np.asarray(cfg_sup.source_support_mask), seed_mask)
-
-    with pytest.raises(ValueError, match="source_support_mask shape"):
+    with pytest.raises(ValueError, match="arc_mask shape"):
         SimulatorConfig(
-            dpix=0.1, npix=16, mask=data_mask, source_support_mask=np.zeros((10, 10), dtype=bool)
+            dpix=0.1, npix=16, mask=data_mask, arc_mask=np.zeros((10, 10), dtype=bool)
         )
 
 
 @pytest.mark.unit
 def test_subpixel_seed_tracing_covers_all_seed_subpixels_with_zero_padding():
     """With nsub > 1 and default padding=0.0, every seed subpixel stays in bounds (even in f32)."""
-    data_mask, seed_mask, _ = _make_masks(24, 0.1)
+    data_mask, arc_mask, _ = _make_masks(24, 0.1)
     psf = _gaussian_psf(5, 0.8)
     phys = _make_phys(gamma=2.3, source_n=16)
     cfg = SimulatorConfig(
         dpix=0.1, npix=24, psf_kernel=psf, nsub=4,
-        mask=data_mask, source_seed_mask=seed_mask,
+        mask=data_mask, arc_mask=arc_mask,
     )
     dense = PixelizedLensSimulator(phys, cfg)
     op = PixelizedLensOperator(phys, cfg)
 
-    expected_seed_count = int((~seed_mask).sum()) * 16
+    expected_seed_count = int((~arc_mask).sum()) * 16
     assert dense.image_x_seed.size == expected_seed_count
     assert op.image_x_seed.size == expected_seed_count
     np.testing.assert_allclose(np.asarray(dense.image_x_seed), np.asarray(op.image_x_seed))
@@ -112,7 +115,7 @@ def test_subpixel_seed_tracing_covers_all_seed_subpixels_with_zero_padding():
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "nsub,interpolation,use_disk_support",
+    "nsub,interpolation,use_disk",
     [
         pytest.param(1, "bilinear", False, id="nsub1-bilinear-seed"),
         pytest.param(1, "cubic_hermite", True, id="nsub1-hermite-disk"),
@@ -124,16 +127,15 @@ def test_subpixel_seed_tracing_covers_all_seed_subpixels_with_zero_padding():
         pytest.param(3, "cubic_hermite", True, id="nsub3-hermite-disk", marks=pytest.mark.slow),
     ],
 )
-def test_dense_and_operator_parity_with_source_support_mask(nsub, interpolation, use_disk_support):
-    """Dense and operator forward, adjoint, and MAP reconstructions match with source_support_mask."""
-    data_mask, seed_mask, disk_support_mask = _make_masks(20, 0.1)
-    support_mask = disk_support_mask if use_disk_support else seed_mask
+def test_dense_and_operator_parity_with_arc_mask(nsub, interpolation, use_disk):
+    """Dense and operator forward, adjoint, and MAP reconstructions match with arc_mask."""
+    data_mask, arc_mask, disk_mask = _make_masks(20, 0.1)
+    selected = disk_mask if use_disk else arc_mask
     psf = _gaussian_psf(5, 0.8)
     phys = _make_phys(gamma=2.2, source_n=10, interpolation=interpolation)
     cfg = SimulatorConfig(
         dpix=0.1, npix=20, psf_kernel=psf, nsub=nsub,
-        mask=data_mask, source_seed_mask=seed_mask,
-        source_support_mask=support_mask,
+        mask=data_mask, arc_mask=selected,
     )
     dense = PixelizedLensSimulator(phys, cfg)
     op = PixelizedLensOperator(phys, cfg)
@@ -162,14 +164,14 @@ def test_dense_and_operator_parity_with_source_support_mask(nsub, interpolation,
 
 
 @pytest.mark.unit
-def test_source_support_mask_is_pre_psf_and_keeps_zero_rows_constant_across_gamma():
+def test_arc_mask_is_pre_psf_and_keeps_zero_rows_constant_across_gamma():
     """Pre-PSF masking blurs cleanly across support boundary and locks L zero rows across gamma."""
     npix = 26
     dpix = 0.1
     xg, yg = make_grid_2d(npix, dpix, 1)
     r = np.hypot(np.asarray(xg), np.asarray(yg))
     data_mask = r > 1.25
-    seed_mask = data_mask | (r < 0.35) | (r > 0.70)
+    arc_mask = data_mask | (r < 0.35) | (r > 0.70)
     # Compact 3x3 PSF with strict zero outside radius 1 pixel
     psf = np.array([[0.05, 0.1, 0.05], [0.1, 0.4, 0.1], [0.05, 0.1, 0.05]], dtype=np.float32)
 
@@ -178,22 +180,21 @@ def test_source_support_mask_is_pre_psf_and_keeps_zero_rows_constant_across_gamm
         phys = _make_phys(gamma=gamma, source_n=12)
         cfg = SimulatorConfig(
             dpix=dpix, npix=npix, psf_kernel=psf, nsub=2,
-            mask=data_mask, source_seed_mask=seed_mask,
-            source_support_mask=seed_mask,
+            mask=data_mask, arc_mask=arc_mask,
         )
         sim = PixelizedLensSimulator(phys, cfg)
         bbox = sim.infer_source_bbox(*sim.ray_trace_seed())
 
-        # Pre-PSF mapping matrix L must have exact zeros outside ~seed_mask and constant nonzero rows
+        # Pre-PSF mapping matrix L must have exact zeros outside ~arc_mask and constant nonzero rows
         L = np.asarray(sim.build_mapping_matrix(source_bbox=bbox, use_subgrid=False))
-        seed_in_fit = (~seed_mask)[~data_mask]
+        seed_in_fit = (~arc_mask)[~data_mask]
         assert np.all(L[~seed_in_fit] == 0.0)
         assert np.all(np.sum(L[seed_in_fit], axis=1) > 0.999)
         nonzero_pre_psf_counts.append(int(np.sum(np.max(np.abs(L), axis=1) > 0.0)))
 
         # Post-PSF design matrix F = P L:
-        #   - Pixels far beyond 1 PSF tap of ~seed_mask (r > 0.95) are strictly zero
-        #   - Pixels adjacent to ~seed_mask (within 1 pixel) still get smooth PSF spill
+        #   - Pixels far beyond 1 PSF tap of ~arc_mask (r > 0.95) are strictly zero
+        #   - Pixels adjacent to ~arc_mask (within 1 pixel) still get smooth PSF spill
         F, _ = sim.design_matrix(source_bbox=bbox)
         F_np = np.asarray(F)
         r_fit = r[~data_mask]
@@ -203,7 +204,7 @@ def test_source_support_mask_is_pre_psf_and_keeps_zero_rows_constant_across_gamm
         assert np.any(np.sum(F_np[near_out], axis=1) > 0.0), "PSF should smoothly blur across support boundary"
 
     assert len(set(nonzero_pre_psf_counts)) == 1
-    assert nonzero_pre_psf_counts[0] == int((~seed_mask).sum())
+    assert nonzero_pre_psf_counts[0] == int((~arc_mask).sum())
 
 
 @pytest.mark.unit
@@ -218,9 +219,9 @@ def test_source_support_mask_is_pre_psf_and_keeps_zero_rows_constant_across_gamm
         pytest.param(False, "block", id="source-block", marks=pytest.mark.slow),
     ],
 )
-def test_prob_models_accept_source_support_mask_and_agree(with_lens_light, evidence_logdet):
-    """Dense and Operator prob models produce matching reconstructions with source_support_mask."""
-    data_mask, seed_mask, _ = _make_masks(20, 0.1)
+def test_prob_models_accept_arc_mask_and_agree(with_lens_light, evidence_logdet):
+    """Dense and Operator prob models produce matching reconstructions with arc_mask."""
+    data_mask, arc_mask, _ = _make_masks(20, 0.1)
     psf = _gaussian_psf(5, 0.8)
     xg, yg = make_grid_2d(20, 0.1, 1)
     # Synthetic image with bright ring + optional center light
@@ -233,7 +234,7 @@ def test_prob_models_accept_source_support_mask_and_agree(with_lens_light, evide
     dense_model = PixelizedImageProbModel(
         image_data=image, noise_map=noise, psf_kernel=psf, dpix=0.1, nsub=2,
         phys_model=_make_phys(gamma=2.2, source_n=10, with_lens_light=with_lens_light),
-        mask=data_mask, source_seed_mask=seed_mask, source_support_mask=seed_mask,
+        mask=data_mask, arc_mask=arc_mask,
         solver_type="cholesky",
     )
     slq_kw = (
@@ -244,7 +245,7 @@ def test_prob_models_accept_source_support_mask_and_agree(with_lens_light, evide
     op_model = PixelizedImageProbModelOperator(
         image_data=image, noise_map=noise, psf_kernel=psf, dpix=0.1, nsub=2,
         phys_model=_make_phys(gamma=2.2, source_n=10, with_lens_light=with_lens_light),
-        mask=data_mask, source_seed_mask=seed_mask, source_support_mask=seed_mask,
+        mask=data_mask, arc_mask=arc_mask,
         solver_type="pcg", evidence_logdet=evidence_logdet, **slq_kw,
     )
 
@@ -359,6 +360,33 @@ def test_legacy_m1_producer_recovery_rejects_stale_native_seed_bbox():
     assert matching_pixelized_checkpoint(matching_ckpt, objective, "m1", producer=True) is matching_ckpt
     assert recover_pixelized_producer(current, matching_ckpt, "s1", medians, names) is matching_pkg
 
+    # Old producer metadata hashed the two masks separately. Its original
+    # fingerprint must be checked before converting to a single selection.
+    from copy import deepcopy
+
+    from TinyLensGpu.utils.provenance import array_fingerprint, artifact_fingerprint
+
+    legacy = deepcopy(matching_pkg)
+    provenance = legacy["reference_provenance"]
+    observation = provenance["observation"]
+    fingerprint = observation.pop("arc_mask")
+    observation.update(source_seed_mask=fingerprint, source_support_mask=fingerprint)
+    record = provenance["source_record"]
+    record["version"] = 1
+    raw = record["observation"]
+    arc = raw.pop("arc_mask")
+    raw.update(source_seed_mask=arc, source_support_mask=arc)
+    record.pop("fingerprint")
+    record["fingerprint"] = artifact_fingerprint(record)
+    provenance["producer_source"]["geometry"] = artifact_fingerprint(
+        (None, None, 0.0, 0.0, dpix, 4, arc, arc, mask, noise, None)
+    )
+    checkpoint = {"extra": {"s1": legacy}}
+    assert recover_pixelized_producer(current, checkpoint, "s1", medians, names) is legacy
+    observation["source_support_mask"] = array_fingerprint(~arc)
+    with pytest.raises(ValueError, match="mask provenance"):
+        recover_pixelized_producer(current, checkpoint, "s1", medians, names)
+
     # 2. Legacy nsub>1 dynamic checkpoint missing producer_source_seed_sampling is rejected
     #    even when the median point's source_bbox happens to coincide.
     legacy_missing_rule_prov = dict(matching_pkg["reference_provenance"])
@@ -410,15 +438,15 @@ def test_legacy_m1_producer_recovery_rejects_stale_native_seed_bbox():
 
 
 @pytest.mark.unit
-def test_checkpoint_provenance_tracks_support_mask_and_seed_sampling():
-    """Checkpoint provenance fingerprints change when toggling source_support_mask or subpixel seed."""
+def test_checkpoint_provenance_tracks_arc_mask_and_seed_sampling():
+    """Checkpoint provenance fingerprints change when toggling arc_mask or subpixel seed."""
     from TinyLensGpu.example_support.adaptation import (
         artifact_fingerprint,
         pixelized_objective_provenance,
         pixelized_observation_provenance,
     )
 
-    data_mask, seed_mask, _ = _make_masks(16, 0.1)
+    data_mask, arc_mask, _ = _make_masks(16, 0.1)
     psf = _gaussian_psf(3, 0.8)
     image = np.zeros((16, 16), dtype=np.float32)
     noise = np.full_like(image, 0.05)
@@ -431,17 +459,17 @@ def test_checkpoint_provenance_tracks_support_mask_and_seed_sampling():
     m_plain = PixelizedImageProbModelOperator(
         image_data=image, noise_map=noise, psf_kernel=psf, dpix=0.1, nsub=2,
         phys_model=_dyn_phys(),
-        mask=data_mask, source_seed_mask=seed_mask,
+        mask=data_mask,
     )
     m_support = PixelizedImageProbModelOperator(
         image_data=image, noise_map=noise, psf_kernel=psf, dpix=0.1, nsub=2,
         phys_model=_dyn_phys(),
-        mask=data_mask, source_seed_mask=seed_mask, source_support_mask=seed_mask,
+        mask=data_mask, arc_mask=arc_mask,
     )
     obs_plain = pixelized_observation_provenance(m_plain)
     obs_support = pixelized_observation_provenance(m_support)
-    assert obs_plain["source_support_mask"] is None
-    assert obs_support["source_support_mask"] is not None
+    assert obs_plain["arc_mask"] == obs_plain["mask"]
+    assert obs_support["arc_mask"] != obs_support["mask"]
     assert artifact_fingerprint(obs_plain) != artifact_fingerprint(obs_support)
 
     obj_plain = pixelized_objective_provenance(m_plain)
@@ -452,6 +480,6 @@ def test_checkpoint_provenance_tracks_support_mask_and_seed_sampling():
     m_native = PixelizedImageProbModelOperator(
         image_data=image, noise_map=noise, psf_kernel=psf, dpix=0.1, nsub=1,
         phys_model=_dyn_phys(),
-        mask=data_mask, source_seed_mask=seed_mask,
+        mask=data_mask, arc_mask=arc_mask,
     )
     assert pixelized_objective_provenance(m_native)["grid"]["source_seed_sampling"] == "native"

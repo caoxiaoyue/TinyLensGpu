@@ -16,6 +16,8 @@ class SourceGridBuilder:
     """Reuse a reference map or prepare seeds to trace at the current mass."""
 
     def __init__(self, source, sim_config):
+        if sim_config.flat_indices_native.size == 0:
+            raise ValueError("The fit and arc_mask must retain at least one pixel.")
         self.regularization_type = source.regularization_type
         self.anchors = None
         self.fixed = None
@@ -45,8 +47,6 @@ class SourceGridBuilder:
             if grid is None:
                 if sim_config.source_bbox_padding or sim_config.source_bbox_outlier_frac:
                     raise ValueError("Bounding box options cannot change automatic anchors")
-                if sim_config.source_seed_mask.shape != sim_config.mask.shape:
-                    raise ValueError("source_seed_mask shape must match mask")
                 anchors = automatic_anchors(
                     sim_config, source.n_nodes, self.config,
                 )
@@ -94,7 +94,7 @@ class SourceGridBuilder:
             self.weights = self.config.seed_weights(
                 sim_config.adapt_image,
                 sim_config.noise_map,
-                sim_config.source_seed_mask,
+                sim_config.arc_mask,
                 sim_config.nsub,
             )
 

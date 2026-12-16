@@ -149,5 +149,6 @@ def test_dense_forward_preserves_native_fitted_mapping(
         expected = np.zeros((7, 7))
         if provide_source:
             ideal = np.einsum("kij,k->ij", native, np.asarray(values))
+            ideal[mask] = 0
             expected[~mask] = convolve2d(ideal, kernel, mode="same")[~mask]
         np.testing.assert_allclose(result.model_image, expected, rtol=1e-13, atol=1e-14)

@@ -41,7 +41,7 @@ class MixtureCDFConfig:
         """Split native image-plane weights equally among selected subpixel rays."""
         active = ~np.asarray(mask, dtype=bool)
         if not active.any():
-            raise ValueError("source_seed_mask must include at least one seed pixel")
+            raise ValueError("arc_mask must include at least one seed pixel")
         native = np.zeros(active.shape)
         native[active] = native_seed_weights(self, ~active, reference, noise) / nsub**2
         expanded = np.repeat(np.repeat(native, nsub, axis=0), nsub, axis=1)

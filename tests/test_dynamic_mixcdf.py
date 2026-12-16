@@ -91,10 +91,9 @@ def _model(reference, interpolation="bilinear", backend=None, *,
     phys = PhysicalModel(lens_mass=[Shear(gamma, 0.03)], source_light=[source])
     detector = np.zeros((7, 7), bool)
     detector[0] = True
-    seed = np.ones_like(detector)
-    seed[1:6, 1:6] = False
-    support = np.zeros_like(detector)
-    support[3, 4] = True
+    arc = np.ones_like(detector)
+    arc[1:6, 1:6] = False
+    arc[3, 4] = True
     return (backend or PixelizedImageProbModel)(
         image_data=np.arange(49.0).reshape(7, 7) / 10,
         noise_map=np.ones((7, 7)),
@@ -104,8 +103,7 @@ def _model(reference, interpolation="bilinear", backend=None, *,
         phys_model=phys,
         adapt_image=reference,
         mask=detector,
-        source_seed_mask=seed,
-        source_support_mask=support,
+        arc_mask=arc,
         source_bbox_padding=0.08,
         **kwargs,
     )
@@ -137,8 +135,9 @@ def test_dynamic_grid_requires_reference_and_rejects_fixed_box():
 def test_dynamic_reconstruction_and_grid_differentiate_at_fixed_shape(interpolation):
     with jax.experimental.enable_x64():
         reference = np.zeros((7, 7))
-        reference[3, 4] = 10.0  # Excluded from rendering, included in placement.
-        reference[3, 0] = 1e4  # Outside the seed mask.
+        reference[2, 4] = 10.0  # Active for placement and rendering.
+        reference[3, 4] = 1e4  # Excluded from both.
+        reference[3, 0] = 1e4  # Outside the arc mask.
         model = _model(reference, interpolation, solver_type="cholesky")
 
         def predict(g):
@@ -212,7 +211,7 @@ def test_one_offset_seed_still_gives_distinct_float32_nodes():
             SimulatorConfig(
                 dpix=1.0,
                 npix=5,
-                source_seed_mask=seed,
+                arc_mask=seed,
                 adapt_image=np.full((5, 5), 5.0),
                 noise_map=np.ones((5, 5)),
             ),
@@ -242,7 +241,7 @@ def test_mixcdf_keeps_six_field_inversion_and_four_bound_unpacking():
 
 @pytest.mark.unit
 def test_empty_seed_region_has_no_extent():
-    with pytest.raises(ValueError, match="source_seed_mask"):
+    with pytest.raises(ValueError, match="arc_mask"):
         MixtureCDFConfig().seed_weights(
             np.ones((2, 2)), np.ones((2, 2)), np.ones((2, 2), bool)
         )

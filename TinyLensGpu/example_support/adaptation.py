@@ -24,12 +24,7 @@ def pixelized_observation_provenance(likelihood):
         "psf_kernel": array_fingerprint(config.psf_kernel),
         "psf_response": PIXELIZED_PSF_CONVENTION,
         "mask": array_fingerprint(config.mask),
-        "source_seed_mask": array_fingerprint(config.source_seed_mask),
-        "source_support_mask": (
-            None
-            if getattr(config, "source_support_mask", None) is None
-            else array_fingerprint(config.source_support_mask)
-        ),
+        "arc_mask": array_fingerprint(config.arc_mask),
         "image_shape": list(likelihood.image_data.shape),
         "dpix": float(config.dpix),
         "nsub": int(config.nsub),
@@ -213,22 +208,27 @@ def adapt_image_kwargs(
     return {"adapt_image": arc, "fixed_source_bbox": tuple(bbox)}
 
 
-def require_reference_observation(likelihood, package, *, check_seed_mask=False):
-    """Check the observation and sampling used to render the reference.
-
-    Matching the seed mask is needed when replaying an inferred producer
-    grid. Adaptive consumers can reuse the reference image with their own box.
-    """
+def require_reference_observation(likelihood, package):
+    """Require the same fitted pixels and pre-PSF arc for replay and adaptation."""
     observed = pixelized_observation_provenance(likelihood)
     recorded = package["reference_provenance"]["observation"]
     if observed["psf_response"] != recorded.get("psf_response"):
         raise ValueError(
             "Source reference uses a different PSF rendering convention. Refit the producer stage."
         )
-    if any(
-        value != recorded.get(key) for key, value in observed.items()
-        if check_seed_mask or key != "source_seed_mask"
-    ):
+    original = package["reference_provenance"]["source_record"]
+    if original["version"] == 1:
+        from TinyLensGpu.ObservationModel.LensImage.source_record import validate_source_record
+
+        if "arc_mask" in recorded:
+            raise ValueError("Conflicting legacy arc_mask provenance.")
+        arc = array_fingerprint(validate_source_record(original)["arc_mask"])
+        for key in ("source_seed_mask", "source_support_mask"):
+            value = original["observation"].get(key)
+            if recorded.get(key) != (None if value is None else array_fingerprint(value)):
+                raise ValueError("Inconsistent legacy source mask provenance.")
+        recorded = {**recorded, "arc_mask": arc}
+    if any(value != recorded.get(key) for key, value in observed.items()):
         raise ValueError("Source reference does not match the observation, mask, PSF, or subpixel sampling.")
 
 
@@ -335,7 +335,7 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         }
 
     record = {
-        "version": 2,
+        "version": 3,
         "source": source.source_settings,
         "update": "fixed" if fixed_bbox is not None else "dynamic",
         "fixed_source_grid": config.fixed_source_grid,
@@ -396,7 +396,7 @@ def recover_source_reference(likelihood, package, medians, param_names, *, histo
     if "reference_provenance" not in package and historical_provenance is not None:
         package = {**package, "reference_provenance": historical_provenance}
     record = _validate_reference(package, n, interpolation)
-    require_reference_observation(likelihood, package, check_seed_mask=True)
+    require_reference_observation(likelihood, package)
     theta = jnp.asarray([medians[name] for name in param_names])
     if record["parent_point"] != _parent_point(likelihood, theta, param_names):
         raise ValueError("Source reference does not match the fitted producer point.")
@@ -409,9 +409,9 @@ def recover_source_reference(likelihood, package, medians, param_names, *, histo
                 "Source reference uses a different seed sampling rule. Refit the producer stage."
             )
 
-    from TinyLensGpu.ObservationModel.LensImage.source_record import source_stage_metadata
+    from TinyLensGpu.ObservationModel.LensImage.source_record import matches_source_stage
 
-    if record.get("producer_source") != source_stage_metadata(likelihood):
+    if not matches_source_stage(likelihood, record):
         raise ValueError("Source reference has different source model settings.")
 
     if package.get("adapt_image") is not None:

@@ -24,11 +24,11 @@ def imaging():
         size, dpix = 13, 0.1
         mask = np.zeros((size, size), dtype=bool)
         mask[2, 3] = mask[10, 9] = True
-        seed_mask = np.ones_like(mask)
-        seed_mask[3:10, 3:10] = False
+        arc_mask = np.ones_like(mask)
+        arc_mask[3:10, 3:10] = False
         psf = np.array([[0, 0.04, 0], [0.09, 0.65, 0.12], [0.06, 0.04, 0]])
         config = SimulatorConfig(
-            dpix, size, psf, nsub=2, mask=mask, source_seed_mask=seed_mask,
+            dpix, size, psf, nsub=2, mask=mask, arc_mask=arc_mask,
             source_bbox_padding=0.0,
         )
         # Fixed-bbox APIs preserve explicitly typed float64 bounds matching subpixel seed extent.
@@ -52,8 +52,8 @@ def test_operator_forward_and_adjoint_match_dense(imaging, interpolation):
     image = operator.forward_model(source, *bbox, op_data=op_data)
     np.testing.assert_allclose(image, design @ source, rtol=1e-12, atol=1e-12)
     if interpolation == "cubic_hermite":
-        # All fitted nodes are positive, but the exterior lobe is signed.
-        assert jnp.min(image) < -0.02
+        # The arc clips the signed exterior lobe before PSF convolution.
+        np.testing.assert_allclose(image.reshape(-1)[:13], 0, atol=1e-14)
 
     probe = jnp.sin(jnp.arange(image.size))
     adjoint = operator.build_rhs(probe, jnp.ones_like(probe), *bbox, op_data=op_data)
@@ -77,6 +77,7 @@ def test_hermite_preconditioner_data_blocks_match_native_curvature(imaging):
         np.asarray(source_model.light(config.xgrid, config.ygrid, column, bbox)).ravel()
         for column in np.eye(4**2)
     ], axis=1)
+    native[np.asarray(config.arc_mask).ravel()] = 0
     curvature = native.T @ (effective_weights[:, None] * native)
     blocks, pixels = operator.build_data_blocks(noise[~mask], *bbox, block_size=2)
     for block, indices in zip(blocks, pixels):
@@ -132,7 +133,7 @@ def test_hermite_operator_inversion_matches_dense(imaging, solvers, joint):
     noise = np.linspace(0.03, 0.07, image.size).reshape(image.shape)
     weight = noise[active] ** -2
     options = dict(
-        mask=config.mask, source_seed_mask=config.source_seed_mask,
+        mask=config.mask, arc_mask=config.arc_mask,
         nsub=config.nsub, source_bbox_padding=0.0,
         lens_light_regularization=lens_strength,
     )
@@ -151,6 +152,18 @@ def test_hermite_operator_inversion_matches_dense(imaging, solvers, joint):
         residual = design @ values - data
         return 0.5 * (weight @ residual**2 + prior @ values**2)
 
+    # Dense NNLS approaches active bounds from the interior. Use an
+    # independent active-set solution for tight projected-solver checks.
+    reference = coefficients(dense)
+    if dense_solver == "nnls":
+        from scipy.optimize import nnls
+
+        reference, _ = nnls(
+            np.vstack([design * np.sqrt(weight[:, None]), np.diag(np.sqrt(prior))]),
+            np.r_[data * np.sqrt(weight), np.zeros_like(prior)],
+        )
+        np.testing.assert_allclose(coefficients(dense), reference, atol=1e-5, rtol=0)
+
     evidence = []
     for fixed_bbox in (None, bbox):
         operator = PixelizedImageProbModelOperator(
@@ -158,18 +171,20 @@ def test_hermite_operator_inversion_matches_dense(imaging, solvers, joint):
             fixed_source_bbox=fixed_bbox,
             block_size=2,
             solver_type=operator_solver,
-            pnpg_rtol=1e-9,
+            pnpg_rtol=1e-12,
+            pnpg_comp_rel_tol=1e-12,
+            pnpg_max_iter=3000,
             **options,
         )
         operator.pcg_rtol = 1e-11
         result = operator.evaluate()
         assert result.solver_info.converged and not result.solver_info.failed
         np.testing.assert_array_equal(result.source_bbox, bbox)
-        np.testing.assert_allclose(result.model_image, dense.model_image, rtol=0, atol=2e-8)
+        np.testing.assert_allclose(result.model_image[active], design @ reference, rtol=0, atol=2e-8)
         values = coefficients(result)
-        np.testing.assert_allclose(values, coefficients(dense), rtol=0, atol=2e-8)
+        np.testing.assert_allclose(values, reference, rtol=0, atol=2e-8)
         np.testing.assert_allclose(
-            objective(values), objective(coefficients(dense)), rtol=5e-9, atol=1e-10
+            objective(values), objective(reference), rtol=5e-9, atol=1e-10
         )
         evidence.append(float(result.log_evidence))
 
@@ -207,7 +222,7 @@ def test_saved_node_intensities_can_initialize_a_new_operator_fit(imaging):
     offset = np.linalg.solve(design.T @ design, strength * sigma**2 * saved_nodes)
     image = np.zeros(config.mask.shape)
     image[~np.asarray(config.mask)] = design @ (saved_nodes + offset)
-    options = dict(mask=config.mask, nsub=config.nsub, fixed_source_bbox=bbox)
+    options = dict(mask=config.mask, arc_mask=config.arc_mask, nsub=config.nsub, fixed_source_bbox=bbox)
     args = (image, np.full_like(image, sigma), config.psf_kernel, config.dpix, physical)
     cold = PixelizedImageProbModelOperator(*args, **options)
     warm = PixelizedImageProbModelOperator(*args, initial_source=saved_nodes, **options)

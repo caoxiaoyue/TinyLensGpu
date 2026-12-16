@@ -570,8 +570,8 @@ def test_pixelized_mapping_and_design_matrix_match_independent_lensed_source_tru
     the design_matrix path uses the sub-grid internally and aggregates back to
     native resolution before PSF convolution.
 
-    The PSF ground truth convolves the whole image with zero extension before
-    applying the observation mask.
+    The PSF ground truth clips emission to the default arc, convolves with
+    zero extension and then applies the observation mask.
     """
     npix = 30
     dpix = 0.08
@@ -665,6 +665,7 @@ def test_pixelized_mapping_and_design_matrix_match_independent_lensed_source_tru
     bx, by = gt_phys.deflection(gx, gy)
     integrated = np.asarray(gt_phys.source_surface_brightness(bx, by))
     integrated = integrated.reshape(npix, nsub, npix, nsub).mean(axis=(1, 3))
+    integrated[mask] = 0  # Default arc equals the fit, before PSF convolution.
     blurred_truth = fftconvolve(integrated, psf_kernel, mode="same")
     expected_blurred = blurred_truth[~mask]
 

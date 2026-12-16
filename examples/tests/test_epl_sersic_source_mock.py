@@ -127,8 +127,8 @@ def test_source_grid_and_support(modules, adaptive, mode, grid):
     )
     image = np.zeros((16, 16), dtype=np.float32)
     data_mask = np.zeros_like(image, dtype=bool)
-    seed_mask = np.ones_like(data_mask)
-    seed_mask[4:12, 4:12] = False
+    arc_mask = np.ones_like(data_mask)
+    arc_mask[4:12, 4:12] = False
     rho = utils.uniform_param("adaptive_reg_rho", 0.0, 20.0) if adaptive else 0.0
     adapt_image = 5 * np.ones_like(image) if adaptive or grid == "mixture_cdf" else None
     model_kwargs = {"truth": sim.TRUTH} if mode == "single" else {"stage": stage}
@@ -137,12 +137,11 @@ def test_source_grid_and_support(modules, adaptive, mode, grid):
 
     model, source, _ = utils.build_joint(
         image, np.ones_like(image), np.ones((1, 1), dtype=np.float32),
-        data_mask, seed_mask, [[-0.9, -0.4], [0.8, 0.7]],
+        data_mask, arc_mask, [[-0.9, -0.4], [0.8, 0.7]],
         adaptive_reg_rho=rho, adapt_image=adapt_image, **model_kwargs,
     )
 
     assert source.n == 100
     assert source.source_grid_type == grid
-    np.testing.assert_array_equal(np.asarray(model.sim_obj.source_seed_mask), seed_mask)
-    np.testing.assert_array_equal(np.asarray(model.sim_obj.source_support_mask), seed_mask)
+    np.testing.assert_array_equal(np.asarray(model.sim_obj.arc_mask), arc_mask)
     np.testing.assert_array_equal(np.asarray(model.sim_obj.active_mask), ~data_mask)

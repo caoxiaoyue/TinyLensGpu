@@ -1,6 +1,6 @@
 """Single-stage joint mock fit using ideal arc seed and truth-based positions.
 
-This is an idealized control: its image positions, seed mask and mass-prior
+This is an idealized control: its image positions, arc mask and mass-prior
 centers use simulated truth. Linear lens/source intensities use joint PCG.
 """
 
@@ -28,13 +28,13 @@ from epl_lens_light_utils import (
 def main(data_dir=ROOT / "data", *, n_live=200, n_eff=800):
     data_dir = Path(data_dir)
     image, noise, psf, data_mask = read_data(data_dir)
-    seed_mask = np.asarray(fits.getdata(data_dir / "source_seed_mask.fits"), dtype=bool)
+    arc_mask = np.asarray(fits.getdata(data_dir / "arc_mask.fits"), dtype=bool)
     with (data_dir / "truth.json").open() as stream:
         truth = json.load(stream)
     positions = truth_positions(truth)
     print(f"[single] Truth-predicted image positions:\n{positions}")
     model, source, pos_config = build_joint(
-        image, noise, psf, data_mask, seed_mask, positions, truth=truth,
+        image, noise, psf, data_mask, arc_mask, positions, truth=truth,
     )
     out = new_output_dir("output_single")
     print(f"[single] Results: {out}")

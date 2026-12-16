@@ -108,6 +108,7 @@ def test_zero_correction_preserves_existing_pixelized_imaging(nsub, interpolatio
         bx, by = macro.deflection(config.xgrid_sub, config.ygrid_sub)
         subpixels = physical.source_light[0].light(bx, by, source, bbox)
         ideal = np.asarray(subpixels).reshape(7, nsub, 7, nsub).mean(axis=(1, 3))
+        ideal[mask] = 0
         expected = convolve2d(ideal, np.asarray(kernel), mode="same")[~mask]
         design, _ = original.design_matrix(source_bbox=bbox)
         operator = PixelizedLensOperator(physical, config)
@@ -132,7 +133,7 @@ def test_zero_correction_preserves_existing_pixelized_imaging(nsub, interpolatio
     ).all()
 
 
-def test_masked_emitter_reaches_the_fit_without_wrapping_around_the_cutout():
+def test_masked_emitter_is_suppressed_without_wrapping_around_the_cutout():
     from TinyLensGpu.ForwardSimulation import PotentialCorrectionRenderer, SimulatorConfig
     from TinyLensGpu.ForwardSimulation.LensImage.pixelized import PixelizedLensSimulator
     from TinyLensGpu.ForwardSimulation.LensImage.pixelized_operator import PixelizedLensOperator
@@ -153,7 +154,7 @@ def test_masked_emitter_reaches_the_fit_without_wrapping_around_the_cutout():
         design, _ = dense.design_matrix(source_bbox=bbox)
         source_result = potential.render(source, jnp.zeros(potential.potential_grid.n_unknown))
 
-        expected = np.array([0.0, 0.2, 0.0])
+        expected = np.zeros(3)
         np.testing.assert_allclose(design @ source, expected, atol=2e-15)
         np.testing.assert_allclose(dense.simulate(source, source_bbox=bbox)[~mask], expected, atol=2e-15)
         np.testing.assert_allclose(operator.forward_model(source, *bbox), expected, atol=2e-15)

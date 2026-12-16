@@ -209,13 +209,21 @@ from its own directory so its relative data paths resolve correctly.
     `MixtureCDFConfig(weighting="uniform")`. The reference projection
     uses the proposal's interpolation stencil at `adaptive_reg_projection_n`
     nodes per axis (defaulting to the source resolution).
-  - The observation mask selects pixels after PSF convolution. Both backends
-    ray-trace any native pixel in the cutout whose light can reach the fitted
-    pixels through a nonzero PSF tap. The cutout is zero-extended and the
-    kernel uses the same crop as `fftconvolve(..., mode="same")`. Neither the
-    RMS map nor the source seed and adaptive projection regions expand. Use
-    fresh pixelized stage outputs when migrating from the old mask-before-PSF
-    convention; regenerate the reference arc and calibrate regularization.
+  - `mask` selects pixels for the fit after PSF convolution. `arc_mask` is a
+    fixed image-plane selection for both automatic grid construction and
+    **pre-PSF** pixelized source emission. In both arrays `True` excludes.
+    Omit `arc_mask` to use `mask`; otherwise supply a same-shaped array whose
+    active pixels form a nonempty subset of the fit. Allow room for faint
+    emission: light outside the arc is set to zero before convolution, even
+    in the PSF halo. Lens light can still enter from outside the fit, and
+    convolved arc light can reach any fitted pixel. The cutout is zero-extended
+    with the crop of `fftconvolve(..., mode="same")`.
+  - Migration: replace equal `source_seed_mask` and `source_support_mask`
+    arguments with `arc_mask`. The old unrestricted rendering default is gone.
+    For unequal selections, choose the physical arc and refit; neither union
+    nor intersection is automatically equivalent. Regenerate old example FITS
+    inputs (`arc_mask.fits`), stage outputs and reference arcs. See
+    [replay](pixelized-replay.md) for verified legacy records.
     The simulators expose this shared geometry through `psf_response`:
     `fit_stencil`, `expand_fit_values`, `integrate_fit_rays`, and
     `convolved_columns` keep fitted-ray selection and column assembly consistent
@@ -393,7 +401,7 @@ from its own directory so its relative data paths resolve correctly.
   - Both backends default to inferred dynamic source-plane bboxes
     (`fixed_source_bbox=None`), which is recommended for mass-model inference —
     especially radial mass-slope `gamma` and MST-degenerate parameters — paired
-    with a validated `source_support_mask`. Inferred
+    with a validated `arc_mask`. Inferred
     source-plane bounds remain differentiable with respect to the lens-mass
     parameters during reverse-mode autodiff, and support `source_bbox_padding`
     and `source_bbox_outlier_frac` (both ignored when `fixed_source_bbox` is
@@ -403,8 +411,7 @@ from its own directory so its relative data paths resolve correctly.
     across different source-box definitions.
   - Use `TinyLensGpu.utils.build_lensed_arc_mask` to generate a safeguarded,
     physics-guided boolean lensed-arc mask (`True` = excluded, `False` = kept,
-    satisfying `(~mask) <= (~fit_mask)`) for `source_seed_mask` and
-    `source_support_mask`. It combines variance-weighted dual-scale PSF matched
+    satisfying `(~mask) <= (~fit_mask)`) for `arc_mask`. It combines variance-weighted dual-scale PSF matched
     filtering with Stage-A posterior-ensemble source-plane pre-imaging
     (`SIE + Shear`, optional `LOS SIS`), and falls back to an off-center
     elliptical annulus when `mass_params=None` or physics self-consistency

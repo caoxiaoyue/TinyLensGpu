@@ -1012,12 +1012,12 @@ def test_inferred_source_bbox_matches_utility_on_both_backends(
     )
 
     mock, noise, phys, config = _make_test_data()
-    seed_mask = np.zeros((10, 10), dtype=bool)
-    seed_mask[4:6, 4:6] = True
+    arc_mask = np.zeros((10, 10), dtype=bool)
+    arc_mask[4:6, 4:6] = True
     model = model_cls(
         mock, noise, _delta_psf(), 0.08, phys,
         mask=config.mask,
-        source_seed_mask=seed_mask,
+        arc_mask=arc_mask,
         source_bbox_padding=padding,
         source_bbox_outlier_frac=outlier_frac,
     )
@@ -1584,7 +1584,7 @@ def test_dynamic_adaptive_pixel_prior_uses_the_proposal_grid(reg_type, n):
     kwargs = dict(
         image_data=reference + 0.025, noise_map=jnp.full_like(reference, 0.1),
         psf_kernel=cfg.psf_kernel, dpix=cfg.dpix, phys_model=phys, nsub=cfg.nsub,
-        source_seed_mask=(jnp.abs(x) > 0.4) | (jnp.abs(y) > 0.4),
+        arc_mask=(jnp.abs(x) > 0.4) | (jnp.abs(y) > 0.4),
         adapt_image=reference, source_bbox_padding=0.125,
     )
     dense = PixelizedImageProbModel(**kwargs)

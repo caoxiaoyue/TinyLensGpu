@@ -49,9 +49,8 @@ foreground recovery within 0.03 Jy.
 
 ## Geometry and output
 
-The fit excludes pixels beyond 0.9 arcsec. The default seed mask follows
-the fit. PSF halo rays still render because there is no source support
-mask. Seed 41 fixes 32 image-plane anchors while their back-projections
+The fit excludes pixels beyond 0.9 arcsec. The default arc mask follows
+the fit. Only fitted pixels emit source light before PSF convolution. Seed 41 fixes 32 image-plane anchors while their back-projections
 move with the mass model. Linear MLS uses bandwidth scale 5. The graph
 first-order energy uses scale 4 and damping 0.001. Both solves allow
 signed coefficients.

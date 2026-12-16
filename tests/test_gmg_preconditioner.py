@@ -1215,6 +1215,7 @@ def test_build_data_blocks_mixed_dtype_promotion(
             noise_1d_f32, *bbox_f32, block_size=block_size, noise_weights=noise_weights_f64,
         )
         w, idx, sup = captured["stencil"]
+        sup = sup & ~cfg.arc_mask.ravel()[sim.psf_response.render_indices]
         assert w.dtype == jnp.float32
 
         n_pix = n_src * n_src

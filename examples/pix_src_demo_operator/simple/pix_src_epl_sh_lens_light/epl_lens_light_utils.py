@@ -108,8 +108,8 @@ def annular_source_seed(signal, noise_map, data_mask, *, dpix=DPIX):
     radius = np.hypot(xx, yy)
     r_inner = max(0.0, float(np.min(radius[seed])) - 2 * dpix)
     r_outer = float(np.max(radius[seed])) + 2 * dpix
-    source_seed_mask = data_mask | (radius < r_inner) | (radius > r_outer)
-    return source_seed_mask, (r_inner, r_outer)
+    arc_mask = data_mask | (radius < r_inner) | (radius > r_outer)
+    return arc_mask, (r_inner, r_outer)
 
 
 def read_data(data_dir):
@@ -194,7 +194,7 @@ def build_joint(
     noise_map,
     psf_kernel,
     data_mask,
-    seed_mask,
+    arc_mask,
     positions,
     *,
     stage=None,
@@ -223,8 +223,7 @@ def build_joint(
     }
     model = PixelizedImageProbModelOperator(
         image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
-        dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, source_seed_mask=seed_mask,
-        source_support_mask=seed_mask, adapt_image=adapt_image,
+        dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, arc_mask=arc_mask, adapt_image=adapt_image,
         position_likelihood=pos_config, solver_type="pcg",
         evidence_logdet="block", block_size=10,
     )
@@ -308,8 +307,8 @@ def save_stage(stage, path, *, extra=None):
     return quantiles
 
 
-def save_seed(path, seed_mask):
-    fits.writeto(path, np.asarray(seed_mask, dtype=np.uint8), overwrite=False)
+def save_seed(path, arc_mask):
+    fits.writeto(path, np.asarray(arc_mask, dtype=np.uint8), overwrite=False)
 
 
 def plot_joint(model, source, stage, image_data, noise_map, mask, path):

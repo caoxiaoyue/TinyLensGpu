@@ -122,14 +122,14 @@ def test_mixed_density_matches_knot_arc_and_background_fractions():
     assert np.sum(abs(measured - expected)) / 2 < 0.03
 
 
-def test_custom_sampling_resolves_one_pixel_inside_seed_mask():
+def test_custom_sampling_resolves_one_pixel_inside_arc_mask():
     weights = np.zeros_like(scene())
     weights[0, 0] = 1000
     weights[2, 5] = 1
     mask = np.zeros_like(weights, dtype=bool)
     mask[0, 0] = True
     sites = anchors(
-        "custom", source_seed_mask=mask, source_seed_weights=weights,
+        "custom", arc_mask=mask, source_seed_weights=weights,
         settings=dict(mixing_fraction=1),
     )
     assert np.unique(sites, axis=0).shape == (101, 2)

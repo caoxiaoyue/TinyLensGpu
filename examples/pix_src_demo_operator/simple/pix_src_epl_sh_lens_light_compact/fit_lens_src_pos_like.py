@@ -37,7 +37,7 @@ def main(
 
     data_dir = Path(data_dir)
     image, noise, psf, data_mask = read_data(data_dir)
-    seed_mask = np.asarray(fits.getdata(data_dir / "source_seed_mask.fits"), dtype=bool)
+    arc_mask = np.asarray(fits.getdata(data_dir / "arc_mask.fits"), dtype=bool)
     with (data_dir / "truth.json").open() as stream:
         truth = json.load(stream)
     positions = truth_positions(truth)
@@ -51,7 +51,7 @@ def main(
     if source_grid == "mixture_cdf" or adaptive_reg:
         adapt_image = np.asarray(fits.getdata(data_dir / "arc_ideal.fits"), dtype=np.float32)
     model, source, pos_config = build_joint(
-        image, noise, psf, data_mask, seed_mask, positions, truth=truth,
+        image, noise, psf, data_mask, arc_mask, positions, truth=truth,
         adaptive_reg_rho=rho, adapt_image=adapt_image, source_grid_type=source_grid,
     )
     if adapt_image is not None:

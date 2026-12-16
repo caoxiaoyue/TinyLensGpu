@@ -58,7 +58,7 @@ def fit(nodes, width, **options):
         options.pop("psf", np.ones((1, 1))),
         1.0,
         PhysicalModel(lens_mass=[mass], source_light=[source]),
-        mask=mask,
+        mask=options.pop("mask", mask),
         fixed_source_grid=UnstructuredGrid(
             np.array(nodes), np.full(len(nodes), options.pop("area", 1.0))
         ),
@@ -106,11 +106,11 @@ def test_weak_nonzero_normalization_is_uncovered_in_both_precisions():
             assert "insufficient coverage" in diagnostics.invalid_reason.lower()
 
 
-def test_one_missing_halo_subray_invalidates_only_when_required():
+def test_one_missing_arc_subray_invalidates_only_when_required():
     with jax.experimental.enable_x64():
         # Cover 35 of 36 rays, omitting only the outermost lower left corner.
         nodes = (np.indices((6, 6)).reshape(2, -1).T - 2.5)[1:] / 2
-        options = dict(area=0.04, nsub=2, psf=np.ones((3, 3)) / 9)
+        options = dict(mask=np.zeros((3, 3), bool), area=0.04, nsub=2, psf=np.ones((3, 3)) / 9)
         model = fit(nodes, 8, **options)
         _, diagnostic = model.evaluate_with_diagnostics()
         assert not diagnostic.valid
@@ -118,11 +118,11 @@ def test_one_missing_halo_subray_invalidates_only_when_required():
         assert diagnostic.grid_diagnostics["uncovered_rays"] == 1
         suppress = np.zeros((3, 3), bool)
         suppress[0, 0] = True
-        masked = fit(nodes, 8, source_support_mask=suppress, **options)
+        masked = fit(nodes, 8, arc_mask=suppress, **options)
         assert masked.initial_grid_diagnostics["required_rays"] == 32
         assert masked.evaluate_with_diagnostics()[1].valid
         design, _ = masked.sim_obj.design_matrix()
-        np.testing.assert_allclose(design @ np.ones(35), 8 / 9, atol=1e-10, rtol=0)
+        np.testing.assert_allclose((design @ np.ones(35))[4], 8 / 9, atol=1e-10, rtol=0)
 
 
 @pytest.mark.parametrize("order", [0, 1])

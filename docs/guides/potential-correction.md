@@ -117,7 +117,7 @@ fit = problem.fit(diagnostics.lambda_reg, lambda_potential=0.02)
 takes all three strengths at fit time. For a sampled mass pass the matching
 fixed `macro_model` to the factory or construct the problem in the active
 parameter context. Rebuild for each trial lens. The correction freezes the
-evaluated physical axes, MixCDF maps, support mask and projected amplitude
+evaluated physical axes, MixCDF maps, `arc_mask` and projected amplitude
 scale. Joint fits require component images to subtract the foreground.
 The single-step gradient includes the physical map derivative. Nonlinear
 fits start with the physical source pixels and update the interpolation
@@ -208,7 +208,9 @@ differentiate the same brightness interpolation within its selected cell.
 
 Core potential nodes **C** are the four coarse-grid interpolation corners
 needed by the subpixels in the PSF render region. This includes fitted pixels
-and any other pixels in the cutout that can contribute to them through the PSF.
+and their PSF halo. This computational footprint does not expand `arc_mask`:
+source brightness and its potential response are zero outside the arc before
+convolution. The default arc is the fit region.
 Fitted unknowns live on
 **U**, the union of C and its axial one- and two-node neighbors. Nodes in U
 outside C are fitted support unknowns, including those outside the observed

@@ -314,4 +314,9 @@ def test_dense_joint_physical_fit(solver, joint, weighting):
             - log_prior
             + np.log(2 * np.pi * NOISE[~MASK] ** 2).sum()
         )
-        np.testing.assert_allclose(result.log_evidence, score, atol=1e-7, rtol=1e-10)
+        # Interior-point NNLS stops slightly inside the feasible set. Check
+        # the objective gap separately from the evidence normalization.
+        fitted = np.r_[result.source_pixels, result.lens_amplitudes] if joint else result.source_pixels
+        gap = np.linalg.norm(augmented @ fitted - target) ** 2 - np.linalg.norm(augmented @ expected - target) ** 2
+        assert -1e-10 <= gap <= tol
+        np.testing.assert_allclose(result.log_evidence, score - 0.5 * gap, atol=1e-7, rtol=1e-10)

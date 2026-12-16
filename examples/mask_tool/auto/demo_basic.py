@@ -2,7 +2,7 @@
 
 Simulates a Euclid-VIS-like off-center double lens (bright outer arc + faint
 counter-image), constructs a safeguarded auto mask with ``build_lensed_arc_mask``,
-passes it as both ``source_seed_mask`` and ``source_support_mask`` to
+passes it as ``arc_mask`` to
 ``PixelizedImageProbModelOperator``, and saves a 4-panel diagnostic figure.
 """
 
@@ -168,7 +168,7 @@ def run_demo(out_dir: Path) -> Path:
         f"n_kept={info_img['diagnostics']['n_kept']}"
     )
 
-    # 3. Feed auto mask as both source_seed_mask and source_support_mask
+    # 3. Feed auto mask as arc_mask
     mp = demo["mass_params"]
     epl = EPL(
         theta_E=ParamU("theta_E", mp["theta_E"]),
@@ -197,8 +197,7 @@ def run_demo(out_dir: Path) -> Path:
         nsub=4,
         phys_model=phys,
         mask=demo["fit_mask"],
-        source_seed_mask=mask,
-        source_support_mask=mask,
+        arc_mask=mask,
         solver_type="pcg",
         preconditioner_type="gmg",
         evidence_logdet="block",

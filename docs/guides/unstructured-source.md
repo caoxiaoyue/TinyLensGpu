@@ -106,10 +106,11 @@ Brightness raises positive intensity to the chosen power. SNR
 `source_seed_weights`. The fraction mixes normalized weights into uniform
 sampling. Zero total weight restores uniform placement.
 
-True pixels in `mask` are excluded from the likelihood. The unmasked
-`source_seed_mask` region defaults to the fitted pixels and may be smaller.
-Only `source_support_mask` explicitly zeros image-plane source light before
-PSF convolution. Include required PSF halo subrays in coverage checks.
+True pixels in `mask` are excluded from the likelihood. `arc_mask` controls
+both automatic anchor placement and pre-PSF source emission. Its active region
+defaults to the fit and may be smaller. Explicit anchors and fixed nodes bypass
+placement, not emission masking. Coverage is required on arc subrays only;
+convolution can still spread light to other fitted pixels.
 
 ## Solves and failure handling
 

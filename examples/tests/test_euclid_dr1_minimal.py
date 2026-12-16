@@ -146,12 +146,11 @@ meta_manual = pipe.run_stage_b(
 assert meta_manual["arc_mask_method"] == "manual_annulus"
 assert meta_manual["arc_mask_info"] is None
 
-# Verify PixelizedImageProbModelOperator receives both source_seed_mask and source_support_mask
+# Verify PixelizedImageProbModelOperator receives arc_mask
 import inspect
 for fn in (pipe.run_stage_c, pipe.run_stage_d, pipe.run_stage_f):
     src_txt = inspect.getsource(fn)
-    assert "source_seed_mask=source_seed_mask" in src_txt
-    assert "source_support_mask=source_seed_mask" in src_txt
+    assert "arc_mask=arc_mask" in src_txt
 
 # 4. Checkpoint interpolation provenance & conflict check
 storage = pipe._storage(out_dir, "cubic_hermite")
@@ -166,10 +165,10 @@ except ValueError:
 
 print("PIPE_TEST_JSON:" + json.dumps({
     "meta_exists": (out_dir / "stage_b_meta.json").is_file(),
-    "seed_exists": (out_dir / "stage_b_source_seed_mask.fits").is_file(),
+    "arc_exists": (out_dir / "stage_b_arc_mask.fits").is_file(),
     "sub_exists": (out_dir / "stage_b_lens_subtracted.fits").is_file(),
     "png_exists": (out_dir / "stage_b_check.png").is_file(),
-    "seed_pixels": meta1["source_seed_pixels"],
+    "arc_pixels": meta1["arc_pixels"],
 }))
 """
     proc = subprocess.run(
@@ -188,7 +187,7 @@ print("PIPE_TEST_JSON:" + json.dumps({
     assert len(lines) == 1, proc.stdout
     res = json.loads(lines[0])
     assert res["meta_exists"] is True
-    assert res["seed_exists"] is True
+    assert res["arc_exists"] is True
     assert res["sub_exists"] is True
     assert res["png_exists"] is True
-    assert res["seed_pixels"] >= 2
+    assert res["arc_pixels"] >= 2

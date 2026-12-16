@@ -81,7 +81,7 @@ def test_joint_score_gradient(solver):
         print(solver, gradient, gradient - expected, gradient - jnp.array(diff))
         np.testing.assert_allclose(gradient, diff, atol=1e-6, rtol=0)
         # Interior-point iterates approach active bounds from above.
-        tolerance = 1e-8 if solver == "pcg" else 2e-5
+        tolerance = 1e-8 if solver == "pcg" else 3e-5
         np.testing.assert_allclose(gradient, expected, atol=tolerance, rtol=0)
 
 
@@ -98,7 +98,9 @@ def test_joint_score_gradient(solver):
 @pytest.mark.parametrize("x64", [False, True])
 def test_batched_score(solver, evidence, joint, x64):
     with jax.experimental.enable_x64(x64):
-        fit = likelihood(solver, evidence, joint, n=8)
+        # With pre-PSF clipping the batched FP32 joint solve can need over
+        # 1000 PNPG iterations at the same 1e-4 convergence threshold.
+        fit = likelihood(solver, evidence, joint, n=8, pnpg_max_iter=3000)
         proposals = jnp.array(
             [
                 [0.137, 1.2, 2.3],

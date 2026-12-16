@@ -22,7 +22,7 @@ SCALE = 0.07
 Y, X = (np.indices((32, 32)) - 15.5) * SCALE
 R = np.hypot(X, Y)
 MASK = (R < 0.32) | (R > 0.97)
-SUPPORT = (R < 0.21) | (R > 1.08)
+ARC = MASK
 PSF = np.exp(-np.square(np.arange(-2, 3) / 0.85) / 2)
 PSF = np.outer(PSF, PSF) / PSF.sum() ** 2
 SY, SX = (np.indices((64, 64)) - 31.5) * 0.01
@@ -56,7 +56,7 @@ def observation(scene, method, *, bandwidth_scale=5):
         bx -= np.asarray(dx)
         by -= np.asarray(dy)
     signal = truth(bx, by).reshape(32, 2, 32, 2).mean((1, 3))
-    signal[SUPPORT] = 0
+    signal[ARC] = 0
     foreground = 0.08 * np.exp(-(x * x + y * y) / (2 * 0.19**2)) / (2 * np.pi * 0.19**2)
     foreground = foreground.reshape(32, 2, 32, 2).mean((1, 3))
     ref = (
@@ -105,7 +105,7 @@ def observation(scene, method, *, bandwidth_scale=5):
         physical,
         mask=MASK,
         nsub=2,
-        source_support_mask=SUPPORT,
+        arc_mask=ARC,
         adapt_image=ref if method == "mixture_cdf" else None,
         source_seed_image=ref if method == "brightness_graph" else None,
     )

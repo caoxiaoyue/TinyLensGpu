@@ -42,7 +42,7 @@ The posterior records `source_grid_type`. The diagnostics JSON includes
 use these physical axes, and aperture fluxes use the corresponding coordinate map.
 
 Both single-stage fits use a 100 × 100 source grid, common
-data and priors, and an annular seed and support mask derived from the ideal
+data and priors, and an annular arc mask derived from the ideal
 arc. The annulus sets the source-plane bounding box and limits the pre-PSF
 source mapping. The circular data mask includes the lens galaxy center in the
 joint fit. The EPL slope is sampled with a uniform prior over `[1.2, 2.8]`.

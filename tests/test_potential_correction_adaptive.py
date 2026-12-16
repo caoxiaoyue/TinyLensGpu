@@ -154,7 +154,7 @@ def test_nonlinear_workflows_share_the_operator_inversion_and_prior():
             interpolation="cubic_hermite",
             backend=PixelizedImageProbModelOperator,
             solver_type="pcg",
-            source_support_mask=np.fliplr(MASK),
+            arc_mask=MASK | np.fliplr(MASK),
             evidence_logdet="block",
             block_size=2,
         )

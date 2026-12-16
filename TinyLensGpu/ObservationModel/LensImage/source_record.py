@@ -56,6 +56,26 @@ def _strength(parameter, *, fitted=True):
 
 def source_stage_metadata(model):
     """Small model identity for stage transfer, independent of the fitted point."""
+    return _stage_metadata(model, (model.sim_obj.sim_config.arc_mask,))
+
+
+def matches_source_stage(model, reference):
+    """Compare verified producer metadata in its original fingerprint layout."""
+    record = reference["source_record"]
+    if record["version"] == 1:
+        # Validation has already proved that this pair is equivalent.
+        observation = record["observation"]
+        masks = (
+            observation.get("source_seed_mask", observation["mask"]),
+            observation.get("source_support_mask"),
+        )
+        expected = _stage_metadata(model, masks)
+    else:
+        expected = source_stage_metadata(model)
+    return reference.get("producer_source") == expected
+
+
+def _stage_metadata(model, masks):
     source = model.source_model
     config = model.sim_obj.sim_config
     strengths = {
@@ -76,8 +96,7 @@ def source_stage_metadata(model):
                 config.source_bbox_outlier_frac,
                 config.dpix,
                 config.nsub,
-                config.source_seed_mask,
-                config.source_support_mask,
+                *masks,
                 config.mask,
                 config.noise_map,
                 config.adapt_image,
@@ -138,8 +157,7 @@ def source_fit_record(model, result):
             "nsub",
             "psf_kernel",
             "mask",
-            "source_seed_mask",
-            "source_support_mask",
+            "arc_mask",
             "adapt_image",
             "source_bbox_padding",
             "source_bbox_outlier_frac",
@@ -152,7 +170,7 @@ def source_fit_record(model, result):
     )
     params = model.get_dynamic_params()
     record = dict(
-        version=1,
+        version=2,
         source=source.source_settings,
         update="fixed" if model._fixed_source_bbox is not None else "dynamic",
         grid=jax.tree_util.tree_map(np.asarray, result.source_grid),
@@ -172,8 +190,8 @@ def source_fit_record(model, result):
 
 
 def validate_source_record(record):
-    """Reject incomplete, altered or pre-versioned records before applying defaults."""
-    if not isinstance(record, dict) or record.get("version") != 1:
+    """Verify the original fingerprint, then return normalized replay inputs."""
+    if not isinstance(record, dict) or record.get("version") not in (1, 2):
         raise ValueError("Missing or legacy source record. Regenerate the source fit.")
     required = {
         "n", "source_grid_type", "mixture_cdf_config", "interpolation",
@@ -188,6 +206,37 @@ def validate_source_record(record):
     contents = {k: v for k, v in record.items() if k != "fingerprint"}
     if record.get("fingerprint") != artifact_fingerprint(contents):
         raise ValueError("Incomplete or inconsistent source record.")
+    return _replay_observation(record)
+
+
+def _replay_observation(record):
+    """Translate a verified v1 observation only when its forward model is unchanged."""
+    if not isinstance(record.get("observation"), dict) or "mask" not in record["observation"]:
+        raise ValueError("Incomplete source record: missing observation mask.")
+    observation = dict(record["observation"])
+    legacy = {"source_seed_mask", "source_support_mask"}
+    if record["version"] == 2:
+        if observation.get("arc_mask") is None or legacy.intersection(observation):
+            raise ValueError("Invalid arc_mask in source record.")
+        return observation
+    if "arc_mask" in observation:
+        raise ValueError("Unexpected arc_mask in legacy source record.")
+    fit = observation["mask"]
+    seed = observation.pop("source_seed_mask", None)
+    seed = fit if seed is None else seed
+    support = observation.pop("source_support_mask", None)
+    if np.shape(seed) != np.shape(fit):
+        raise ValueError("Legacy source mask shape differs from the fit mask.")
+    if support is None:
+        # The old default emitted everywhere, including masked PSF halo pixels.
+        from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import _render_region
+
+        render = _render_region(~np.asarray(fit, dtype=bool), np.asarray(observation["psf_kernel"]) != 0)
+        if np.any(np.asarray(seed)[render]):
+            raise ValueError("Legacy PSF rendering differs from arc_mask. Refit the source.")
+    elif not np.array_equal(seed, support):
+        raise ValueError("Legacy source masks differ; cannot infer one arc_mask. Refit the source.")
+    return {**observation, "arc_mask": seed}
 
 
 def _restore_strength(settings):
@@ -226,7 +275,7 @@ def replay_source_fit(record, *, lens_mass, lens_light=()):
     from .pixelized_image_model import PixelizedImageProbModel
     from .pixelized_image_model_operator import PixelizedImageProbModelOperator
 
-    validate_source_record(record)
+    observation = validate_source_record(record)
     if record["x64"] != jax.config.jax_enable_x64:
         raise ValueError("Replay requires the original JAX precision.")
     for key, profiles in (("lens_mass", lens_mass), ("lens_light", lens_light)):
@@ -260,7 +309,7 @@ def replay_source_fit(record, *, lens_mass, lens_light=()):
         else:
             x, y = grid
             solver["fixed_source_bbox"] = (x[0], x[-1], y[0], y[-1])
-    model = backend(phys_model=physical, **record["observation"], **solver)
+    model = backend(phys_model=physical, **observation, **solver)
     for key, value in pcg.items():
         setattr(model, key, value)
     if [p.name for p in model.get_dynamic_params()] != record["param_names"]:

@@ -16,7 +16,7 @@ DATA = np.arange(16).reshape(4, 4) / 10
 NOISE = 0.2 + DATA / 10
 PSF = np.array([[0, 1, 0], [2, 5, 0], [0, 1, 1]]) / 10
 MASK = DATA == 0.5
-SUPPORT_MASK = DATA < 0.4
+SUPPORT_MASK = MASK | (DATA < 0.4)
 PRECISION = 0.37
 PROFILES = [(0.2, 0.1), (0.35, -0.2)]
 
@@ -30,7 +30,7 @@ def fit(
     order=0,
     precision=PRECISION,
     flux=1.0,
-    source_support_mask=SUPPORT_MASK,
+    arc_mask=SUPPORT_MASK,
     fixed_source_grid=None,
     **options
 ):
@@ -61,7 +61,7 @@ def fit(
         nsub=2,
         image_plane_anchors=ANCHORS if fixed_source_grid is None else None,
         fixed_source_grid=fixed_source_grid,
-        source_support_mask=source_support_mask,
+        arc_mask=arc_mask,
         lens_light_regularization=precision,
         **options,
     )
@@ -154,7 +154,7 @@ def test_joint_evidence_gradient_includes_moving_prior_and_curvature():
 def test_foreground_columns_ignore_source_support_and_source_only_fit_is_unchanged():
     with jax.experimental.enable_x64():
         joint, _ = fit().sim_obj.design_matrix()
-        unmasked, _ = fit(source_support_mask=None).sim_obj.design_matrix()
+        unmasked, _ = fit(arc_mask=None).sim_obj.design_matrix()
         n = len(ANCHORS)
         np.testing.assert_array_equal(joint[:, n:], unmasked[:, n:])
         assert not np.allclose(joint[:, :n], unmasked[:, :n])
@@ -166,7 +166,7 @@ def test_foreground_columns_ignore_source_support_and_source_only_fit_is_unchang
         solution, image, evidence, _ = explicit_system(0.42, joint=False)
         assert result.lens_amplitudes is None
         np.testing.assert_allclose(result.source_pixels, solution, rtol=1e-10)
-        np.testing.assert_allclose(result.model_image, image, rtol=1e-10)
+        np.testing.assert_allclose(result.model_image, image, rtol=1e-10, atol=1e-14)
         np.testing.assert_allclose(result.log_evidence, evidence, rtol=1e-10)
 
 

@@ -8,16 +8,14 @@ Stages for the curated ``dataset/<target>`` inputs:
      via ``TinyLensGpu.utils.build_lensed_arc_mask`` (or a manual annulus via
      ``--seed-r-in``/``--seed-r-out``).
   C: Fit SIE + shear and log_lambda_reg on the lens-subtracted fit annulus.
-     Use the Stage-B arc mask as both ``source_seed_mask`` and
-     ``source_support_mask``.
+     Use the Stage-B arc mask as ``arc_mask``.
   D: Fit double Sérsic lens light on the original full circle, holding C's
      reference mass and log_lambda_reg fixed (inferring and caching the source
      box from the fixed mass and arc mask), with the arc mask applied as
-     ``source_seed_mask`` and ``source_support_mask``.
+     ``arc_mask``.
   F: Rescale core noise using D residuals and update image positions from C.
      Jointly sample EPL + shear and log_lambda_reg on the original full circle,
-     using the Stage-B arc mask as both ``source_seed_mask`` and
-     ``source_support_mask``.
+     using the Stage-B arc mask as ``arc_mask``.
 
 The pixelized stages use spatially uniform first-order regularization by
 default. With ``--adaptive-source-reg``, F uses D's median-reconstruction
@@ -1191,8 +1189,8 @@ def run_stage_b(
         position_threshold=cfg.pos_thr_stage_c,
     ))
     meta_path = out_dir / "stage_b_meta.json"
-    seed_path = out_dir / "stage_b_source_seed_mask.fits"
-    if skip_done and meta_path.exists() and seed_path.exists():
+    arc_path = out_dir / "stage_b_arc_mask.fits"
+    if skip_done and meta_path.exists() and arc_path.exists():
         meta = json.loads(meta_path.read_text())
         if meta.get("objective") == objective:
             print("[stage-B] Loaded cached mask metadata.")
@@ -1200,7 +1198,7 @@ def run_stage_b(
 
     fits.writeto(out_dir / "stage_b_lens_subtracted.fits", lens_sub.astype(np.float32), overwrite=True)
     if cfg.seed_radii is None:
-        seed_mask, arc_mask_info = build_lensed_arc_mask(
+        arc_mask, arc_mask_info = build_lensed_arc_mask(
             lens_sub=lens_sub,
             noise_map=noise_map,
             psf_kernel=psf_for_mask,
@@ -1217,29 +1215,29 @@ def run_stage_b(
         )
         arc_mask_method = "auto"
     else:
-        seed_in, seed_out = cfg.seed_radii
-        seed_mask = make_annular_mask(
-            lens_sub.shape, cfg.dpix, seed_in, seed_out, center_xy=(cx_l, cy_l),
+        arc_inner, arc_outer = cfg.seed_radii
+        arc_mask = make_annular_mask(
+            lens_sub.shape, cfg.dpix, arc_inner, arc_outer, center_xy=(cx_l, cy_l),
             external_mask=fit_mask,
         )
         arc_mask_method = "manual_annulus"
         arc_mask_info = None
 
-    seed_count = int(np.count_nonzero(~seed_mask))
-    if seed_count < 2:
+    arc_count = int(np.count_nonzero(~arc_mask))
+    if arc_count < 2:
         raise ValueError("The source seed/arc mask must include at least two fitted pixels.")
     if cfg.seed_radii is None:
         _, _, rr_b = coordinate_grids(lens_sub.shape, cfg.dpix, center_xy=(cx_l, cy_l))
-        seed_in = float(rr_b[~seed_mask].min())
-        seed_out = float(rr_b[~seed_mask].max())
+        arc_inner = float(rr_b[~arc_mask].min())
+        arc_outer = float(rr_b[~arc_mask].max())
         diag_b = arc_mask_info["diagnostics"]
         print(
             f"[stage-B] Auto arc mask: mode={diag_b['mode']}, "
-            f"kept={seed_count} pixels (r={seed_in:.3f}\"–{seed_out:.3f}\"), "
+            f"kept={arc_count} pixels (r={arc_inner:.3f}\"–{arc_outer:.3f}\"), "
             f"runtime={arc_mask_info['runtime_ms']:.1f} ms"
         )
     else:
-        print(f'[stage-B] Manual source seed: {seed_in:.3f}"–{seed_out:.3f}", {seed_count} pixels.')
+        print(f'[stage-B] Manual source seed: {arc_inner:.3f}"–{arc_outer:.3f}", {arc_count} pixels.')
 
     pos_like_a = _solve_position_likelihood(
         medians_a, (cx_s, cy_s), threshold_arcsec=cfg.pos_thr_stage_c, tag="stage-B pos-like",
@@ -1267,7 +1265,7 @@ def run_stage_b(
     else:
         snr_plot, img_valid, sub_valid, snr_valid = snr_map, image_data, lens_sub, snr_map
 
-    fits.writeto(seed_path, seed_mask.astype(np.uint8), overwrite=True)
+    fits.writeto(arc_path, arc_mask.astype(np.uint8), overwrite=True)
 
     # Display the fit and source seed annuli alongside the residuals.
     ny, nx = image_data.shape
@@ -1293,9 +1291,9 @@ def run_stage_b(
         ax.plot(img_pos[:, 0], img_pos[:, 1], "kx", markersize=7, markeredgewidth=1.6)
         if external_mask is not None and np.any(external_mask):
             ax.contour(external_mask, levels=[0.5], origin="lower", extent=extent, colors="orange", linewidths=1.0)
-    if np.any(seed_mask):
+    if np.any(arc_mask):
         axes[2].contour(
-            ~seed_mask, levels=[0.5], origin="lower", extent=extent, colors="cyan",
+            ~arc_mask, levels=[0.5], origin="lower", extent=extent, colors="cyan",
         )
     axes[2].set_title(axes[2].get_title() + "\nCyan: arc mask")
     plt.tight_layout()
@@ -1311,8 +1309,8 @@ def run_stage_b(
         source_center_a=[cx_s, cy_s],
         arc_mask_method=arc_mask_method,
         arc_mask_info=arc_mask_info,
-        source_seed_radii=[seed_in, seed_out],
-        source_seed_pixels=seed_count,
+        arc_radii=[arc_inner, arc_outer],
+        arc_pixels=arc_count,
         objective=objective,
         position_likelihood_stage_c=pos_like_a,
         min_predicted_image_dist=min_img_dist,
@@ -1414,7 +1412,7 @@ def run_stage_c(
     annular_mask,
     stage_a: StagePosterior,
     stage_b_meta: dict,
-    source_seed_mask,
+    arc_mask,
     out_dir: Path,
     cfg: PipeConfig,
     *,
@@ -1472,8 +1470,7 @@ def run_stage_c(
         block_size=cfg.pixel_block_size,
         evidence_logdet=cfg.evidence_logdet,
         evidence_block_size=cfg.evidence_block_size,
-        source_seed_mask=source_seed_mask,
-        source_support_mask=source_seed_mask,
+        arc_mask=arc_mask,
     )
 
     objective = _pixelized_objective(likelihood, cfg.n_live_c, cfg.n_eff_c, cfg)
@@ -1523,7 +1520,7 @@ def run_stage_d(
     full_circle_mask,
     medians_a: dict[str, float],
     medians_c: dict[str, float],
-    source_seed_mask,
+    arc_mask,
     out_dir: Path,
     cfg: PipeConfig,
     *,
@@ -1564,8 +1561,7 @@ def run_stage_d(
         block_size=cfg.pixel_block_size,
         evidence_logdet=cfg.evidence_logdet,
         evidence_block_size=cfg.evidence_block_size,
-        source_seed_mask=source_seed_mask,
-        source_support_mask=source_seed_mask,
+        arc_mask=arc_mask,
     )
 
     objective = _pixelized_objective(likelihood, cfg.n_live_d, cfg.n_eff_d, cfg)
@@ -1664,7 +1660,7 @@ def run_stage_f(
     model_source_d: np.ndarray,
     s1_package: dict,
     stage_b_meta: dict,
-    source_seed_mask,
+    arc_mask,
     out_dir: Path,
     cfg: PipeConfig,
     *,
@@ -1782,8 +1778,7 @@ def run_stage_f(
         block_size=cfg.pixel_block_size,
         evidence_logdet=cfg.evidence_logdet,
         evidence_block_size=cfg.evidence_block_size,
-        source_seed_mask=source_seed_mask,
-        source_support_mask=source_seed_mask,
+        arc_mask=arc_mask,
         adapt_image=adapt_image,
     )
 
@@ -2106,17 +2101,17 @@ def main() -> None:
     )
     lens_sub_a = np.asarray(image_data, dtype=np.float32) - np.asarray(lens_light_a, dtype=np.float32)
 
-    with fits.open(out_dir / "stage_b_source_seed_mask.fits") as hdul:
-        source_seed_mask = np.asarray(hdul[0].data, dtype=bool) | annular_mask
+    with fits.open(out_dir / "stage_b_arc_mask.fits") as hdul:
+        arc_mask = np.asarray(hdul[0].data, dtype=bool) | annular_mask
     stage_c, medians_c, s1_package = run_stage_c(
         lens_sub_a, noise_map, psf_kernel, annular_mask, stage_a, stage_b_meta,
-        source_seed_mask, out_dir, cfg, skip_done=args.skip_done,
+        arc_mask, out_dir, cfg, skip_done=args.skip_done,
     )
     if args.stop_after == "c":
         return
 
     _stage_d, medians_d, _map_d, model_lens_d, model_source_d = run_stage_d(
-        image_data, noise_map, psf_kernel, full_circle_mask, medians_a, medians_c, source_seed_mask,
+        image_data, noise_map, psf_kernel, full_circle_mask, medians_a, medians_c, arc_mask,
         out_dir, cfg, skip_done=args.skip_done,
     )
     if args.stop_after == "d":
@@ -2124,7 +2119,7 @@ def main() -> None:
 
     _, summary_f = run_stage_f(
         image_data, noise_map, psf_kernel, full_circle_mask, stage_c, medians_c, medians_d,
-        model_lens_d, model_source_d, s1_package, stage_b_meta, source_seed_mask,
+        model_lens_d, model_source_d, s1_package, stage_b_meta, arc_mask,
         out_dir, cfg, skip_done=args.skip_done,
     )
 

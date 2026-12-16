@@ -1,4 +1,4 @@
-"""One-time CPU placement on the native image-plane seed region."""
+"""One-time CPU placement on the native image-plane arc region."""
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -23,9 +23,7 @@ def _target(sim, config, mask):
 
 def automatic_anchors(sim, count, config):
     """Approximate the requested anchor density in native pixel units."""
-    mask = np.asarray(sim.source_seed_mask)
-    if mask.all():
-        raise ValueError("Automatic placement requires an unmasked source_seed_mask pixel")
+    mask = np.asarray(sim.arc_mask)
     target = _target(sim, config, mask)
     # Exclude zero-density pixels even when a centroid straddles a gap.
     mask = mask.copy()

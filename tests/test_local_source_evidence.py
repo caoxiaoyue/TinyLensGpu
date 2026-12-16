@@ -88,6 +88,7 @@ def test_ragged_block_score(order, preconditioner):
         weights = convolve2d(
             (~MASK) / NOISE**2, np.asarray(sim.psf_kernel) ** 2, mode="same"
         )
+        weights[MASK] = 0
         curvature = 3.7 * q + f.T @ (weights.ravel()[:, None] * f)
         prior_ld = 16 * np.log(3.7)
         post_ld = 0.0

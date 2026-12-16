@@ -147,8 +147,8 @@ def test_compact_source_precision():
             return np.asarray(obs), np.asarray(jac)
 
     actual, reference = measure(False), measure(True)
-    # Mixed tolerance allows cancellation near zero and accumulation in the
-    # log determinants and residual sum (roughly 42 float32 epsilons).
+    # The final four scalars accumulate over pixels. After clipping the PSF
+    # halo the log evidence in the first trial nearly cancels (about -0.53).
     for name, a, b in zip(("values", "jacobian"), actual, reference):
         print(
             name,
@@ -156,7 +156,8 @@ def test_compact_source_precision():
             np.max(abs(a - b).reshape(2, -1), axis=1),
             np.max((abs(a - b) / (1 + abs(b))).reshape(2, -1), axis=1),
         )
-        np.testing.assert_allclose(a, b, atol=5e-6, rtol=5e-6)
+        np.testing.assert_allclose(a[:, :-4], b[:, :-4], atol=5e-6, rtol=5e-6)
+        np.testing.assert_allclose(a[:, -4:], b[:, -4:], atol=2e-5, rtol=5e-6)
 
 
 def test_invalid_proposals_are_rejected():

@@ -34,6 +34,10 @@ _Avoid_: Search hint, proposal distribution, physical-model improvement
 
 ### Source pixelization
 
+**Arc mask**:
+A fixed image-plane selection defining where pixelized lensed source light may originate before PSF convolution and where automatic source-grid construction samples the image. The selected pixels are a nonempty subset of the fitted pixels. The arc mask does not restrict foreground lens light or where blurred light is measured.
+_Avoid_: Source-plane mask, separate seed and support masks
+
 **Source grid**:
 The set of locations in the physical source plane at which the surface brightness of a pixelized source is represented.
 _Avoid_: Image grid, detector grid

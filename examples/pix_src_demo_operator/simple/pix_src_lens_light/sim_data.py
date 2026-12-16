@@ -6,7 +6,7 @@ Lens light : SersicEllipse (R_sersic=1.0", n_sersic=4.0)
 Source     : Gaussian (sigma=0.15", offset from Einstein ring)
 Image      : 100x100 px, dpix=0.05 "/px (5"x5" field)
 Noise      : Poisson + sky background
-Masks      : Dual masking - data_mask + source_seed_mask
+Masks      : Dual masking - data_mask + arc_mask
 """
 
 import os
@@ -79,12 +79,12 @@ xgrid, ygrid = make_grid_2d(NPIX, DPIX)
 rgrid        = np.sqrt(np.asarray(xgrid)**2 + np.asarray(ygrid)**2)
 # Data mask: circular region covering lensed arc + lens center
 data_mask = rgrid > 2.0
-# Source seed mask: tighter region only covering the lensed arc
+# Source arc mask: tighter region only covering the lensed arc
 arc_image = img_noisy - img_lens_light_ideal
-source_seed_mask= arc_mask_from(arc_image, threshold=2.5)
+arc_mask= arc_mask_from(arc_image, threshold=2.5)
 
-# Ensure source_seed_mask is a subset of data_mask
-source_seed_mask = source_seed_mask | data_mask  # Union: more masked pixels
+# Ensure arc_mask is a subset of data_mask
+arc_mask = arc_mask | data_mask  # Union: more masked pixels
 
 # ------------------------------------------------------------------ #
 # Quick-look plot
@@ -111,20 +111,20 @@ fig.colorbar(im2, ax=axes[0, 2], fraction=0.046, pad=0.04)
 
 # Mask visualizations
 data_mask_viz = np.where(data_mask, 1.0, 0.0)
-seed_mask_viz = np.where(source_seed_mask, 1.0, 0.0)
+arc_mask_viz = np.where(arc_mask, 1.0, 0.0)
 
 im3 = axes[1, 0].imshow(data_mask_viz, origin="lower", extent=extent, cmap="RdYlGn_r", vmin=0, vmax=1)
 axes[1, 0].set_title("Data Mask (red=masked)")
 axes[1, 0].set_xlabel("arcsec")
 
-im4 = axes[1, 1].imshow(seed_mask_viz, origin="lower", extent=extent, cmap="RdYlGn_r", vmin=0, vmax=1)
-axes[1, 1].set_title(f"Source Seed Mask (red=masked, {int((~source_seed_mask).sum())} px)")
+im4 = axes[1, 1].imshow(arc_mask_viz, origin="lower", extent=extent, cmap="RdYlGn_r", vmin=0, vmax=1)
+axes[1, 1].set_title(f"Arc Mask (red=masked, {int((~arc_mask).sum())} px)")
 axes[1, 1].set_xlabel("arcsec")
 
 # Overlay
 overlay = np.zeros((*data_mask.shape, 3))
 overlay[data_mask] = [1, 0, 0]  # Red: data mask
-overlay[source_seed_mask & ~data_mask] = [0, 1, 0]  # Green: seed mask only
+overlay[arc_mask & ~data_mask] = [0, 1, 0]  # Green: arc mask only
 im5 = axes[1, 2].imshow(overlay, origin="lower", extent=extent)
 axes[1, 2].set_title("Mask overlay (red=data, green=seed only)")
 axes[1, 2].set_xlabel("arcsec")
@@ -146,7 +146,7 @@ fits.writeto("data/image.fits", img_noisy.astype(np.float32), overwrite=True)
 fits.writeto("data/noise.fits", noise_map.astype(np.float32), overwrite=True)
 fits.writeto("data/psf.fits",   psf_kernel.astype(np.float32), overwrite=True)
 fits.writeto("data/mask.fits",  data_mask.astype(np.int32),         overwrite=True)
-fits.writeto("data/source_seed_mask.fits", source_seed_mask.astype(np.int32), overwrite=True)
+fits.writeto("data/arc_mask.fits", arc_mask.astype(np.int32), overwrite=True)
 
 print("Saved to data/")
 print("\nTrue parameters:")
@@ -159,4 +159,4 @@ for k, v in SRC_TRUE.items():
 print(f"\nImage: {NPIX}x{NPIX} px,  dpix={DPIX}\"/px")
 print(f"Noise: back_rms={BACK_RMS},  exp_time={EXP_TIME} s")
 print(f"Data mask: {int((~data_mask).sum())} active pixels")
-print(f"Seed mask: {int((~source_seed_mask).sum())} active pixels")
+print(f"Arc mask: {int((~arc_mask).sum())} active pixels")
