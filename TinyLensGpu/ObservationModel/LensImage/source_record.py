@@ -201,6 +201,21 @@ def _restore_strength(settings):
     return parameter
 
 
+def _restore_mixcdf(settings):
+    """Pre-rename v1 records stored excess-SNR parameters without a mode."""
+    mix = dict(settings)
+    if {"seed_power", "seed_snr_threshold"}.issubset(mix):
+        return MixtureCDFConfig(
+            weighting="snr",
+            power=mix.pop("seed_power"),
+            snr_threshold=mix.pop("seed_snr_threshold"),
+            **mix,
+        )
+    if not {"weighting", "power", "snr_threshold"}.issubset(mix):
+        raise ValueError("Incomplete MixCDF weighting settings")
+    return MixtureCDFConfig(**mix)
+
+
 def replay_source_fit(record, *, lens_mass, lens_light=()):
     """Return (likelihood, theta) for evaluate_with_diagnostics(theta).
 
@@ -221,19 +236,10 @@ def replay_source_fit(record, *, lens_mass, lens_light=()):
             raise ValueError(f"Replay requires matching {key} profiles.")
     options = dict(record["source"])
     # Verify the original fingerprint before translating pre-rename v1 records.
-    legacy = "adaptive_reg_weighting" in options
-    if legacy:
+    if "adaptive_reg_weighting" in options:
         options["adaptive_reg_weighting_scheme"] = options.pop("adaptive_reg_weighting")
     if options["mixture_cdf_config"] is not None:
-        mix = dict(options["mixture_cdf_config"])
-        if legacy:
-            if not {"seed_power", "seed_snr_threshold"}.issubset(mix):
-                raise ValueError("Incomplete legacy MixCDF settings")
-            mix.update(weighting="snr", power=mix.pop("seed_power"),
-                       snr_threshold=mix.pop("seed_snr_threshold"))
-        elif not {"weighting", "power", "snr_threshold"}.issubset(mix):
-            raise ValueError("Incomplete MixCDF weighting settings")
-        options["mixture_cdf_config"] = MixtureCDFConfig(**mix)
+        options["mixture_cdf_config"] = _restore_mixcdf(options["mixture_cdf_config"])
     source = PixelizedSourceModel(
         **options, **{k: _restore_strength(v) for k, v in record["strengths"].items()}
     )

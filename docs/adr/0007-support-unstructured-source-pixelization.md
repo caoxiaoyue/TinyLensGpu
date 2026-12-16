@@ -1,5 +1,14 @@
 # Support unstructured source pixelization in both inversion backends
 
+**Placement default superseded:** To make the same arc reference usable when
+switching between MixCDF and unstructured grids, both now default to
+`weighting="brightness"` and `power=1`. This replaces the uniform default
+and the statement below that `adapt_image` alone never enables weighting.
+Automatic anchors now require a reference unless `weighting="uniform"` or
+`"custom"` is selected. Use `"uniform"` for the original magnification-only
+behavior. The optional `source_seed_image` override and the independent
+regularization prior are unchanged. See the [migration guide](../guides/adaptive-source.md).
+
 TinyLensGpu will add `unstructured` alongside `uniform` and `mixture_cdf` in
 `PixelizedSourceModel`. Scattered source nodes allow local refinement around
 separated images without extending refinement along entire coordinate axes.

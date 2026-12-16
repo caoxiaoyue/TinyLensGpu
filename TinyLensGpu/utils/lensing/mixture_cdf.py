@@ -51,7 +51,7 @@ class MixtureCDFConfig:
     def grid(self, n, bbox, beta_x, beta_y, weights):
         """Fit smooth marginal densities and invert at equally spaced unit nodes.
 
-        A single bright ray suffices. With no excess signal the map is uniform
+        One positive weight suffices. With zero total weight the map is uniform
         on the same extent, so the traced array shapes never depend on signal.
         """
         total = jnp.sum(weights)
