@@ -291,7 +291,7 @@ def test_dense_reconstruction_matches_masked_subpixel_brightness(interpolation):
         mode = {} if interpolation is None else {"interpolation": interpolation}
         source = PixelizedSourceModel(
             n, log_lambda_reg=np.log(strength), regularization_type="zero-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
             **mode,
         )
         source.log_lambda_reg.to_static()

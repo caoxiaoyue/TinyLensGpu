@@ -27,7 +27,7 @@ def test_reconstruction_keeps_explicit_double_precision_source_geometry(backend)
         source = PixelizedSourceModel(
             n=3, log_lambda_reg=-3.0,
             regularization_type="second-order", regularization_geometry="pixel",
-            adaptive_reg_weighting="node", strength_prior="historical",
+            adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         source.log_lambda_reg.to_static()
         physical = PhysicalModel(lens_mass=[], source_light=[source], lens_light=[])

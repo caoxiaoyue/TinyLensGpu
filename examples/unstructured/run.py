@@ -48,7 +48,7 @@ def build_model(placement, joint, operator):
         source_grid_type="unstructured",
         n_nodes=NODES,
         unstructured_config=UnstructuredConfig(
-            placement=placement,
+            weighting=placement,
             power=1,
             mixing_fraction=0.5,
             seed=41,

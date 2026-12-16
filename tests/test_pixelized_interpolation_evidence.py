@@ -73,7 +73,7 @@ def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
         noise = 0.04 + 0.006 * x + 0.003 * y
         source = PixelizedSourceModel(
             n, regularization_type="first-order", interpolation=interpolation,
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         source.log_lambda_reg.to_static(np.log(strength))
         physical = PhysicalModel(lens_mass=[], source_light=[source], lens_light=[])
@@ -123,7 +123,7 @@ def test_ordinary_evidence_uses_native_data_and_prior_tile_determinants(
         )
         exact = _evidence(dense_loss, sigma, _logdet(prior), _logdet(posterior))
         np.testing.assert_allclose(dense.log_evidence, exact, atol=1e-10, rtol=0)
-        regularizer = FiniteDifferenceRegularization(n, "first-order", adaptive_reg_weighting="node")
+        regularizer = FiniteDifferenceRegularization(n, "first-order", adaptive_reg_weighting_scheme="node")
 
         rows = []
         for width in (2, 4):

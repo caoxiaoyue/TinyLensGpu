@@ -12,11 +12,11 @@ def test_explicit_historical_prior_and_global_strength():
     source = PixelizedSourceModel(
         3, log_lambda_reg=np.log(7.0), strength_prior="historical",
         regularization_geometry="pixel", regularization_type="second-order",
-        adaptive_reg_weighting="node",
+        adaptive_reg_weighting_scheme="node",
     )
     assert source.regularization_geometry == "pixel"
     assert source.regularization_type == "second-order"
-    assert source.adaptive_reg_weighting == "node"
+    assert source.adaptive_reg_weighting_scheme == "node"
     prior = source.regularization()
     # Constant brightness has only four length-three endpoint anchors.
     np.testing.assert_allclose(prior.quadratic_form_free(jnp.ones(9)), 84.0)
@@ -96,7 +96,7 @@ def test_uniform_prior(geometry, weighting, order, name, envelope, rho):
             log_lambda_reg=np.log(7.0),
             regularization_type=name,
             regularization_geometry=geometry,
-            adaptive_reg_weighting=weighting,
+            adaptive_reg_weighting_scheme=weighting,
             adaptive_reg_rho=rho,
             adaptive_reg_envelope=envelope,
         )
@@ -139,7 +139,7 @@ def test_dynamic_strength_scale_and_extent_gradients(weighting, envelope):
             log_lambda_reg=np.log(7.0),
             regularization_type="second-order",
             regularization_geometry="metric_energy",
-            adaptive_reg_weighting=weighting,
+            adaptive_reg_weighting_scheme=weighting,
             adaptive_reg_envelope=envelope,
             adaptive_reg_rho=rho,
         )
@@ -170,7 +170,7 @@ def test_dynamic_strength_scale_and_extent_gradients(weighting, envelope):
     "key,value",
     [
         ("regularization_geometry", "angular"),
-        ("adaptive_reg_weighting", "center"),
+        ("adaptive_reg_weighting_scheme", "center"),
         ("adaptive_reg_envelope", "linear"),
         ("regularization_type", "third-order"),
         ("adaptive_reg_rho", np.nan),
@@ -201,7 +201,7 @@ def test_missing_metric_box():
     "selection",
     [
         {"regularization_geometry": "metric_energy"},
-        {"adaptive_reg_weighting": "derivative"},
+        {"adaptive_reg_weighting_scheme": "derivative"},
     ],
 )
 def test_operator_evidence_cannot_silently_substitute_historical_prior(selection):
@@ -215,7 +215,7 @@ def test_operator_evidence_cannot_silently_substitute_historical_prior(selection
             "uniform",
             selection.get("regularization_geometry", "pixel"),
             2,
-            selection.get("adaptive_reg_weighting", "node"),
+            selection.get("adaptive_reg_weighting_scheme", "node"),
         )
         fit = model(*args, backend=PixelizedImageProbModelOperator, solver_type="pcg")
         fit.pcg_rtol = 1e-10
@@ -230,7 +230,7 @@ def test_reflection_and_sampled_global_strength(weighting):
             4,
             log_lambda_reg=0.0,
             regularization_geometry="metric_energy",
-            adaptive_reg_weighting=weighting,
+            adaptive_reg_weighting_scheme=weighting,
             adaptive_reg_rho=3.0,
         )
         source.log_lambda_reg.to_dynamic()

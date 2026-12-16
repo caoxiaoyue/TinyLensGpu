@@ -107,7 +107,7 @@ def prepare(args):
                 lambda_source=0.3,
                 lambda_potential=0.02,
                 source_regularization="zero-order",
-                regularization_geometry="pixel", adaptive_reg_weighting="node",
+                regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
                 block_size=7,
                 macro=dict(kind="zero"),
                 initialization="fixed four truth source nodes; zero potential",
@@ -153,7 +153,7 @@ def prepare(args):
             )
             n = int(args.case.removeprefix("scientific"))
             cfg["name"] = args.case
-            cfg.update(regularization_geometry="pixel", adaptive_reg_weighting="node")
+            cfg.update(regularization_geometry="pixel", adaptive_reg_weighting_scheme="node")
             if n != 200:
                 side, h, k, tile, cap = {
                     32: (17, 0.15, 5, 8, 128),
@@ -499,7 +499,7 @@ def worker(args):
             lambda_amplitude=cfg["lambda_amplitude"],
             source_regularization=cfg["source_regularization"],
             regularization_geometry=cfg["regularization_geometry"],
-            adaptive_reg_weighting=cfg["adaptive_reg_weighting"],
+            adaptive_reg_weighting_scheme=cfg["adaptive_reg_weighting_scheme"],
             solve_rtol=solve_rtol,
         )
         if args.algorithm == "single_step":

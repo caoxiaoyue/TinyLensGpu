@@ -180,7 +180,7 @@ def test_nested_iterative_evaluation_preserves_explicit_precision_and_defaults(
         np.full(4, 5.0),
         lambda_amplitude=1e8,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
     )
     with jax.experimental.enable_x64(dtype != "float64"):
         before = jax.config.x64_enabled

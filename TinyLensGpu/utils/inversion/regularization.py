@@ -243,7 +243,7 @@ class FiniteDifferenceRegularization:
     regularization_type : str
         Regularization family: ``"zero-order"``, ``"first-order"``, or
         ``"second-order"``.
-    adaptive_reg_weighting : str
+    adaptive_reg_weighting_scheme : str
         ``"node"`` (historical) differences the scaled brightness.
         ``"derivative"`` (default) weights each squared physical difference or anchor
         by the geometric mean of participating squared scale factors.
@@ -257,11 +257,11 @@ class FiniteDifferenceRegularization:
         n: int,
         regularization_type: str,
         *,
-        adaptive_reg_weighting: str = "derivative",
+        adaptive_reg_weighting_scheme: str = "derivative",
     ) -> None:
-        if adaptive_reg_weighting not in ("node", "derivative"):
-            raise ValueError(f"Unsupported adaptive_reg_weighting: {adaptive_reg_weighting!r}.")
-        self.adaptive_reg_weighting = adaptive_reg_weighting
+        if adaptive_reg_weighting_scheme not in ("node", "derivative"):
+            raise ValueError(f"Unsupported adaptive_reg_weighting_scheme: {adaptive_reg_weighting_scheme!r}.")
+        self.adaptive_reg_weighting_scheme = adaptive_reg_weighting_scheme
         self.n = int(n)
         if self.n < 2:
             raise ValueError("n must be at least 2.")
@@ -343,7 +343,7 @@ class FiniteDifferenceRegularization:
     def _weights_derivatives(self, scale):
         return (
             scale is not None
-            and self.adaptive_reg_weighting == "derivative"
+            and self.adaptive_reg_weighting_scheme == "derivative"
             and self.regularization_type != "zero-order"
         )
 

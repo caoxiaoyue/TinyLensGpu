@@ -13,7 +13,7 @@ def moving_prior(scale):
         7,
         "second-order",
         regularization_geometry="metric_energy",
-        adaptive_reg_weighting="derivative",
+        adaptive_reg_weighting_scheme="derivative",
         source_bbox=None,
         source_axes=(np.linspace(0, 1, 7) ** 1.4, np.linspace(0, 1, 7) ** 1.2),
         scale=scale,

@@ -86,7 +86,7 @@ The physical strengths passed to `fit` are positive **direct values**.
 `lambda_potential` multiplies fourth differences. The single-step and GN/LM
 constructors fix `lambda_amplitude` for their fits and search candidates.
 Direct construction defaults to `source_regularization="first-order"`,
-`regularization_geometry="metric_energy"` and `adaptive_reg_weighting="derivative"`.
+`regularization_geometry="metric_energy"` and `adaptive_reg_weighting_scheme="derivative"`.
 Zero and second orders are also supported. For earlier fits see the
 [source prior migration](../validation/source-default-migration.md). Full native image and
 noise arrays must match the simulator shape. Only selected pixels must be
@@ -125,7 +125,7 @@ at corrected rays while keeping the grid fixed.
 
 For manual construction, pass `result.source_bbox` unchanged to the renderer.
 Converting it to a plain tuple discards a MixCDF map. All three fitters
-accept `regularization_geometry`, `adaptive_reg_weighting` and a fixed positive
+accept `regularization_geometry`, `adaptive_reg_weighting_scheme` and a fixed positive
 `source_scale` vector of length `source_n**2`. The source scale is the node
 amplitude factor from `diagnostics.regularization_scale.ravel()`. It excludes
 the global `lambda_source`, which the fit applies once.

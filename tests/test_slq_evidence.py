@@ -105,7 +105,7 @@ def _make_problem(*, n_src=12, reg_type="first-order", adaptive_rho=0.0, with_le
         regularization_type=reg_type,
         interpolation="cubic_hermite",
         adaptive_reg_rho=adaptive_rho,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
 
@@ -129,7 +129,7 @@ def _make_one_observed_pixel(n_src, reg_type, sigma, dtype):
     src = PixelizedSourceModel(
         n=n_src, log_lambda_reg=ParamU("log_lambda_reg", 0.0),
         regularization_type=reg_type, interpolation="bilinear",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
@@ -165,7 +165,7 @@ def test_cyclic_reduction_exact_against_dense_cholesky(reg_type, n):
         span = jnp.asarray(n - 1, dtype=jnp.float64)
         lam = jnp.asarray(0.07, dtype=jnp.float64)
         d_2d = jnp.asarray(rng.uniform(0.5, 20.0, size=(n, n)), dtype=jnp.float64)
-        reg = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
+        reg = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting_scheme="node")
         r_dense = reg.matrix(scale=None, dtype=jnp.float64)
         p_dense = jnp.diag(d_2d.ravel()) + lam * r_dense
         p_dense = 0.5 * (p_dense + p_dense.T)
@@ -836,7 +836,7 @@ def test_second_order_slq_empty_map_and_near_zero_curvature_f32():
         regularization_type="second-order",
         interpolation="cubic_hermite",
         adaptive_reg_rho=5.5,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
@@ -939,7 +939,7 @@ def test_zero_order_slq_single_pixel_weak_reg_f32_exact_and_monotone():
         log_lambda_reg=ParamU("log_lambda_reg", -8.0),
         regularization_type="zero-order",
         interpolation="bilinear",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
@@ -1120,7 +1120,7 @@ def test_zero_order_slq_resolves_rank_one_across_noise_scales(gk_steps, sigma):
         src = PixelizedSourceModel(
             n=8, log_lambda_reg=ParamU("log_lambda_reg", 0.0),
             regularization_type="zero-order", interpolation="bilinear",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         src.log_lambda_reg.to_dynamic()
         phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
@@ -1156,7 +1156,7 @@ def test_zero_order_exact_source_support_with_psf_and_nonuniform_noise(central_c
     with jax.experimental.enable_x64(False):
         src = PixelizedSourceModel(
             n=12, log_lambda_reg=ParamU("log_lambda_reg", ll), regularization_type="zero-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         src.log_lambda_reg.to_dynamic()
         phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
@@ -1193,7 +1193,7 @@ def test_zero_order_gk_stops_at_the_identity_on_many_active_nodes(gk_steps):
     with jax.experimental.enable_x64(False):
         src = PixelizedSourceModel(
             n=10, log_lambda_reg=ParamU("log_lambda_reg", ll), regularization_type="zero-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         src.log_lambda_reg.to_dynamic()
         phys = PhysicalModel(lens_mass=[Shear(0.0, 0.0)], source_light=[src], lens_light=[])
@@ -1275,7 +1275,7 @@ def test_single_pixel_slq_weak_reg_matches_analytic(
         log_lambda_reg=ParamU("log_lambda_reg", log_lambdas[0]),
         regularization_type=reg_type,
         interpolation="bilinear",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
@@ -1297,7 +1297,7 @@ def test_single_pixel_slq_weak_reg_matches_analytic(
     # (0.25 on the four central nodes), prior precision lambda * R.
     # logE = -0.5 * log(2 * pi * (sigma^2 + w^T R^{-1} w / lambda)).
     with jax.experimental.enable_x64():
-        reg = FiniteDifferenceRegularization(n_src, reg_type, adaptive_reg_weighting="node")
+        reg = FiniteDifferenceRegularization(n_src, reg_type, adaptive_reg_weighting_scheme="node")
         r_dense = np.asarray(reg.matrix(scale=None, dtype=jnp.float64), dtype=np.float64)
     w_2d = np.zeros((n_src, n_src), dtype=np.float64)
     w_2d[n_src // 2 - 1 : n_src // 2 + 1, n_src // 2 - 1 : n_src // 2 + 1] = 0.25
@@ -1332,7 +1332,7 @@ def test_single_pixel_slq_weak_reg_matches_analytic(
 
 def _tiny_zero_order_logdet(log_lam, rows):
     sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
-    reg = FiniteDifferenceRegularization(4, "zero-order", adaptive_reg_weighting="node")
+    reg = FiniteDifferenceRegularization(4, "zero-order", adaptive_reg_weighting_scheme="node")
     bbox = (-0.7, 0.7, -0.7, 0.7)
     reg_data = reg.make_reg_data(scale=None)
     estimator = ProbingSLQLogdet(sim, reg, jnp.ones(rows.shape[0], dtype=rows.dtype))
@@ -1386,7 +1386,7 @@ def test_tiny_exact_design_preserves_nullspace_of_distinct_dependent_rows():
 @pytest.mark.parametrize("repeats, strong, weak", [(1, 1.0, 2e-8), (3, 250.0, 2e-9)])
 def test_tiny_exact_design_keeps_a_small_independent_direction(repeats, strong, weak):
     sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
-    reg = FiniteDifferenceRegularization(4, "zero-order", adaptive_reg_weighting="node")
+    reg = FiniteDifferenceRegularization(4, "zero-order", adaptive_reg_weighting_scheme="node")
     bbox = (-0.7, 0.7, -0.7, 0.7)
     reg_data = reg.make_reg_data(scale=None)
     ll = -49.0
@@ -1414,7 +1414,7 @@ def test_tiny_exact_repeated_observations_preserve_rank_and_gradient():
     src = PixelizedSourceModel(
         n=4, log_lambda_reg=ParamU("log_lambda_reg", ll),
         regularization_type="zero-order", interpolation="bilinear",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=[Shear(1.0, 0.0)], source_light=[src], lens_light=[])
@@ -1440,7 +1440,7 @@ def test_tiny_exact_repeated_observations_preserve_rank_and_gradient():
 def test_tiny_zero_design_extreme_strength_has_zero_logdet_gradient():
     """Without source sensitivity the exact ratio and both derivatives vanish."""
     sim = SimpleNamespace(source_n=4, n_source_pixels=16, reg_type="zero-order")
-    reg = FiniteDifferenceRegularization(4, "zero-order", adaptive_reg_weighting="node")
+    reg = FiniteDifferenceRegularization(4, "zero-order", adaptive_reg_weighting_scheme="node")
     bbox = (-0.7, 0.7, -0.7, 0.7)
     reg_data = reg.make_reg_data(scale=None)
 
@@ -1527,7 +1527,7 @@ def _make_dense_ring_problem(*, n_src: int, rho: float, log_lambda: float):
         regularization_type="second-order",
         interpolation="cubic_hermite",
         adaptive_reg_rho=rho,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
@@ -1961,7 +1961,7 @@ def test_zero_order_vmap_skips_supported_logdet_and_handles_mixed_chunks(monkeyp
         log_lambda_reg=ParamU("log_lambda_reg", -2.0),
         regularization_type="zero-order",
         interpolation="bilinear",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
@@ -2497,7 +2497,7 @@ def test_second_order_cr_guard_accepts_sparse_einstein_ring_and_matches_float64(
         regularization_type="second-order",
         interpolation="cubic_hermite",
         adaptive_reg_rho=0.0,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=[sie], source_light=[src], lens_light=[])
@@ -3287,7 +3287,7 @@ def test_slq_small_and_large_grid_rejects_overflowed_scale_with_nan_grad(
             regularization_type=reg_type,
             adaptive_reg_rho=ParamU("adaptive_reg_rho", 2.0),
             adaptive_reg_envelope=envelope,
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         src.log_lambda_reg.to_dynamic()
         src.adaptive_reg_rho.to_dynamic()

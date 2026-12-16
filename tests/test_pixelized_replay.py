@@ -15,7 +15,7 @@ from TinyLensGpu.PhysicalModel import PhysicalModel, PixelizedSourceModel, Shear
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig
 
 
-def make_fit(adaptive, fixed=None):
+def make_fit(adaptive, fixed=None, *, mix_config=None):
     image = np.arange(36, dtype=np.float32).reshape(6, 6) / 36
     mask = np.eye(6, dtype=bool)
     source = PixelizedSourceModel(
@@ -24,11 +24,11 @@ def make_fit(adaptive, fixed=None):
         strength_prior="calibrated" if adaptive else "historical",
         regularization_geometry="metric_energy" if adaptive else "pixel",
         regularization_type="first-order" if adaptive else "second-order",
-        adaptive_reg_weighting="derivative" if adaptive else "node",
+        adaptive_reg_weighting_scheme="derivative" if adaptive else "node",
         adaptive_reg_envelope="pow1",
         adaptive_reg_rho=1.2,
         source_grid_type="mixture_cdf" if adaptive else "uniform",
-        mixture_cdf_config=MixtureCDFConfig(kernels_per_axis=5) if adaptive else None,
+        mixture_cdf_config=(mix_config or MixtureCDFConfig(kernels_per_axis=5)) if adaptive else None,
         adaptive_reg_projection_n=3,
         interpolation="cubic_hermite",
     )
@@ -76,6 +76,26 @@ def test_replay_fitted_source(adaptive):
     np.testing.assert_allclose(repeated.log_evidence, result.log_evidence, rtol=2e-6)
 
 
+def test_replay_pre_rename_mixcdf_preserves_snr_weights():
+    from TinyLensGpu.utils.provenance import artifact_fingerprint
+
+    config = MixtureCDFConfig(weighting="snr", power=2, snr_threshold=1.5)
+    fit = make_fit(True, mix_config=config)
+    _, diagnostics = fit.evaluate_with_diagnostics(jnp.array([0.7]))
+    record = dict(diagnostics.source_record)
+    source = record["source"]
+    source["adaptive_reg_weighting"] = source.pop("adaptive_reg_weighting_scheme")
+    mix = source["mixture_cdf_config"]
+    mix.pop("weighting")
+    mix["seed_power"] = mix.pop("power")
+    mix["seed_snr_threshold"] = mix.pop("snr_threshold")
+    record.pop("fingerprint")
+    record["fingerprint"] = artifact_fingerprint(record)
+    replay, _ = replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+    assert replay.source_model.mixture_cdf_config == config
+    assert "seed_power" in mix
+
+
 def test_strength_transfer_requires_original_convention():
     fit = make_fit(False)
     samples, weights = np.array([[0.4], [0.7]]), np.array([0.3, 0.7])
@@ -93,7 +113,7 @@ def test_strength_transfer_requires_original_convention():
             log_lambda_reg=strength,
             regularization_geometry="pixel",
             regularization_type="second-order",
-            adaptive_reg_weighting="node",
+            adaptive_reg_weighting_scheme="node",
             adaptive_reg_envelope="pow1",
             adaptive_reg_projection_n=3,
             interpolation="cubic_hermite",
@@ -122,7 +142,7 @@ def test_fixed_mixcdf_replay_preserves_map_and_rejects_incomplete_record():
     replay = model.evaluate(theta)
     np.testing.assert_allclose(replay.source_pixels, result.source_pixels, atol=2e-6)
     np.testing.assert_allclose(replay.log_evidence, result.log_evidence, rtol=2e-6)
-    record["source"].pop("adaptive_reg_weighting")
+    record["source"].pop("adaptive_reg_weighting_scheme")
     with pytest.raises(ValueError, match="source record"):
         replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
 
@@ -146,7 +166,7 @@ def test_fresh_uniform_fit_records_resolved_defaults(backend):
     assert record["source"] == dict(
         n=4, source_grid_type="uniform", mixture_cdf_config=None,
         interpolation="bilinear", regularization_geometry="metric_energy",
-        regularization_type="first-order", adaptive_reg_weighting="derivative",
+        regularization_type="first-order", adaptive_reg_weighting_scheme="derivative",
         adaptive_reg_envelope="asinh", adaptive_reg_projection_n=4,
     )
     replay, theta = replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
@@ -163,7 +183,7 @@ def test_legacy_record_cannot_inherit_new_defaults():
     record.pop("fingerprint")
     # Simulate a producer whose own intact schema omitted the convention.
     record["source"] = dict(record["source"])
-    record["source"].pop("adaptive_reg_weighting")
+    record["source"].pop("adaptive_reg_weighting_scheme")
     record["fingerprint"] = artifact_fingerprint(record)
     with pytest.raises(ValueError, match="source record"):
         replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])

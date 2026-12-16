@@ -154,7 +154,7 @@ def test_dense_slacs_stage_transition_and_plot_data(
     assert settings == likelihood.source_model.source_settings
     assert settings["regularization_type"] == "second-order"
     assert settings["regularization_geometry"] == "metric_energy"
-    assert settings["adaptive_reg_weighting"] == "derivative"
+    assert settings["adaptive_reg_weighting_scheme"] == "derivative"
     np.testing.assert_array_equal(payload_m["samples"], samples)
     plot = tmp_path / "stage_m_model.png"
     assert plot.exists()

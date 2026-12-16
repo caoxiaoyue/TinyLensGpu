@@ -18,7 +18,7 @@ from TinyLensGpu.PhysicalModel import (
     Shear,
 )
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceModel
-from TinyLensGpu.utils.lensing import UnstructuredConfig
+from TinyLensGpu.utils.lensing import MixtureCDFConfig, UnstructuredConfig
 
 SCALE = 0.07
 Y, X = (np.indices((32, 32)) - 15.5) * SCALE
@@ -95,7 +95,7 @@ def build(image, sigma, ref, lens, side, method, **settings):
     else:
         placement, prior = method.split("_")
         config = {
-            "placement": placement,
+            "weighting": placement,
             "first_order_method": prior,
             "seed": settings.pop("anchor_seed", 41),
             "power": 1,
@@ -112,6 +112,8 @@ def build(image, sigma, ref, lens, side, method, **settings):
             "source_grid_type": "unstructured",
             "unstructured_config": UnstructuredConfig(**config),
         }
+    if method == "mixture_cdf":
+        options["mixture_cdf_config"] = MixtureCDFConfig(weighting="snr", power=2)
     source = PixelizedSourceModel(log_lambda_reg=0.0, **options)
     source.log_lambda_reg.to_dynamic()
     physical = PhysicalModel(

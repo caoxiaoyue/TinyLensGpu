@@ -366,7 +366,7 @@ def test_operator_float32_matches_float64_coupled_reference_without_changing_def
         np.asarray(reference_problem.initial_values[:4]),
         lambda_amplitude=20.0,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         solve_rtol=1e-5,
         solve_atol=1e-6,
     )

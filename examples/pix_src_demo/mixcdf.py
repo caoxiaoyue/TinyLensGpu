@@ -27,7 +27,7 @@ def reconstruct(*, n=16, projection_n=None, nsub=4, fixed_grid=None, theta_E=0.6
         regularization_geometry="metric_energy",
         regularization_type="first-order",
         log_lambda_reg=np.log(10.0),
-        adaptive_reg_weighting="derivative",
+        adaptive_reg_weighting_scheme="derivative",
         adaptive_reg_rho=2.0,
         adaptive_reg_projection_n=projection_n,
     )

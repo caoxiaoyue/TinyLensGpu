@@ -17,12 +17,20 @@ def test_native_seed_weight_is_shared_in_subgrid_raster_order():
         mixing_fraction=0.85,
         kernels_per_axis=24,
         bandwidth_multiplier=1.2,
-        seed_snr_threshold=2,
-        seed_power=2,
+        weighting="brightness",
+        snr_threshold=2,
+        power=1,
     )
     reference = np.array([[8, 5], [100, 1]])
     noise = np.array([[2, 1], [1, 1]])
     mask = np.array([[False, False], [True, False]])
+    np.testing.assert_array_equal(config.seed_weights(reference, None, mask), [8, 5, 1])
+    np.testing.assert_array_equal(config.seed_weights(-reference, None, mask), [0, 0, 0])
+    uniform = MixtureCDFConfig(weighting="uniform")
+    np.testing.assert_array_equal(uniform.seed_weights(None, None, mask, 2), np.full(12, 0.25))
+    with pytest.raises(ValueError, match="weighting"):
+        MixtureCDFConfig(weighting="custom")
+    config = MixtureCDFConfig(weighting="snr", power=2)
     for nsub in (1, 2, 4):
         weights = config.seed_weights(reference, noise, mask, nsub)
         np.testing.assert_allclose(
@@ -101,6 +109,19 @@ def _model(reference, interpolation="bilinear", backend=None, *,
         source_bbox_padding=0.08,
         **kwargs,
     )
+
+
+@pytest.mark.integration
+def test_uniform_image_weights_need_no_reference_and_still_follow_rays():
+    options = dict(mixture_cdf_config=MixtureCDFConfig(weighting="uniform"))
+    model = _model(None, source_options=options)
+    theta = jnp.array([0.137])
+    grid = model.evaluate(theta).source_grid
+    constant = _model(np.ones((7, 7))).evaluate(theta).source_grid
+    np.testing.assert_allclose(grid.x_axis, constant.x_axis)
+    assert not np.allclose(np.diff(grid.x_axis), np.diff(grid.x_axis)[0])
+    with pytest.raises(ValueError, match="adapt_image"):
+        _model(None, source_options=options, rho=1.0)
 
 
 @pytest.mark.integration

@@ -43,7 +43,7 @@ def _problem(*, dtype="float64", lambda_amplitude=0.4, solve_rtol=None):
             gradient,
             lambda_amplitude=lambda_amplitude,
             source_regularization="zero-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
             initialization_provenance={"source": "analytic mock gradient"},
             solve_rtol=solve_rtol,
         ),

@@ -128,7 +128,7 @@ class PixelizedImageProbModel(ck.Module):
         by image-plane centroidal Voronoi relaxation on unmasked
         source_seed_mask pixels (the fitted pixels by default). The seed
         in UnstructuredConfig controls initialization. Noise, adapt_image,
-        PSF halo and nsub do not affect default uniform placement.
+        PSF halo and nsub do not affect explicit uniform placement.
     source_seed_weights : array_like, optional
         Nonnegative native pixel weights for custom placement.
     source_seed_image : array_like, optional
@@ -149,10 +149,10 @@ class PixelizedImageProbModel(ck.Module):
         Fixed, PSF-convolved reference source arc on the native image grid.
         At each mass proposal the active subpixel rays project its brightness
         onto the current source nodes. Required for adaptive rho, including
-        dynamic rho initialized at zero. Dynamic MixCDF also requires it.
-        Each seed pixel contributes its positive excess signal-to-noise raised
-        to the configured power, shared among its rays. A single bright pixel
-        is sufficient. With no excess the grid is uniform on the seed extent.
+        dynamic rho initialized at zero. Dynamic MixCDF requires a reference
+        for brightness (default) and SNR weighting, but not uniform weighting.
+        Each seed pixel shares its weight equally among its rays. Zero total
+        weight produces uniform source spacing on the seed extent.
         An empty seed mask cannot define an extent and is rejected.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
@@ -240,7 +240,7 @@ class PixelizedImageProbModel(ck.Module):
         )
         object.__setattr__(self, "_prepared", _DensePrepared())
         self._weighted_differences = (
-            self.source_model.adaptive_reg_weighting == "derivative"
+            self.source_model.adaptive_reg_weighting_scheme == "derivative"
             and self.source_model.regularization_type != "zero-order"
             and self._adapt_brightness is not None
         )
@@ -249,7 +249,7 @@ class PixelizedImageProbModel(ck.Module):
         self.reg_builder = None
         if self.source_model.regularization_geometry == "pixel" and not self._weighted_differences:
             self.reg_builder = FiniteDifferenceRegularization(
-                int(self.source_model.n), self.reg_type, adaptive_reg_weighting="node"
+                int(self.source_model.n), self.reg_type, adaptive_reg_weighting_scheme="node"
             )
             self.reg_builder._prepare_dense_operators()
 

@@ -24,7 +24,7 @@ def weighted(method, weighting, *, dense=False, projection=None, **kwargs):
         seed=IMAGE,
         reference=IMAGE[::-1],
         adaptive_reg_rho=dynamic_rho(),
-        adaptive_reg_weighting=weighting,
+        adaptive_reg_weighting_scheme=weighting,
         adaptive_reg_projection_n=projection,
         operator_options=None if dense else kwargs,
     )
@@ -117,7 +117,7 @@ def test_large_weighted_likelihood_uses_local_storage(method, weighting):
                 chunk_size=128,
                 reg_bandwidth_scale=3,
             ),
-            adaptive_reg_weighting=weighting,
+            adaptive_reg_weighting_scheme=weighting,
             adaptive_reg_rho=dynamic_rho(),
             log_lambda_reg=np.log(0.1),
         )
@@ -152,7 +152,7 @@ def test_zero_rho_recovers_unweighted_uniform_placement(method, weighting):
         model = fit(
             method,
             adaptive_reg_rho=dynamic_rho(),
-            adaptive_reg_weighting=weighting,
+            adaptive_reg_weighting_scheme=weighting,
             operator_options={"preconditioner_type": "block", "block_size": 4},
         )
         plain = fit(method, reference=None, operator_options={}).evaluate()
@@ -164,7 +164,7 @@ def test_zero_rho_recovers_unweighted_uniform_placement(method, weighting):
         np.testing.assert_allclose(off.log_evidence, plain.log_evidence, atol=1e-6)
         np.testing.assert_allclose(on.source_grid.nodes, plain.source_grid.nodes)
         assert not np.allclose(on.source_pixels, plain.source_pixels)
-        dense = fit(method, adaptive_reg_rho=1.2, adaptive_reg_weighting=weighting)
+        dense = fit(method, adaptive_reg_rho=1.2, adaptive_reg_weighting_scheme=weighting)
         np.testing.assert_allclose(
             on.log_evidence, dense.evaluate().log_evidence, atol=1e-6
         )

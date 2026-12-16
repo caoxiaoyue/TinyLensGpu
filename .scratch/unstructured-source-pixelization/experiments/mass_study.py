@@ -21,7 +21,7 @@ from TinyLensGpu.PhysicalModel import (
     Shear,
 )
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceModel
-from TinyLensGpu.utils.lensing import UnstructuredConfig
+from TinyLensGpu.utils.lensing import MixtureCDFConfig, UnstructuredConfig
 
 RADIUS, SLOPE = 0.55, 2.08
 LIMITS = np.log([1e-3, 1e5]).tolist()
@@ -99,7 +99,7 @@ def build(
             "source_grid_type": "unstructured",
             "n_nodes": side**2,
             "unstructured_config": UnstructuredConfig(
-                placement=placement,
+                weighting=placement,
                 seed=41,
                 power=1,
                 mixing_fraction=0.8,
@@ -114,10 +114,12 @@ def build(
         }
         if defaults:
             grid["unstructured_config"] = UnstructuredConfig(
-                placement=placement, first_order_method=method
+                weighting=placement, power=2, first_order_method=method
             )
     else:
         grid = {"n": side, "source_grid_type": method, "interpolation": "cubic_hermite"}
+        if method == "mixture_cdf":
+            grid["mixture_cdf_config"] = MixtureCDFConfig(weighting="snr", power=2)
     source = PixelizedSourceModel(
         **grid,
         regularization_type="first-order",
@@ -129,7 +131,7 @@ def build(
             limits=LIMITS,
         ),
         adaptive_reg_rho=ParamU("adaptive_reg_rho", 1.5),
-        adaptive_reg_weighting=weighting,
+        adaptive_reg_weighting_scheme=weighting,
         adaptive_reg_envelope="asinh",
     )
     source.log_lambda_reg.to_dynamic()

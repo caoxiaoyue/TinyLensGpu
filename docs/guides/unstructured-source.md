@@ -29,7 +29,7 @@ mass.theta_E.to_dynamic()
 source = PixelizedSourceModel(
     source_grid_type="unstructured", n_nodes=32,
     unstructured_config=UnstructuredConfig(
-        seed=41, bandwidth_scale=5, reg_bandwidth_scale=4,
+        weighting="uniform", seed=41, bandwidth_scale=5, reg_bandwidth_scale=4,
         max_neighbors=32, max_reg_neighbors=32, chunk_size=64,
         first_order_method="graph", first_order_damping=0.001,
     ),
@@ -87,17 +87,18 @@ values, valid = result.rasterize_source((80, 80), extent=(-1, 1, -1, 1))
 
 ## Placement and support
 
-Uniform image-area placement with seed 0 is dynamic. The same image-plane
+Set `weighting="uniform"` for equal image-area placement without a reference. The same image-plane
 anchors are back-projected at every proposal, independent of noise and
 `nsub`. Pass either `image_plane_anchors` of shape (N, 2) to replay them
 or `fixed_source_grid=result.source_grid` to freeze the fitted projection.
 You can also supply `UnstructuredGrid(nodes=..., areas=...)` from
 `TinyLensGpu.utils.lensing`. Omit areas to estimate them. Rays still move.
 
-For `placement="brightness"`, use a foreground-cleaned `source_seed_image`
-when possible. At fixed mass on the 32² mocks, start with `power=1`,
+The default `weighting="brightness"` uses `power=1` and `mixing_fraction=0.8`.
+Use a foreground-cleaned `adapt_image` or override it for placement only with
+`source_seed_image`. At fixed mass on the 32² mocks, start with `power=1`,
 `mixing_fraction=0.5`, `seed=41`, bandwidths 5 and 8 and full small-grid
-capacities. The generic fraction 0.8 and power 2 can leave gaps.
+capacities. The earlier fraction 0.8 and power 2 can leave gaps.
 Brightness raises positive intensity to the chosen power. SNR
 (`"snr"`) divides by positive noise and subtracts `snr_threshold`
 (default 2) before clipping and exponentiation. Both fall back to

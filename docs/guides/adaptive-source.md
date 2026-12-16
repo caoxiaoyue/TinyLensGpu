@@ -39,26 +39,46 @@ strength and solver fixed for this diagnostic. Refit strength for inference.
 | Reference projection | `adaptive_reg_projection_n` defaults to n. Choose an integer ≥2 for a separate projection grid. The model resamples brightness in computational coordinates before applying the envelope. |
 | Image integration | `nsub=4` on the probability model uses 16 rays per native pixel. The library default is 1 per axis. Ray sampling also affects the inferred geometry and projection. Freeze the grid to hold node placement constant. |
 
-For dynamic MixCDF supply a finite native PSF-convolved reference arc as
-`adapt_image` and positive noise on seed pixels, even at
-`adaptive_reg_rho=0`. Remove foreground light from the reference for real
-data. Use `mask` for the post-PSF fit, `source_seed_mask` for grid construction
+Dynamic MixCDF and automatic unstructured anchors default to
+`weighting="brightness"`, `power=1.0` and `snr_threshold=2.0`.
+Supply a finite native PSF-convolved reference arc as `adapt_image` for
+brightness or SNR weighting, even at `adaptive_reg_rho=0`. Remove foreground
+light from the reference for real data.
+
+| `weighting` | Native pixel weight before mixing |
+| --- | --- |
+| `brightness` | `max(I, 0) ** power` |
+| `snr` | `max(I / noise_map - snr_threshold, 0) ** power` |
+| `uniform` | 1 per eligible image pixel; no reference required for placement |
+
+Equal image-plane weights still follow the distribution of back-projected rays.
+They do not imply uniform source spacing. Luminosity-weighted regularization
+requires `adapt_image` regardless of placement mode.
+
+Use `mask` for the post-PSF fit, `source_seed_mask` for grid construction
 and `source_support_mask` for pre-PSF emission. True excludes a pixel.
 A truncated support can suppress real light that spreads into fitted pixels.
 
 The static `mixture_cdf_config` accepts `MixtureCDFConfig` from
-`TinyLensGpu.utils.lensing`. Defaults split each pixel's
-`max(S/N − 2, 0)²` among its rays. Each axis mixes a smoothed marginal
+`TinyLensGpu.utils.lensing`. Each pixel's weight is split equally among its rays.
+Each axis mixes a smoothed marginal
 (24 kernels, bandwidth multiplier 1.2) with a uniform component in proportions
 0.85 and 0.15. Inverting the CDF at equally spaced fractions gives the nodes.
-Zero mixing or zero total excess gives uniform spacing. An empty seed region
+Zero mixing or zero total weight gives uniform spacing. An empty seed region
 cannot define a dynamic extent. Separable marginals may allocate nodes away
 from a diagonal feature. Inspect both physical axes in `result.source_grid`
 before interpreting structure or integrating flux.
 
 ## Migrate an earlier analysis
 
-Three scientific defaults changed. First-order differences replace second
+To reproduce earlier MixCDF placement, pass `MixtureCDFConfig(weighting="snr",
+power=2, snr_threshold=2)`; `power` and `snr_threshold` replace `seed_power`
+and `seed_snr_threshold`. For earlier unstructured defaults, pass
+`UnstructuredConfig(weighting="uniform", power=2)` along with the original prior
+settings. `weighting` replaces `placement`. For regularization, rename
+`adaptive_reg_weighting` to `adaptive_reg_weighting_scheme` without changing its value.
+
+In the earlier source-prior migration, three scientific defaults changed. First-order differences replace second
 order, `metric_energy` replaces `pixel`, and `derivative` replaces `node`.
 Luminosity weighting stays off at rho zero. Enable it with a positive
 `adaptive_reg_rho` and an arc reference on either grid. The envelope remains
@@ -92,7 +112,7 @@ zero. The global precision multiplier is exp(log_lambda_reg), applied once.
    ```python
    historical = dict(
        source_grid_type="uniform", regularization_geometry="pixel",
-       regularization_type="second-order", adaptive_reg_weighting="node",
+       regularization_type="second-order", adaptive_reg_weighting_scheme="node",
        strength_prior="historical",
    )
    ```

@@ -51,7 +51,7 @@ def model(
         source_grid_type=grid,
         regularization_geometry=geometry,
         regularization_type=ORDERS[order],
-        adaptive_reg_weighting=weighting,
+        adaptive_reg_weighting_scheme=weighting,
         adaptive_reg_rho=rho,
         adaptive_reg_envelope=envelope,
         adaptive_reg_projection_n=projection,

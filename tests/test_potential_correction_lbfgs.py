@@ -99,7 +99,7 @@ def test_dense_fixed_strengths_qualify_against_complete_gn_reference(coupled_cas
         noise,
         initial_source,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
     )
     result = fit.fit(strengths)
@@ -196,7 +196,7 @@ def test_dense_whitening_can_use_a_distinct_bilinear_reference(coupled_case):
         noise,
         initial_source,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
         whitening_reference=PotentialCorrectionWhiteningReference(
             reference_source, "bilinear"
@@ -257,7 +257,7 @@ def test_candidates_restart_and_use_the_supplied_amplitude_strength(
         noise,
         initial_source,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
     )
     results = [
@@ -327,7 +327,7 @@ def test_dense_numerical_failure_keeps_fields_without_evidence(coupled_case):
         noise,
         initial_source,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
     )
     stationary = fit.fit(
@@ -414,7 +414,7 @@ def test_float32_fit_matches_same_backend_float64(coupled_case, backend):
                 noise,
                 initial_source,
                 source_regularization="zero-order",
-                regularization_geometry="pixel", adaptive_reg_weighting="node",
+                regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
                 source_scale=scale,
             )
             result = problem.fit(strengths, backend=backend, block_size=5)
@@ -482,7 +482,7 @@ def test_operator_fixed_strengths_qualify_against_principal_block_reference(
         noise,
         initial_source,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
     )
     result = fit.fit(
@@ -559,7 +559,7 @@ def test_operator_whitening_and_coupled_stationarity_at_nonstationary_endpoint(
         noise,
         initial_source,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
         whitening_reference=PotentialCorrectionWhiteningReference(
             reference_source, "bilinear"
@@ -670,7 +670,7 @@ def test_operator_rejects_uncertified_coupled_solves(
         noise,
         initial_source,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
         solve_rtol=1e-16,
     )
@@ -727,7 +727,7 @@ def test_operator_qualifies_at_tiny_positive_noise_with_zero_response():
         np.full(renderer.image_shape, 1e-180),
         np.ones(renderer.n_source),
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
     )
     strengths = PotentialCorrectionStrengths(1.0, 1.0, 1.0)
     dense = fitter.fit(strengths)

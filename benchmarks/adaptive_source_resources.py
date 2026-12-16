@@ -19,6 +19,7 @@ from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator impor
     PixelizedImageProbModelOperator,
 )
 from TinyLensGpu.PhysicalModel import PhysicalModel, PixelizedSourceModel, Shear
+from TinyLensGpu.utils.lensing import MixtureCDFConfig
 
 
 def model(args, dense=False):
@@ -28,9 +29,12 @@ def model(args, dense=False):
         args.grid,
         log_lambda_reg=np.log(args.strength),
         source_grid_type=args.geometry,
+        mixture_cdf_config=(
+            MixtureCDFConfig(weighting="snr", power=2) if args.geometry == "mixture_cdf" else None
+        ),
         regularization_geometry="metric_energy",
         regularization_type="first-order",
-        adaptive_reg_weighting="derivative",
+        adaptive_reg_weighting_scheme="derivative",
         adaptive_reg_rho=2.3,
         adaptive_reg_envelope="asinh",
         adaptive_reg_projection_n=args.projection,

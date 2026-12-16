@@ -81,7 +81,7 @@ def test_iterative_accumulated_source_prior_converges_to_ridge_solution():
         np.full(4, 5.0),
         lambda_amplitude=1e8,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         initialization_provenance={"source": "constant truth-node intensities"},
     )
     result = problem.fit(3.0, 0.4, initial_damping=1.0)
@@ -198,7 +198,7 @@ def _coupled_problem(
         source,
         lambda_amplitude=20.0,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         solve_rtol=solve_rtol,
     )
 
@@ -381,7 +381,7 @@ def test_kink_minimum_with_nonzero_branch_gradient_reports_honest_rejection(back
         source,
         lambda_amplitude=1.0,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
     )
     result = problem.fit(1.0, 0.1, backend=backend, max_rejections=2)
     assert not result.success and result.termination_reason == "rejection_limit"
@@ -421,7 +421,7 @@ def test_explicit_iteration_precision_preserves_defaults_and_signed_fields(
         np.full(4, 5.0),
         lambda_amplitude=1e8,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
     )
     result = problem.fit(3.0, 0.4, backend=backend, initial_damping=1.0)
     assert result.success, result.termination_reason
@@ -489,7 +489,7 @@ def test_nonfinite_trial_is_rejected_without_replacing_last_finite_fields(backen
             np.zeros(4),
             lambda_amplitude=1.0,
             source_regularization="zero-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
             solve_atol=1e-10,
         )
         result = problem.fit(1e-250, 0.1, backend=backend, max_rejections=1)

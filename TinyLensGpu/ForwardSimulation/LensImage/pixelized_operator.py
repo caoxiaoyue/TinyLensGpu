@@ -941,7 +941,7 @@ class PixelizedLensOperator:
         """Build source curvature as a typed JAX PyTree operator."""
         if reg_data.scaled_bands is None and (
             self.source_model.regularization_geometry != "pixel"
-            or self.source_model.adaptive_reg_weighting != "node"
+            or self.source_model.adaptive_reg_weighting_scheme != "node"
         ):
             raise ValueError("Selected source prior requires scaled precision bands.")
         if op_data is None:

@@ -36,9 +36,9 @@ class UnstructuredConfig:
     energy. Its provisional value requires calibration.
     """
 
-    placement: str = "uniform"
+    weighting: str = "brightness"
     mixing_fraction: float = 0.8
-    power: float = 2.0
+    power: float = 1.0
     snr_threshold: float = 2.0
     seed: int = 0
     mls_order: int = 1
@@ -56,8 +56,8 @@ class UnstructuredConfig:
         damping = self.first_order_damping
         if isinstance(damping, bool) or not math.isfinite(damping) or damping <= 0:
             raise ValueError("first_order_damping must be finite and positive")
-        if self.placement not in ("uniform", "brightness", "snr", "custom"):
-            raise ValueError("Unknown unstructured placement")
+        if self.weighting not in ("uniform", "brightness", "snr", "custom"):
+            raise ValueError("Unknown unstructured weighting")
         if not 0 <= self.mixing_fraction <= 1 or not math.isfinite(self.snr_threshold):
             raise ValueError("Invalid mixing_fraction or snr_threshold")
         for name in ("power", "bandwidth_scale", "reg_bandwidth_scale"):

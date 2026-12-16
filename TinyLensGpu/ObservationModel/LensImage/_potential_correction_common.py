@@ -91,7 +91,7 @@ class _PotentialCorrectionObservation:
         *,
         source_regularization="first-order",
         regularization_geometry="metric_energy",
-        adaptive_reg_weighting="derivative",
+        adaptive_reg_weighting_scheme="derivative",
         source_scale=None,
         macro_mapping=None,
         solve_rtol=None,
@@ -132,7 +132,7 @@ class _PotentialCorrectionObservation:
                 renderer.source_n,
                 source_regularization,
                 regularization_geometry=regularization_geometry,
-                adaptive_reg_weighting=adaptive_reg_weighting,
+                adaptive_reg_weighting_scheme=adaptive_reg_weighting_scheme,
                 source_bbox=renderer.source_bbox,
                 source_axes=(
                     (renderer.source_x_axis, renderer.source_y_axis)
@@ -220,7 +220,7 @@ class _PotentialCorrectionObservation:
                 cls._initial_field(renderer, result.source_pixels),
                 source_regularization=source.regularization_type,
                 regularization_geometry=source.regularization_geometry,
-                adaptive_reg_weighting=source.adaptive_reg_weighting,
+                adaptive_reg_weighting_scheme=source.adaptive_reg_weighting_scheme,
                 source_scale=diagnostics.regularization_scale.ravel(),
                 **options,
             )
@@ -308,7 +308,7 @@ class _PotentialCorrectionObservation:
             "gradient_policy": self.initialization_provenance["gradient_policy"],
             "source_regularization": self.source_regularizer.regularization_type,
             "regularization_geometry": self.regularization_geometry,
-            "adaptive_reg_weighting": self.source_regularizer.weighting,
+            "adaptive_reg_weighting_scheme": self.source_regularizer.weighting,
             "source_grid_type": (
                 "mixture_cdf"
                 if isinstance(self.renderer.source_bbox, MixtureCDFBounds)

@@ -43,7 +43,7 @@ def unit_source_prior(source, bbox, scale):
     return SourceRegularization(
         source.n, source.regularization_type,
         regularization_geometry=source.regularization_geometry,
-        adaptive_reg_weighting=source.adaptive_reg_weighting,
+        adaptive_reg_weighting_scheme=source.adaptive_reg_weighting_scheme,
         source_bbox=bbox,
         source_axes=None if grid is None else (grid.x_axis, grid.y_axis),
         scale=scale, strength=1.0,
@@ -232,5 +232,5 @@ def require_historical_prior(source):
     """Prevent image backends from silently ignoring source prior choices."""
     if source.regularization_geometry != "pixel":
         raise ValueError("This path requires regularization_geometry='pixel'. Use Jacobi PCG for metric reconstruction.")
-    if source.adaptive_reg_weighting != "node":
-        raise ValueError("This path requires adaptive_reg_weighting='node'. Use Jacobi PCG for derivative weighting.")
+    if source.adaptive_reg_weighting_scheme != "node":
+        raise ValueError("This path requires adaptive_reg_weighting_scheme='node'. Use Jacobi PCG for derivative weighting.")

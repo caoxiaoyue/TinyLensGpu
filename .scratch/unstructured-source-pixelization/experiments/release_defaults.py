@@ -35,7 +35,7 @@ def source(*, full_width):
         LENSES, (12, 18), SCENES, (0.015, 0.04), (41, 42, 43), METHODS[2:]
     ):
         placement, prior = method.split("_")
-        config = UnstructuredConfig(placement=placement, first_order_method=prior)
+        config = UnstructuredConfig(weighting=placement, power=2, first_order_method=prior)
         settings = asdict(config)
         settings["anchor_seed"] = settings.pop("seed")
         if full_width:

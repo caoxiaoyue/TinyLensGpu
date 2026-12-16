@@ -14,7 +14,7 @@ def fit(side=8, count=17, *, mass=None, noise=None, psf=None, **options):
     source = PixelizedSourceModel(
         source_grid_type="unstructured",
         n_nodes=count,
-        unstructured_config=UnstructuredConfig(seed=41, bandwidth_scale=12),
+        unstructured_config=UnstructuredConfig(weighting="uniform", seed=41, bandwidth_scale=12),
         regularization_type="zero-order",
         log_lambda_reg=np.log(2.5),
     )

@@ -72,7 +72,7 @@ def _scientific_control():
             lambda_amplitude=1e4,
             solve_rtol=1e-8,
             solve_atol=2e-5,
-            source_regularization="second-order", regularization_geometry="pixel", adaptive_reg_weighting="node",
+            source_regularization="second-order", regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         )
 
 

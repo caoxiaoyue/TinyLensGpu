@@ -19,14 +19,14 @@ def area_precision_diagonal(areas):
     return areas / jnp.sum(areas)
 
 
-def validate_source_prior(regularization_geometry, adaptive_reg_weighting):
+def validate_source_prior(regularization_geometry, adaptive_reg_weighting_scheme):
     if regularization_geometry not in ("pixel", "metric_energy"):
         raise ValueError(
             f"Unsupported regularization_geometry: {regularization_geometry!r}"
         )
-    if adaptive_reg_weighting not in ("node", "derivative"):
+    if adaptive_reg_weighting_scheme not in ("node", "derivative"):
         raise ValueError(
-            f"Unsupported adaptive_reg_weighting: {adaptive_reg_weighting!r}"
+            f"Unsupported adaptive_reg_weighting_scheme: {adaptive_reg_weighting_scheme!r}"
         )
 
 
@@ -96,13 +96,13 @@ class SourceRegularization:
         regularization_type,
         *,
         regularization_geometry,
-        adaptive_reg_weighting,
+        adaptive_reg_weighting_scheme,
         source_bbox,
         source_axes=None,
         scale,
         strength,
     ):
-        validate_source_prior(regularization_geometry, adaptive_reg_weighting)
+        validate_source_prior(regularization_geometry, adaptive_reg_weighting_scheme)
         if n < 2:
             raise ValueError("n must be at least 2.")
         if regularization_type not in VALID_REGULARIZATION_TYPES:
@@ -113,7 +113,7 @@ class SourceRegularization:
         self.regularization_type = regularization_type
         self.strength = strength
         self.scale = scale
-        self.weighting = adaptive_reg_weighting
+        self.weighting = adaptive_reg_weighting_scheme
         self.intervals = None
         if regularization_geometry == "metric_energy":
             if source_axes is None:
@@ -263,7 +263,7 @@ class UniformMetricRegularization(SourceRegularization):
             n,
             regularization_type,
             regularization_geometry="metric_energy",
-            adaptive_reg_weighting="node",
+            adaptive_reg_weighting_scheme="node",
             source_bbox=source_bbox,
             scale=None,
             strength=1.0,

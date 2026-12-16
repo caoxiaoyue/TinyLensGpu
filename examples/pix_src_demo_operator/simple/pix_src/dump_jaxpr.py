@@ -54,7 +54,7 @@ def build_prob_model():
         center_y=ParamU("center_y", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.05], limits=[-0.5, 0.5]),
     )
     pix_src = PixelizedSourceModel(
-        n=40, regularization_geometry="pixel", adaptive_reg_weighting="node",
+        n=40, regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         strength_prior="historical",
         regularization_type="first-order",
         log_lambda_reg=ParamU(

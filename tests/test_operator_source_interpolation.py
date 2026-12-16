@@ -104,7 +104,7 @@ def test_hermite_operator_inversion_matches_dense(imaging, solvers, joint):
         interpolation="cubic_hermite",
         regularization_type="zero-order",
         log_lambda_reg=np.log(source_strength),
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     source_model.log_lambda_reg.to_static()
     lens_light = []
@@ -195,7 +195,7 @@ def test_saved_node_intensities_can_initialize_a_new_operator_fit(imaging):
     source = PixelizedSourceModel(
         4, log_lambda_reg=np.log(strength), regularization_type="zero-order",
         interpolation="cubic_hermite",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     source.log_lambda_reg.to_static()
     physical = PhysicalModel(lens_mass=[], source_light=[source], lens_light=[])
@@ -229,7 +229,7 @@ def test_direct_curvature_uses_changed_noise_and_prior_data(imaging, joint):
     n = 4
     source = PixelizedSourceModel(
         n, regularization_type="zero-order", interpolation="cubic_hermite",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     source.log_lambda_reg.to_static(0.0)
     lens = SersicEllipse(R_sersic=0.2, n_sersic=1.0, Ie=1.0,

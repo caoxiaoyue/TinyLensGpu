@@ -15,7 +15,7 @@ from TinyLensGpu.PhysicalModel import (
     Shear,
 )
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceModel
-from TinyLensGpu.utils.lensing import UnstructuredConfig
+from TinyLensGpu.utils.lensing import MixtureCDFConfig, UnstructuredConfig
 
 SIGMA = 0.015
 SCALE = 0.07
@@ -66,7 +66,7 @@ def observation(scene, method, *, bandwidth_scale=5):
     image = ref + convolve2d(foreground, PSF, "same")
     if method == "brightness_graph":
         config = UnstructuredConfig(
-            placement="brightness",
+            weighting="brightness",
             first_order_method="graph",
             seed=41,
             power=1,
@@ -88,6 +88,8 @@ def observation(scene, method, *, bandwidth_scale=5):
             "source_grid_type": method,
             "interpolation": "cubic_hermite",
         }
+    if method == "mixture_cdf":
+        options["mixture_cdf_config"] = MixtureCDFConfig(weighting="snr", power=2)
     source = PixelizedSourceModel(log_lambda_reg=0.0, **options)
     source.log_lambda_reg.to_dynamic()
     physical = PhysicalModel(

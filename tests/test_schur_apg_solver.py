@@ -988,7 +988,7 @@ def _build_joint_operator_fixture(
         log_lambda_reg=lam,
         regularization_type="first-order",
         interpolation="bilinear",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     if mge:
         lens_light = []
@@ -1199,7 +1199,7 @@ def _make_second_order_gmg_system(
     d_2d = jnp.asarray(d_2d_np, dtype=dtype)
     lam = jnp.asarray(lam_val, dtype=dtype)
 
-    reg = FiniteDifferenceRegularization(n_grid, "second-order", adaptive_reg_weighting="node")
+    reg = FiniteDifferenceRegularization(n_grid, "second-order", adaptive_reg_weighting_scheme="node")
     R_dense = jax.vmap(
         lambda e: reg.matvec_free(e)
     )(jnp.eye(ns, dtype=dtype))
@@ -1655,7 +1655,7 @@ def test_operator_schur_apg_second_order_convergence_and_vmap(mge):
         log_lambda_reg=lam,
         regularization_type="second-order",
         interpolation="bilinear",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     if mge:
         lens_light = []

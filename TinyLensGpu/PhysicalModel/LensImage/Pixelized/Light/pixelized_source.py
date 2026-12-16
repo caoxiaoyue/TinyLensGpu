@@ -77,7 +77,7 @@ class PixelizedSourceModel(ck.Module):
     regularization_geometry : str, optional
         Index differences ("pixel") or source-scale normalized
         physical energy ("metric_energy", default).
-    adaptive_reg_weighting : str, optional
+    adaptive_reg_weighting_scheme : str, optional
         Difference scaled brightness ("node") or weight physical
         differences by geometric mean local strengths ("derivative", default).
     adaptive_reg_rho : float or ParamU, optional
@@ -96,8 +96,9 @@ class PixelizedSourceModel(ck.Module):
         stencil weights. An explicit size uses a uniform bilinear raster
         spanning the source nodes and fitted subrays on each physical axis.
     source_grid_type : str, optional
-        "uniform" (default), "mixture_cdf" or "unstructured". Dynamic MixCDF uses the observed
-        adapt_image and noise_map even with adaptive_reg_rho set to zero.
+        "uniform" (default), "mixture_cdf" or "unstructured". Dynamic MixCDF
+        defaults to brightness weighting of adapt_image even at zero rho.
+        Uniform ray weighting needs no reference; SNR also uses noise_map.
     mixture_cdf_config : MixtureCDFConfig, optional
         Static kernel and seed settings for a dynamic mixture_cdf grid.
     interpolation : str, optional
@@ -108,7 +109,7 @@ class PixelizedSourceModel(ck.Module):
 
     # Legacy instances may predate these explicit choices.
     regularization_geometry = "pixel"
-    adaptive_reg_weighting = "node"
+    adaptive_reg_weighting_scheme = "node"
 
     @ck.forward
     def regularization(
@@ -164,7 +165,7 @@ class PixelizedSourceModel(ck.Module):
         return SourceRegularization(
             self.n, self.regularization_type,
             regularization_geometry=self.regularization_geometry,
-            adaptive_reg_weighting=self.adaptive_reg_weighting,
+            adaptive_reg_weighting_scheme=self.adaptive_reg_weighting_scheme,
             source_bbox=source_bbox,
             source_axes=source_axes,
             scale=scale,
@@ -181,7 +182,7 @@ class PixelizedSourceModel(ck.Module):
         strength_prior: str = "calibrated",
         regularization_type: str = "first-order",
         regularization_geometry: str = "metric_energy",
-        adaptive_reg_weighting: str = "derivative",
+        adaptive_reg_weighting_scheme: str = "derivative",
         adaptive_reg_rho: float | ParamU = 0.0,
         adaptive_reg_projection_n: int | None = None,
         adaptive_reg_envelope: str = "asinh",
@@ -199,7 +200,7 @@ class PixelizedSourceModel(ck.Module):
                 "Use adaptive_reg_rho for image-driven adaptive regularization."
             )
 
-        validate_source_prior(regularization_geometry, adaptive_reg_weighting)
+        validate_source_prior(regularization_geometry, adaptive_reg_weighting_scheme)
         if regularization_type not in VALID_REGULARIZATION_TYPES:
             raise ValueError(f"Unsupported regularization_type: {regularization_type}")
         adaptive_reg_envelope = validate_adaptive_reg_envelope(adaptive_reg_envelope)
@@ -254,7 +255,7 @@ class PixelizedSourceModel(ck.Module):
         object.__setattr__(self, "mixture_cdf_config", mixture_cdf_config)
 
         object.__setattr__(self, "regularization_geometry", regularization_geometry)
-        object.__setattr__(self, "adaptive_reg_weighting", adaptive_reg_weighting)
+        object.__setattr__(self, "adaptive_reg_weighting_scheme", adaptive_reg_weighting_scheme)
         object.__setattr__(self, "n", n_int)
         object.__setattr__(self, "regularization_type", regularization_type)
         object.__setattr__(self, "_adaptive_reg_envelope", adaptive_reg_envelope)
@@ -300,7 +301,7 @@ class PixelizedSourceModel(ck.Module):
             interpolation=self.interpolation,
             regularization_geometry=self.regularization_geometry,
             regularization_type=self.regularization_type,
-            adaptive_reg_weighting=self.adaptive_reg_weighting,
+            adaptive_reg_weighting_scheme=self.adaptive_reg_weighting_scheme,
             adaptive_reg_envelope=self.adaptive_reg_envelope,
             adaptive_reg_projection_n=self.adaptive_reg_projection_n,
         )

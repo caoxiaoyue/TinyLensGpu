@@ -83,7 +83,7 @@ def _build_second_order_operator(
         log_lambda_reg=log_lam,
         regularization_type="second-order",
         adaptive_reg_rho=adaptive_rho,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     shift_x = ParamU("shift_x", bbox_dtype(0.05))
     if dynamic_mass:
@@ -540,7 +540,7 @@ def test_reg_matvec_matches_matvec_free_across_orders_and_adaptation(reg_type, a
             log_lambda_reg=-2.0,
             regularization_type=reg_type,
             adaptive_reg_rho=adaptive_rho,
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         phys = PhysicalModel(
             lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
@@ -637,7 +637,7 @@ def test_build_likelihood_default_chunk_sizes_and_shared_floor_validator():
     bbox = (-0.49, 0.49, -0.49, 0.49)
     src_zero = PixelizedSourceModel(
         n=10, log_lambda_reg=ParamU("log_lambda_reg", -2.0), regularization_type="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src_zero.log_lambda_reg.to_dynamic()
     phys_zero = PhysicalModel(

@@ -181,8 +181,8 @@ class SimulatorConfig:
             zeroed in the pre-PSF lens mapping before PSF convolution; ``None``
             (default) imposes no explicit image-plane support restriction.
         adapt_image, noise_map : array_like, optional
-            Native brightness reference and noise required for dynamic MixCDF placement,
-            even when luminosity-weighted regularization is disabled.
+            Native reference for brightness and SNR weighting. Only SNR weighting
+            uses noise for grid placement. Uniform weights need neither array.
         fixed_source_grid : MixtureCDFGrid or UnstructuredGrid, optional
             Reference axes and maps or scattered nodes to reuse for all trial lenses.
         source_seed_weights : array_like, optional

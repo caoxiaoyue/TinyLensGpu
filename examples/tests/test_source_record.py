@@ -23,7 +23,7 @@ def fit(*, fraction=0.8, reference=1.0, **settings):
             "mixture_cdf_config": MixtureCDFConfig(mixing_fraction=fraction),
             "regularization_geometry": "metric_energy",
             "regularization_type": "first-order",
-            "adaptive_reg_weighting": "derivative",
+            "adaptive_reg_weighting_scheme": "derivative",
             "log_lambda_reg": 0.5,
             **settings,
         }
@@ -70,7 +70,7 @@ def test_export_and_freeze_physical_maps():
         {"reference": 0.5},
         {"adaptive_reg_projection_n": 3},
         {"regularization_geometry": "pixel"},
-        {"adaptive_reg_weighting": "node"},
+        {"adaptive_reg_weighting_scheme": "node"},
         {"strength_prior": "historical"},
     ],
 )
@@ -132,7 +132,7 @@ def test_saved_posterior_transfers_strength_to_operator(tmp_path, include_schema
         log_lambda_reg=strength,
         regularization_geometry="metric_energy",
         regularization_type="first-order",
-        adaptive_reg_weighting="derivative",
+        adaptive_reg_weighting_scheme="derivative",
         source_grid_type="mixture_cdf",
         mixture_cdf_config=MixtureCDFConfig(mixing_fraction=0.8),
     )
@@ -183,7 +183,7 @@ def test_second_order_slq_provenance(x64, legacy, method):
         source = PixelizedSourceModel(
             8, regularization_type="second-order",
             regularization_geometry="pixel" if legacy else "metric_energy",
-            adaptive_reg_weighting="node" if legacy else "derivative",
+            adaptive_reg_weighting_scheme="node" if legacy else "derivative",
         )
         gamma = ParamU("gamma1", 0.1, prior_settings=(-0.3, 0.3), limits=(-0.5, 0.5))
         shear = Shear(gamma, 0.03)

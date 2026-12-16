@@ -51,9 +51,9 @@ def test_weighted_pixel_energy(order, n):
 def test_physical_and_scaled_precision(order, envelope):
     n = 4
     prior = FiniteDifferenceRegularization(
-        n, order, adaptive_reg_weighting="derivative"
+        n, order, adaptive_reg_weighting_scheme="derivative"
     )
-    node = FiniteDifferenceRegularization(n, order, adaptive_reg_weighting="node")
+    node = FiniteDifferenceRegularization(n, order, adaptive_reg_weighting_scheme="node")
     with jax.experimental.enable_x64():
         template = np.arange(n**2).reshape(n, n)
         s = np.cos(template)
@@ -92,7 +92,7 @@ def test_physical_and_scaled_precision(order, envelope):
 @pytest.mark.parametrize("n", [2, 5])
 def test_precision_submatrices_and_normalization(order, n):
     prior = FiniteDifferenceRegularization(
-        n, order, adaptive_reg_weighting="derivative"
+        n, order, adaptive_reg_weighting_scheme="derivative"
     )
     with jax.experimental.enable_x64():
         d = jnp.linspace(1, 5, n**2)
@@ -124,7 +124,7 @@ def test_precision_submatrices_and_normalization(order, n):
 def test_luminosity_strength_gradient_in_both_coordinates(order, envelope):
     n = 3
     prior = FiniteDifferenceRegularization(
-        n, order, adaptive_reg_weighting="derivative"
+        n, order, adaptive_reg_weighting_scheme="derivative"
     )
     u = np.arange(n**2).reshape(n, n) / 8
     values = np.cos(7 * u)

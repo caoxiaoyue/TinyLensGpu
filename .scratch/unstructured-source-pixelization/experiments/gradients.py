@@ -69,7 +69,7 @@ def build_geometry_case(case, method, opts):
         regularization_type="first-order",
         log_lambda_reg=np.log(2.5),
         adaptive_reg_rho=dynamic_rho(),
-        adaptive_reg_weighting="derivative",
+        adaptive_reg_weighting_scheme="derivative",
         adaptive_reg_projection_n=4 if ramp else None,
     )
     if not ramp:

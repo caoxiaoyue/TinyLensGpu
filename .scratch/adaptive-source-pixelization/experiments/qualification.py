@@ -102,7 +102,7 @@ def check_dense(case, config, n, row, operator=False):
 SIDE, PIXEL, EPS = 18, 0.1, 1e-6
 PSF = np.array([[0, 1, 0], [1, 6, 1], [0, 1, 0]]) / 10
 SLOPES = np.arange(170, 251, 4) / 100
-MIX = MixtureCDFConfig()
+MIX = MixtureCDFConfig(weighting="snr", power=2)
 
 
 @dataclass(frozen=True)
@@ -131,9 +131,10 @@ class Config:
 def settings(c):
     return dict(
         source_grid_type=c.grid,
+        mixture_cdf_config=MIX if c.grid == "mixture_cdf" else None,
         regularization_geometry=c.geometry,
         regularization_type=c.order,
-        adaptive_reg_weighting=c.weighting,
+        adaptive_reg_weighting_scheme=c.weighting,
         adaptive_reg_rho=2.0,
         adaptive_reg_envelope="asinh",
         adaptive_reg_projection_n=c.projection or None,

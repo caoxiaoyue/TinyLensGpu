@@ -88,7 +88,7 @@ def _build_fixture(
         regularization_type=reg_type,
         source_grid_type="uniform",
         regularization_geometry="pixel",
-        adaptive_reg_weighting="node",
+        adaptive_reg_weighting_scheme="node",
         interpolation="cubic_hermite",
         adaptive_reg_rho=rho_param,
         adaptive_reg_envelope=envelope,
@@ -514,7 +514,7 @@ def test_historical_pixel_prior_fit(backend, expected_score):
         ]
         # Allow iterative solve error and backend differences in reduction order.
         np.testing.assert_allclose(result.source_pixels, expected_source, rtol=1e-7, atol=1e-8)
-        prior = FiniteDifferenceRegularization(4, "second-order", adaptive_reg_weighting="node")
+        prior = FiniteDifferenceRegularization(4, "second-order", adaptive_reg_weighting_scheme="node")
         energy = diagnostics.lambda_reg * prior.quadratic_form_free(
             result.source_pixels, scale=diagnostics.regularization_scale.ravel(),
         )

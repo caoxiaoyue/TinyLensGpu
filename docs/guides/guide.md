@@ -205,7 +205,8 @@ from its own directory so its relative data paths resolve correctly.
     Set `adaptive_reg_rho` on `PixelizedSourceModel`. Fixed rho below `1e-10`
     uses uniform regularization. A positive fixed rho at or above the cutoff
     or a rho with dynamic or unresolved dependencies requires `adapt_image`.
-    Dynamic MixCDF also requires the arc at zero rho. The reference projection
+    Dynamic MixCDF requires the arc even at zero rho unless configured with
+    `MixtureCDFConfig(weighting="uniform")`. The reference projection
     uses the proposal's interpolation stencil at `adaptive_reg_projection_n`
     nodes per axis (defaulting to the source resolution).
   - The observation mask selects pixels after PSF convolution. Both backends

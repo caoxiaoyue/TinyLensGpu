@@ -116,7 +116,7 @@ def _model(model_type, image, noise, psf, rho, shift, *, interpolation="bilinear
         n=5, log_lambda_reg=float(np.log(0.7)), regularization_type="zero-order",
         adaptive_reg_projection_n=projection_n, adaptive_reg_envelope=envelope,
         adaptive_reg_rho=0.0 if rho_is_pointer else rho, interpolation=interpolation,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     if rho_is_pointer:
         del source.adaptive_reg_rho
@@ -419,7 +419,7 @@ def test_dense_invalid_exact_evidence_preserves_reconstruction_and_rejects_gradi
         source = PixelizedSourceModel(
             n=2, log_lambda_reg=-3.0, adaptive_reg_rho=rho,
             regularization_type="first-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         source.log_lambda_reg.to_dynamic()
         model = PixelizedImageProbModel(
@@ -563,7 +563,7 @@ def test_operator_small_grid_uses_single_block_and_larger_uses_gmg():
     def build(n, **kwargs):
         source = PixelizedSourceModel(
             n=n, log_lambda_reg=float(np.log(0.7)), regularization_type="first-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         phys = PhysicalModel(
             lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
@@ -621,7 +621,7 @@ def test_operator_evidence_floor_validation_eager_and_jit_safe():
         log_lam.to_dynamic()
         source = PixelizedSourceModel(
             n=8, log_lambda_reg=log_lam, regularization_type=reg_type,
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         lens_light = []
         if with_lens:
@@ -702,7 +702,7 @@ def test_operator_evidence_floor_validation_eager_and_jit_safe():
     # Incompatible models must fail eagerly inside make_likelihood (before any call).
     dense_src = PixelizedSourceModel(
         n=4, log_lambda_reg=ParamU("log_lambda_reg", -2.0), regularization_type="second-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     dense_src.log_lambda_reg.to_dynamic()
     dense_model = PixelizedImageProbModel(
@@ -739,7 +739,7 @@ def test_operator_joint_block_evidence_with_gmg_reuses_cross_and_lens_block(monk
         log_lam.to_dynamic()
         source = PixelizedSourceModel(
             n=8, log_lambda_reg=log_lam, regularization_type="first-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         lens_light = []
         for sigma in (0.18, 0.35):
@@ -827,7 +827,7 @@ def test_operator_wires_slq_prepare_prior_state_and_single_floor_dispatch(monkey
     log_lam.to_dynamic()
     source = PixelizedSourceModel(
         n=7, log_lambda_reg=log_lam, regularization_type="second-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     phys = PhysicalModel(
         lens_mass=[_Translation(ParamU("shift_x", 0.05), -0.06)],
@@ -908,7 +908,7 @@ def test_operator_evidence_floor_nan_slq_and_ad_invariants(monkeypatch):
         log_lam.to_dynamic()
         source = PixelizedSourceModel(
             n=7, log_lambda_reg=log_lam, regularization_type="second-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         shift_x = ParamU("shift_x", 0.05)
         if dynamic_mass:
@@ -1134,7 +1134,7 @@ def test_operator_fixed_mass_gmg_caches_d_diag_and_matches_dynamic_mass(monkeypa
         log_lam.to_dynamic()
         source = PixelizedSourceModel(
             n=8, log_lambda_reg=log_lam, regularization_type="first-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         shift_x = ParamU("shift_x", 0.05)
         if mass_dynamic:
@@ -1257,7 +1257,7 @@ def test_operator_overflowed_adaptive_scale_rejects_with_penalty_and_nan_grad(
             adaptive_reg_rho=rho,
             adaptive_reg_envelope=envelope,
             regularization_type="second-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         sie = SIE(theta_E=0.35, e1=0.05, e2=0.0, center_x=0.0, center_y=0.0)
         phys = PhysicalModel(lens_mass=[sie], source_light=[source])

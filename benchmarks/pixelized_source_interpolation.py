@@ -69,12 +69,12 @@ def run(interpolation, repeats):
         getattr(lens, name).to_static()
     source = PixelizedSourceModel(
         n, regularization_type="first-order", interpolation=interpolation,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     physical = PhysicalModel(lens_mass=[lens], source_light=[source], lens_light=[])
     config = SimulatorConfig(dpix, npix, psf, nsub=nsub, mask=mask)
     simulator = PixelizedLensOperator(physical, config)
-    regularizer = FiniteDifferenceRegularization(n, source.regularization_type, adaptive_reg_weighting="node")
+    regularizer = FiniteDifferenceRegularization(n, source.regularization_type, adaptive_reg_weighting_scheme="node")
     noise = jnp.asarray((0.08 + 0.02 * np.abs(x))[~mask], dtype=jnp.float32)
     image = np.exp(-((radius - 0.87) / 0.22) ** 2) * (
         1 + 0.2 * np.sin(3 * np.arctan2(y, x))

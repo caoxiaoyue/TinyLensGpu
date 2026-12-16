@@ -54,7 +54,7 @@ def test_mixcdf_uniform_limit(order, weighting):
     with jax.experimental.enable_x64():
         ray = jnp.ones(1)
         grid = MixtureCDFConfig(mixing_fraction=0.0).grid(4, BOX, ray, ray, ray)
-        settings = dict(adaptive_reg_weighting=weighting, adaptive_reg_rho=2.0)
+        settings = dict(adaptive_reg_weighting_scheme=weighting, adaptive_reg_rho=2.0)
         uniform = PixelizedSourceModel(
             4,
             log_lambda_reg=0.0,
@@ -127,7 +127,7 @@ def test_physical_actions_and_moving_nodes(order, weighting):
     with jax.experimental.enable_x64():
         model = source(
             order,
-            adaptive_reg_weighting=weighting,
+            adaptive_reg_weighting_scheme=weighting,
             adaptive_reg_rho=2.0,
             adaptive_reg_envelope="pow1",
         )
@@ -181,7 +181,7 @@ def test_pixel_units_ignore_physical_spacing(order, weighting):
         regularization_type=order,
         source_grid_type="mixture_cdf",
         regularization_geometry="pixel",
-        adaptive_reg_weighting=weighting,
+        adaptive_reg_weighting_scheme=weighting,
         adaptive_reg_rho=2.0,
     )
     expected = model.regularization(projected_brightness=REFERENCE).matvec_free(FIELD)

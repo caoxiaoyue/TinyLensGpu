@@ -177,11 +177,13 @@ def validate_source_record(record):
         raise ValueError("Missing or legacy source record. Regenerate the source fit.")
     required = {
         "n", "source_grid_type", "mixture_cdf_config", "interpolation",
-        "regularization_type", "regularization_geometry", "adaptive_reg_weighting",
+        "regularization_type", "regularization_geometry",
         "adaptive_reg_envelope", "adaptive_reg_projection_n",
     }
     source = record.get("source")
-    if not isinstance(source, dict) or not required.issubset(source):
+    schemes = {"adaptive_reg_weighting_scheme", "adaptive_reg_weighting"}
+    if (not isinstance(source, dict) or not required.issubset(source)
+            or len(schemes.intersection(source)) != 1):
         raise ValueError("Incomplete source record. Regenerate with explicit settings.")
     contents = {k: v for k, v in record.items() if k != "fingerprint"}
     if record.get("fingerprint") != artifact_fingerprint(contents):
@@ -218,10 +220,20 @@ def replay_source_fit(record, *, lens_mass, lens_light=()):
         ):
             raise ValueError(f"Replay requires matching {key} profiles.")
     options = dict(record["source"])
+    # Verify the original fingerprint before translating pre-rename v1 records.
+    legacy = "adaptive_reg_weighting" in options
+    if legacy:
+        options["adaptive_reg_weighting_scheme"] = options.pop("adaptive_reg_weighting")
     if options["mixture_cdf_config"] is not None:
-        options["mixture_cdf_config"] = MixtureCDFConfig(
-            **options["mixture_cdf_config"]
-        )
+        mix = dict(options["mixture_cdf_config"])
+        if legacy:
+            if not {"seed_power", "seed_snr_threshold"}.issubset(mix):
+                raise ValueError("Incomplete legacy MixCDF settings")
+            mix.update(weighting="snr", power=mix.pop("seed_power"),
+                       snr_threshold=mix.pop("seed_snr_threshold"))
+        elif not {"weighting", "power", "snr_threshold"}.issubset(mix):
+            raise ValueError("Incomplete MixCDF weighting settings")
+        options["mixture_cdf_config"] = MixtureCDFConfig(**mix)
     source = PixelizedSourceModel(
         **options, **{k: _restore_strength(v) for k, v in record["strengths"].items()}
     )

@@ -30,7 +30,7 @@ def model(
         source_grid_type="mixture_cdf",
         regularization_geometry="metric_energy",
         regularization_type="first-order",
-        adaptive_reg_weighting=weighting,
+        adaptive_reg_weighting_scheme=weighting,
         adaptive_reg_rho=rho,
         adaptive_reg_projection_n=projection,
         interpolation=interpolation,

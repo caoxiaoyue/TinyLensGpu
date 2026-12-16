@@ -90,7 +90,7 @@ shear = Shear(
 )
 
 pix_src = PixelizedSourceModel(
-    n=40, regularization_geometry="pixel", adaptive_reg_weighting="node",
+    n=40, regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
     strength_prior="historical",
     regularization_type="first-order",
     log_lambda_reg=ParamU("log_lambda_reg", 0.0,

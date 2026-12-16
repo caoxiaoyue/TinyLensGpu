@@ -131,7 +131,7 @@ def build_prob_model(regularization_type):
             limits=[-13.815510557964274, 13.815510557964274],
     )
     pix_src = PixelizedSourceModel(
-        n=40, regularization_geometry="pixel", adaptive_reg_weighting="node",
+        n=40, regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         strength_prior="historical", regularization_type=regularization_type,
         log_lambda_reg=log_lambda_reg,
     )

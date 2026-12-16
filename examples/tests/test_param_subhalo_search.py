@@ -107,7 +107,7 @@ def test_comparison_nested_limit_and_shared_objective(pipeline):
         build(False)
     summary["source_settings"] = pipeline.PixelizedSourceModel(cfg.nsrc).source_settings
     assert summary["source_settings"]["regularization_geometry"] == "metric_energy"
-    assert summary["source_settings"]["adaptive_reg_weighting"] == "derivative"
+    assert summary["source_settings"]["adaptive_reg_weighting_scheme"] == "derivative"
     g, h = build(False), build(True)
     record_g, record_h = objective(g), objective(h)
     pipeline._require_matched_comparison(record_g, record_h)

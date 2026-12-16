@@ -105,7 +105,7 @@ def _make_lens_scene(
         regularization_type=reg_type,
         interpolation=interpolation,
         adaptive_reg_rho=adaptive_rho,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
 
@@ -580,7 +580,7 @@ def test_unified_stencils_and_precomputed_reg_data_match_direct_and_autodiff(
 ):
     """Symmetric congruence stencils & RegData inv_scale match dense paths and AD."""
     with jax.experimental.enable_x64():
-        builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
+        builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting_scheme="node")
         scale = (
             jnp.exp(jnp.linspace(-0.8, 2.4, n * n, dtype=jnp.float64))
             if adaptive
@@ -765,7 +765,7 @@ def test_high_rho_float32_gmg_pcg_converges_and_matches_block():
         interpolation="cubic_hermite",
         adaptive_reg_rho=12.0,
         adaptive_reg_envelope=envelope,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     src.log_lambda_reg.to_dynamic()
     phys = PhysicalModel(lens_mass=phys_base.lens_mass, source_light=[src], lens_light=[])
@@ -934,7 +934,7 @@ def test_build_data_blocks_ragged_hermite_zero_weight_knot_matches_dense_referen
             log_lambda_reg=ParamU("log_lambda_reg", -2.0),
             regularization_type="first-order",
             interpolation="cubic_hermite",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         # Zero deflection aligns native pixel centers (multiples of 0.1) directly with
         # source-grid knots on [-0.3, 0.3] (spacing 0.1), producing exact zero-weight
@@ -1413,7 +1413,7 @@ def test_gmg_mge20_second_order_cross_scale_healthy_and_fast_pcg(monkeypatch):
             log_lambda_reg=ParamU("log_lambda_reg", 8.0),
             regularization_type="second-order",
             interpolation="cubic_hermite",
-            regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
         )
         src.log_lambda_reg.to_dynamic()
 
@@ -1511,7 +1511,7 @@ def test_reg_stencils_1d_factor_and_dense_2d_consistency_including_n1(reg_type):
 
         # Adaptive build_dense_reg_2d matches FiniteDifferenceRegularization.matrix for n >= 2.
         for n in (2, 5):
-            builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting="node")
+            builder = FiniteDifferenceRegularization(n, reg_type, adaptive_reg_weighting_scheme="node")
             scale = jnp.exp(jnp.linspace(-0.7, 1.8, n * n, dtype=jnp.float64))
             R_built = np.asarray(
                 build_dense_reg_2d(

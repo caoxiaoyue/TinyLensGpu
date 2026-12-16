@@ -27,7 +27,7 @@ def test_dense_fit_matches_native_map_with_legacy_map_signature(
                 np.asarray(current.initial_values[:4]),
                 lambda_amplitude=20.0,
                 source_regularization="zero-order",
-                regularization_geometry="pixel", adaptive_reg_weighting="node",
+                regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
                 solve_rtol=1e-5,
                 solve_atol=1e-6,
             )
@@ -38,7 +38,7 @@ def test_dense_fit_matches_native_map_with_legacy_map_signature(
             lambda bx, by: (0.95 + 0.5 * by, 0.05 + 0.5 * bx),
             lambda_amplitude=20.0,
             source_regularization="zero-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
             solve_rtol=1e-5,
         )
 

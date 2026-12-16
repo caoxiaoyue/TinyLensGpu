@@ -83,7 +83,7 @@ def _fit_worker():
             jnp.full(renderer.image_shape, 0.12),
             0.82 * source + 0.02,
             source_regularization="zero-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         )
         strengths = PotentialCorrectionStrengths(10.0, 30.0, 350000.0)
         jax.block_until_ready(

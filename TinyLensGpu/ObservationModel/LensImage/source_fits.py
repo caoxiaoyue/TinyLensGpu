@@ -66,7 +66,9 @@ def write_source_fits(
     header["COMMENT"] = "Require kernel sum > 1e-7. Normalized slope ridge = 1e-7."
     for key, value in asdict(config).items():
         if key not in ("mls_order", "bandwidth_scale"):
-            header[f"HIERARCH CONFIG {key.upper()}"] = value
+            # SRCVER 1 uses PLACEMENT on disk, independently of the Python API.
+            field = "PLACEMENT" if key == "weighting" else key.upper()
+            header[f"HIERARCH CONFIG {field}"] = value
     hdus = fits.HDUList([fits.PrimaryHDU(), table])
     if image_plane_anchors is not None:
         anchors = np.asarray(image_plane_anchors)
@@ -121,14 +123,15 @@ def read_source_fits(path):
                 raise ValueError(f"Missing source interpolation metadata: {key}")
         if header["SRCVER"] != 1 or header["KERNEL"] != "WENDLAND_C2":
             raise ValueError("Unsupported source interpolation convention")
+        settings = {
+            key.removeprefix("CONFIG ").lower(): header[key]
+            for key in header
+            if key.startswith("CONFIG ")
+        }
+        if "placement" in settings:
+            settings["weighting"] = settings.pop("placement")
         config = UnstructuredConfig(
-            mls_order=header["MLSORDER"],
-            bandwidth_scale=header["BWSCALE"],
-            **{
-                key.removeprefix("CONFIG ").lower(): header[key]
-                for key in header
-                if key.startswith("CONFIG ")
-            },
+            mls_order=header["MLSORDER"], bandwidth_scale=header["BWSCALE"], **settings
         )
 
         def native(key):

@@ -144,7 +144,7 @@ def test_public_dense_fit_is_coupled_signed_and_has_normalized_gaussian_evidence
         lambda bx, by: (jnp.full_like(bx, 1.2), jnp.full_like(by, -0.8)),
         lambda_amplitude=0.4,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         initialization_provenance={"source": "analytic fixed linear source gradient"},
     )
     result = problem(1.3, lambda_potential)
@@ -402,7 +402,7 @@ def test_source_prior_and_fit_precision_preserve_process_defaults(
             lambda bx, by: (jnp.full_like(bx, 1.2), jnp.full_like(by, -0.8)),
             lambda_amplitude=0.4,
             source_regularization=source_regularization,
-            regularization_geometry="pixel", adaptive_reg_weighting="node",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         )
         result = problem.fit(1.3, 0.3)
         dense_prior = problem.dense_prior(1.3, 0.3)
@@ -473,7 +473,7 @@ def test_numerical_failure_has_status_and_no_evidence_or_prior_rescue(
         lambda bx, by: (jnp.ones_like(bx), jnp.full_like(by, -0.3)),
         lambda_amplitude=lambda_amplitude,
         source_regularization="zero-order",
-        regularization_geometry="pixel", adaptive_reg_weighting="node",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         solve_rtol=solve_rtol,
     )
     result = problem.fit(0.9, lambda_potential)
@@ -535,7 +535,7 @@ def test_masked_observation_result_preserves_data_and_both_image_diagnostics():
     assert result.configuration["n_data"] == 4
     assert result.configuration["source_regularization"] == "first-order"
     assert result.configuration["regularization_geometry"] == "metric_energy"
-    assert result.configuration["adaptive_reg_weighting"] == "derivative"
+    assert result.configuration["adaptive_reg_weighting_scheme"] == "derivative"
     assert result.configuration["n_potential"] == renderer.potential_grid.n_unknown
     assert result.initialization_provenance["source"] == "mock truth derivative"
     np.testing.assert_array_equal(result.data_active, image[~mask])
@@ -578,11 +578,11 @@ def test_fixed_adaptive_source_scale_enters_dense_operator_penalty_and_evidence(
             gradient,
             lambda_amplitude=20.0,
             source_regularization="first-order",
-            regularization_geometry="pixel", adaptive_reg_weighting="node",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
             source_scale=scale,
         )
         scale[:] = 100.0
-        source_prior = FiniteDifferenceRegularization(2, "first-order", adaptive_reg_weighting="node").matrix(
+        source_prior = FiniteDifferenceRegularization(2, "first-order", adaptive_reg_weighting_scheme="node").matrix(
             scale=jnp.array([1.0, 2.0, 4.0, 8.0]),
         )
         q = np.asarray(problem.dense_prior(0.3, 0.02))

@@ -51,7 +51,8 @@ def fit(
         source_grid_type="unstructured",
         n_nodes=9,
         unstructured_config=UnstructuredConfig(
-            placement=placement,
+            weighting=placement,
+            power=2,
             first_order_method=method,
             bandwidth_scale=5,
             seed=41,
@@ -99,7 +100,7 @@ def test_placement_and_native_projection_are_independent(method, weighting):
                 )
                 rho.to_dynamic()
                 model = fit(
-                    *args, adaptive_reg_rho=rho, adaptive_reg_weighting=weighting
+                    *args, adaptive_reg_rho=rho, adaptive_reg_weighting_scheme=weighting
                 )
                 off = model.evaluate(jnp.array([0.0]))
                 np.testing.assert_allclose(
@@ -206,7 +207,7 @@ def test_moving_grid_evidence_derivatives_and_strength_prior(method, weighting):
             method,
             "brightness",
             mass=mass,
-            adaptive_reg_weighting=weighting,
+            adaptive_reg_weighting_scheme=weighting,
             log_lambda_reg=strength,
             adaptive_reg_rho=rho,
         )

@@ -31,7 +31,7 @@ def test_construction_wraps_log_lambda_reg_as_paramu():
     assert model.n == 40
     assert model.regularization_geometry == "metric_energy"
     assert model.regularization_type == "first-order"
-    assert model.adaptive_reg_weighting == "derivative"
+    assert model.adaptive_reg_weighting_scheme == "derivative"
     assert model.source_grid_type == "uniform"
     assert model.interpolation == "bilinear"
     assert model.adaptive_reg_envelope == "asinh"

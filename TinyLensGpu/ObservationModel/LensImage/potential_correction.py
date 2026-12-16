@@ -108,7 +108,7 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         Source finite-difference prior, default ``"first-order"``.
     regularization_geometry : {"pixel", "metric_energy"}
         Use index differences or energy on the renderer's physical axes.
-    adaptive_reg_weighting : {"node", "derivative"}
+    adaptive_reg_weighting_scheme : {"node", "derivative"}
         Scale node amplitudes or weight each derivative penalty.
     source_scale : array_like, optional
         Fixed positive adaptive precision scale at each source node, shape
@@ -138,7 +138,7 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         lambda_amplitude,
         source_regularization="first-order",
         regularization_geometry="metric_energy",
-        adaptive_reg_weighting="derivative",
+        adaptive_reg_weighting_scheme="derivative",
         source_scale=None,
         initialization_provenance=None,
         macro_mapping=None,
@@ -153,7 +153,7 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
             lambda_amplitude=lambda_amplitude,
             source_regularization=source_regularization,
             regularization_geometry=regularization_geometry,
-            adaptive_reg_weighting=adaptive_reg_weighting,
+            adaptive_reg_weighting_scheme=adaptive_reg_weighting_scheme,
             source_scale=source_scale,
             macro_mapping=macro_mapping,
             solve_rtol=solve_rtol,

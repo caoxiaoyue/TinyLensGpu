@@ -23,7 +23,7 @@ def fit(placement="uniform", count=101, noise=None, settings=None, **kwargs):
         source_grid_type="unstructured",
         n_nodes=count,
         unstructured_config=UnstructuredConfig(
-            placement=placement, seed=41, bandwidth_scale=12, **(settings or {})
+            weighting=placement, seed=41, bandwidth_scale=12, **(settings or {})
         ),
         regularization_type="zero-order",
         log_lambda_reg=np.log(2.5),
@@ -74,10 +74,15 @@ def test_excess_snr_selects_only_the_low_noise_knot():
 
 
 def test_custom_weights_match_power_and_uniform_limits():
+    assert UnstructuredConfig().weighting == "brightness"
+    np.testing.assert_array_equal(
+        anchors("custom", source_seed_weights=scene()),
+        anchors("brightness", adapt_image=scene()),
+    )
     weights = scene() ** 2
     np.testing.assert_array_equal(
         anchors("custom", source_seed_weights=weights),
-        anchors("brightness", source_seed_image=scene(), nsub=2),
+        anchors("brightness", source_seed_image=scene(), nsub=2, settings=dict(power=2)),
     )
     uniform = anchors()
     for values, alpha in ((weights, 0), (weights * 0, 1), (np.ones_like(weights), 0.8)):
@@ -95,7 +100,7 @@ def test_custom_weights_match_power_and_uniform_limits():
         ("brightness", dict(adapt_image=scene()[:, :-1]), "shape"),
         ("brightness", dict(source_seed_image=np.full_like(scene(), np.nan)), "finite"),
         ("brightness", dict(source_seed_image=scene().astype(complex)), "real"),
-        ("brightness", dict(source_seed_image=scene() * 1e200), "finite"),
+        ("brightness", dict(source_seed_image=scene() * 1e200, settings=dict(power=2)), "finite"),
         ("custom", {}, "source_seed_weights"),
         ("custom", dict(source_seed_weights=-scene()), "nonnegative"),
         ("custom", dict(source_seed_weights=np.full_like(scene(), np.inf)), "finite"),
@@ -109,7 +114,7 @@ def test_invalid_placement_inputs(placement, options, message):
 
 
 def test_mixed_density_matches_knot_arc_and_background_fractions():
-    levels = regions(anchors("brightness", count=401, source_seed_image=scene()))
+    levels = regions(anchors("brightness", count=401, source_seed_image=scene(), settings=dict(power=2)))
     measured = np.array([np.mean(levels == level) for level in (5, 0.5, 0)])
     # 32 knot pixels, 40 arc pixels, 328 background. Squared brightness
     # totals 800 and 10, respectively, before adding 20% uniform sampling.

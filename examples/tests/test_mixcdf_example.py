@@ -14,7 +14,7 @@ def test_mixcdf_example():
     assert source["source_grid_type"] == "mixture_cdf"
     assert source["regularization_geometry"] == "metric_energy"
     assert source["regularization_type"] == "first-order"
-    assert source["adaptive_reg_weighting"] == "derivative"
+    assert source["adaptive_reg_weighting_scheme"] == "derivative"
     assert record["strengths"]["adaptive_reg_rho"]["value"] > 0
     assert source["interpolation"] == "bilinear"
     assert record["observation"]["nsub"] == 4

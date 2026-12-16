@@ -29,7 +29,7 @@ def test_requested_precision_covers_psf_mapping_gradient_actions_and_evidence(
         renderer = _renderer(dtype=dtype, source_n=2, bbox=(-0.5, 0.5, -0.5, 0.5))
         options = dict(
             lambda_amplitude=20.0, source_regularization="zero-order", solve_rtol=1e-5,
-            regularization_geometry="pixel", adaptive_reg_weighting="node",
+            regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         )
         if algorithm == "single_step":
             problem = SingleStepPotentialCorrection(

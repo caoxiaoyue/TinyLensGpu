@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ._seed_weights import native_seed_weights
 from .mapping import UniformSourceGrid, lens_mapping_operator_from
 
 
@@ -18,38 +19,31 @@ class MixtureCDFConfig:
     mixing_fraction: float = 0.85
     kernels_per_axis: int = 24
     bandwidth_multiplier: float = 1.2
-    seed_snr_threshold: float = 2.0
-    seed_power: float = 2.0
+    snr_threshold: float = 2.0
+    power: float = 1.0
+    weighting: str = "brightness"
 
     def __post_init__(self):
         if not 0 <= self.mixing_fraction < 1:
             raise ValueError("mixing_fraction must be in [0, 1)")
         if type(self.kernels_per_axis) is not int or self.kernels_per_axis < 2:
             raise ValueError("kernels_per_axis must be an integer >= 2")
-        for key in ("bandwidth_multiplier", "seed_power"):
+        if self.weighting not in ("uniform", "brightness", "snr"):
+            raise ValueError("MixCDF weighting must be uniform, brightness or snr")
+        for key in ("bandwidth_multiplier", "power"):
             value = getattr(self, key)
             if not isfinite(value) or value <= 0:
                 raise ValueError(f"{key} must be finite and positive")
-        if not isfinite(self.seed_snr_threshold):
-            raise ValueError("seed_snr_threshold must be finite")
+        if not isfinite(self.snr_threshold):
+            raise ValueError("snr_threshold must be finite")
 
     def seed_weights(self, reference, noise, mask, nsub=1):
-        """Split native excess-SNR weights equally among selected subpixel rays."""
-        if reference is None or noise is None:
-            raise ValueError("mixture_cdf requires adapt_image and noise_map")
-        image, sigma = np.asarray(reference), np.asarray(noise)
+        """Split native image-plane weights equally among selected subpixel rays."""
         active = ~np.asarray(mask, dtype=bool)
-        if image.shape != active.shape or sigma.shape != active.shape:
-            raise ValueError("adapt_image and noise_map must match the seed mask")
         if not active.any():
             raise ValueError("source_seed_mask must include at least one seed pixel")
-        if not np.all(np.isfinite(sigma[active]) & (sigma[active] > 0)):
-            raise ValueError("seed noise must be positive and finite")
-        excess = np.maximum(image[active] / sigma[active] - self.seed_snr_threshold, 0)
         native = np.zeros(active.shape)
-        native[active] = excess**self.seed_power / nsub**2
-        if not np.isfinite(native).all():
-            raise ValueError("seed weights must be finite")
+        native[active] = native_seed_weights(self, ~active, reference, noise) / nsub**2
         expanded = np.repeat(np.repeat(native, nsub, axis=0), nsub, axis=1)
         selected = np.repeat(np.repeat(active, nsub, axis=0), nsub, axis=1)
         return jnp.asarray(expanded[selected])

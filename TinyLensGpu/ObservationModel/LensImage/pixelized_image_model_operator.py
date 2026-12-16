@@ -347,10 +347,10 @@ class PixelizedImageProbModelOperator(ck.Module):
         Fixed, PSF-convolved reference source arc on the native image grid.
         At each mass proposal the active subpixel rays project its brightness
         onto the current source nodes. Required for adaptive rho, including
-        dynamic rho initialized at zero. Dynamic MixCDF also requires it.
-        Each seed pixel contributes its positive excess signal-to-noise raised
-        to the configured power, shared among its rays. A single bright pixel
-        is sufficient. With no excess the grid is uniform on the seed extent.
+        dynamic rho initialized at zero. Dynamic MixCDF requires a reference
+        for brightness (default) and SNR weighting, but not uniform weighting.
+        Each seed pixel shares its weight equally among its rays. Zero total
+        weight produces uniform source spacing on the seed extent.
         An empty seed mask cannot define an extent and is rejected.
     source_bbox_padding : float, optional
         Fractional padding passed to source-plane bbox inference when
@@ -580,7 +580,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         self._use_jacobi = preconditioner_type == "jacobi"
         self._bind_prior = self._use_jacobi or (
             self.source_model.regularization_geometry != "pixel"
-            or self.source_model.adaptive_reg_weighting != "node"
+            or self.source_model.adaptive_reg_weighting_scheme != "node"
         )
         if self._use_jacobi and (self.has_lens_light or solver_type != "pcg"):
             raise ValueError("Jacobi requires source-only PCG.")
@@ -595,7 +595,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         self.reg_builder = None if self._bind_prior else FiniteDifferenceRegularization(
             source_n,
             self.reg_type,
-            adaptive_reg_weighting="node",
+            adaptive_reg_weighting_scheme="node",
         )
         self._initial_linear = None
         if initial_source is not None:
@@ -943,7 +943,7 @@ class PixelizedImageProbModelOperator(ck.Module):
     def _source_prior_data(self, bbox, scale):
         """Bind unit-strength scaled precision to this proposal's physical axes."""
         inv_scale, _ = safe_inv_scale(scale)
-        weighted = self.source_model.adaptive_reg_weighting == "derivative" and self.reg_type != "zero-order"
+        weighted = self.source_model.adaptive_reg_weighting_scheme == "derivative" and self.reg_type != "zero-order"
         prior = unit_source_prior(self.source_model, bbox, scale if weighted else None)
         bands = prior.bands(
             dtype=self._reg_dtype(scale, bbox),
@@ -977,7 +977,7 @@ class PixelizedImageProbModelOperator(ck.Module):
             inv_scale, _ = safe_inv_scale(scale)
             derivative = (
                 self.source_model.regularization_type == "first-order"
-                and self.source_model.adaptive_reg_weighting == "derivative"
+                and self.source_model.adaptive_reg_weighting_scheme == "derivative"
             )
             prior = scattered_prior(self.source_model, grid, scale if derivative else None)
             if derivative and scale is not None:
@@ -1813,7 +1813,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 reg_matvec=self._uniform_reg_matvec,
                 apply_source_data_adjoint=self.sim_obj.apply_source_data_adjoint,
                 geometry=self.source_model.regularization_geometry,
-                weighting=self.source_model.adaptive_reg_weighting,
+                weighting=self.source_model.adaptive_reg_weighting_scheme,
             )
             source = linear_params[:n_source]
             lens = None

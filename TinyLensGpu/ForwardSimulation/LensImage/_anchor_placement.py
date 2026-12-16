@@ -3,42 +3,17 @@
 import numpy as np
 from scipy.spatial import cKDTree
 
-
-def _values(data, mask, name):
-    if data is None:
-        raise ValueError(f"Placement requires {name}")
-    array = np.asarray(data)
-    if array.shape != mask.shape or array.dtype.kind not in "iuf":
-        raise ValueError(f"{name} must be real and match the native image shape")
-    values = array[~mask].astype(float)
-    if not np.isfinite(values).all():
-        raise ValueError(f"{name} must be finite on eligible pixels")
-    return values
+from TinyLensGpu.utils.lensing._seed_weights import native_seed_weights
 
 
 def _target(sim, config, mask):
     n = np.count_nonzero(~mask)
     uniform = np.full(n, 1 / n)
-    if config.placement == "uniform":
-        return uniform
-    if config.placement == "custom":
-        weights = _values(sim.source_seed_weights, mask, "source_seed_weights")
-        if np.any(weights < 0):
-            raise ValueError("source_seed_weights must be nonnegative")
-    else:
-        image = sim.source_seed_image
-        if image is None:
-            image = sim.adapt_image
-        signal = _values(image, mask, "source_seed_image or adapt_image")
-        with np.errstate(over="ignore"):
-            if config.placement == "snr":
-                noise = _values(sim.noise_map, mask, "noise_map")
-                if np.any(noise <= 0):
-                    raise ValueError("noise_map must be positive")
-                signal = signal / noise - config.snr_threshold
-            weights = np.maximum(signal, 0) ** config.power
-        if not np.isfinite(weights).all():
-            raise ValueError("Placement weights must be finite")
+    image = sim.source_seed_image if sim.source_seed_image is not None else sim.adapt_image
+    weights = native_seed_weights(
+        config, mask, image, sim.noise_map, custom=sim.source_seed_weights,
+        reference_name="source_seed_image or adapt_image",
+    )
     if config.mixing_fraction == 0 or np.ptp(weights) == 0:
         return uniform
     weights /= weights.max()

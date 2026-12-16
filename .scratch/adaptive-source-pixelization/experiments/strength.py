@@ -150,7 +150,7 @@ def run():
             axes = dict(source_bbox=bbox)
             fixed = dict(fixed_source_bbox=bbox)
         else:
-            config = MixtureCDFConfig()
+            config = MixtureCDFConfig(weighting="snr", power=2)
             weights = config.seed_weights(
                 image, np.full_like(image, NOISE), np.zeros_like(image, bool)
             )
@@ -163,9 +163,10 @@ def run():
             settings = dict(
                 strength_prior="calibrated",
                 source_grid_type=kind,
+                mixture_cdf_config=config if kind == "mixture_cdf" else None,
                 regularization_geometry=geometry,
                 regularization_type=order,
-                adaptive_reg_weighting="derivative",
+                adaptive_reg_weighting_scheme="derivative",
             )
             source = PixelizedSourceModel(n, log_lambda_reg=0.0, **settings)
             prior = source.regularization(**axes)

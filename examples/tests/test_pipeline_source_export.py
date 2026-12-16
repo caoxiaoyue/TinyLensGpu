@@ -192,7 +192,7 @@ def _small_source_export_model(image_data=None):
     rho.to_dynamic()
     source = PixelizedSourceModel(
         n=3, log_lambda_reg=lam, regularization_type="first-order", adaptive_reg_rho=rho,
-        regularization_geometry="pixel", adaptive_reg_weighting="node", strength_prior="historical",
+        regularization_geometry="pixel", adaptive_reg_weighting_scheme="node", strength_prior="historical",
     )
     phys = PhysicalModel(lens_mass=[mass], source_light=[source], lens_light=[])
     psf = jnp.asarray([[1.0]])
