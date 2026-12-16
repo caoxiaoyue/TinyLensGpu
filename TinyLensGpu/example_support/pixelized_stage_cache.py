@@ -2,7 +2,7 @@
 
 from numbers import Integral
 
-from .adaptation import artifact_fingerprint, recover_source_reference
+from .adaptation import artifact_fingerprint, matches_pixelized_objective, recover_source_reference
 
 
 def load_pixelized_checkpoint(load_stage, output_dir, tag, *, resume):
@@ -23,7 +23,7 @@ def matching_pixelized_checkpoint(cached, objective, tag, *, producer=False):
     if cached is None:
         return None
     saved = (cached.get("extra") or {}).get("objective")
-    if saved == objective or (producer and saved is None):
+    if matches_pixelized_objective(saved, objective) or (producer and saved is None):
         return cached
     print(f"[stage-{tag.upper()}] cached objective differs; recomputing.")
     return None

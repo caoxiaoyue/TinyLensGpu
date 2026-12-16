@@ -53,6 +53,7 @@ from TinyLensGpu.example_support import (
     adapt_image_kwargs,
     artifact_fingerprint,
     recover_source_reference,
+    matches_pixelized_objective,
     pixelized_objective_provenance,
     require_reference_observation,
     StageStorageConfig,
@@ -235,7 +236,7 @@ def _cached_pixel_stage(tag, objective, skip_done, *, allow_legacy_reference=Fal
         print(f"[stage-{tag.upper()}] cached metadata is invalid; recomputing.")
         return None
     saved_objective = extra.get("objective")
-    if saved_objective != objective and not (allow_legacy_reference and saved_objective is None):
+    if not matches_pixelized_objective(saved_objective, objective) and not (allow_legacy_reference and saved_objective is None):
         print(f"[stage-{tag.upper()}] cached objective differs; recomputing.")
         return None
     if "source_interpolation" in extra or "source_boundary" in extra:

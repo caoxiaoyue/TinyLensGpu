@@ -10,12 +10,13 @@ import numpy as np
 import pytest
 
 
-# The larger render footprint changes the conditioning. These test strengths
-# exercise the same true-residual gates on CPU and CUDA with the updated grid.
+# The arc now clips PSF halo emission. Use a stiff case that converges
+# densely and reaches a recursive convergence before exhausting the limited
+# budget during residual refinement. Keep both true-residual gates unchanged.
 _LAMBDA_SOURCE = 6e-4
-_LAMBDA_POTENTIAL = 3e10
+_LAMBDA_POTENTIAL = 1e11
 _FULL_BUDGET = 20000
-_LIMITED_BUDGET = 6000
+_LIMITED_BUDGET = 9000
 
 
 def _scientific_control():

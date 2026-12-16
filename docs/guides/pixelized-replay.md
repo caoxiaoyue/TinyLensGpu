@@ -81,4 +81,8 @@ An explicit support must match the effective seed exactly. With no support,
 the old model emitted on the entire PSF render footprint: replay is safe only
 if every such pixel is in the effective seed. A delta PSF with the whole fit
 as seed is one example. Otherwise refit rather than relabeling a checkpoint.
-Objective fingerprints have changed; cached sampler stages must be regenerated.
+Sampler caches with both legacy mask fingerprints equal to the current arc
+are reused only when the entire original objective and fingerprint match.
+A fingerprint alone cannot establish equivalence for unrestricted emission.
+Unstructured replay preserves fixed nodes or resolved image-plane anchors;
+refit old dynamic records that lack their original anchors.

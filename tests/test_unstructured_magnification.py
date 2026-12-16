@@ -130,3 +130,21 @@ def test_automatic_anchors_follow_each_trial_sis_in_dense_evaluation():
             np.testing.assert_allclose(
                 result.source_grid.nodes, anchors - radius * direction, atol=1e-12
             )
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_arc_replay_preserves_supplied_geometry(fixed):
+    from TinyLensGpu.ObservationModel import replay_source_fit
+    from TinyLensGpu.utils.lensing import UnstructuredGrid
+
+    nodes = np.array([[-0.13, 0.05], [0.1, 0.1], [0.12, -0.1]])
+    geometry = ({"fixed_source_grid": UnstructuredGrid(nodes)} if fixed
+                else {"image_plane_anchors": nodes})
+    arc = np.eye(8, dtype=bool)
+    original = fit(count=3, arc_mask=arc, **geometry)
+    result, info = original.evaluate_with_diagnostics()
+    restored, theta = replay_source_fit(info.source_record, lens_mass=[Shear(0., 0.)])
+    repeated = restored.evaluate(theta)
+    np.testing.assert_array_equal(restored.sim_obj.arc_mask, arc)
+    np.testing.assert_allclose(repeated.source_grid.nodes, result.source_grid.nodes)
+    np.testing.assert_allclose(repeated.model_image, result.model_image, atol=1e-6)

@@ -103,6 +103,7 @@ from TinyLensGpu.example_support import (
     stage_from_payload,
     adapt_image_kwargs,
     artifact_fingerprint,
+    matches_pixelized_objective,
     pixelized_objective_provenance,
     export_source_package,
     require_valid_reconstruction,
@@ -263,7 +264,7 @@ def _comparison_cache_matches(payload, objective, role):
     """Require the current objective and the saved arm's own identity."""
     extra = payload.get("extra") or {}
     return (
-        extra.get("objective") == objective
+        matches_pixelized_objective(extra.get("objective"), objective)
         and extra.get("pipeline_schema") == _comparison_cache_schema(objective)
         and extra.get("comparison_role") == role
     )

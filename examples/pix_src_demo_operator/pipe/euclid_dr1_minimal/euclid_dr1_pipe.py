@@ -147,6 +147,7 @@ from TinyLensGpu.example_support import (
     draw_image_panel,
     export_source_package,
     load_stage,
+    matches_pixelized_objective,
     pixelized_objective_provenance,
     require_valid_reconstruction,
     resolve_source_interpolation,
@@ -1225,7 +1226,7 @@ def run_stage_b(
 
     arc_count = int(np.count_nonzero(~arc_mask))
     if arc_count < 2:
-        raise ValueError("The source seed/arc mask must include at least two fitted pixels.")
+        raise ValueError("The arc mask must include at least two fitted pixels.")
     if cfg.seed_radii is None:
         _, _, rr_b = coordinate_grids(lens_sub.shape, cfg.dpix, center_xy=(cx_l, cy_l))
         arc_inner = float(rr_b[~arc_mask].min())
@@ -1237,7 +1238,7 @@ def run_stage_b(
             f"runtime={arc_mask_info['runtime_ms']:.1f} ms"
         )
     else:
-        print(f'[stage-B] Manual source seed: {arc_inner:.3f}"–{arc_outer:.3f}", {arc_count} pixels.')
+        print(f'[stage-B] Manual arc mask: {arc_inner:.3f}"–{arc_outer:.3f}", {arc_count} pixels.')
 
     pos_like_a = _solve_position_likelihood(
         medians_a, (cx_s, cy_s), threshold_arcsec=cfg.pos_thr_stage_c, tag="stage-B pos-like",
@@ -1267,7 +1268,7 @@ def run_stage_b(
 
     fits.writeto(arc_path, arc_mask.astype(np.uint8), overwrite=True)
 
-    # Display the fit and source seed annuli alongside the residuals.
+    # Display the fit and arc mask annuli alongside the residuals.
     ny, nx = image_data.shape
     extent = [-nx * cfg.dpix / 2.0, nx * cfg.dpix / 2.0, -ny * cfg.dpix / 2.0, ny * cfg.dpix / 2.0]
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.6))
@@ -1477,7 +1478,7 @@ def run_stage_c(
     if skip_done and ckpt_path.exists():
         payload = load_stage(storage, "c")
         extra = payload["extra"]
-        if extra.get("objective") == objective:
+        if matches_pixelized_objective(extra.get("objective"), objective):
             print("[stage-C] Loaded cached checkpoint.")
             return stage_from_payload(payload), extra["medians"], extra["s1_package"]
 
@@ -1568,7 +1569,7 @@ def run_stage_d(
     if skip_done and ckpt_path.exists():
         payload = load_stage(storage, "d")
         extra = payload["extra"]
-        if extra.get("objective") == objective:
+        if matches_pixelized_objective(extra.get("objective"), objective):
             print("[stage-D] Loaded cached checkpoint.")
             return (
                 stage_from_payload(payload), extra["medians"], extra["map_values"],
@@ -1787,7 +1788,7 @@ def run_stage_f(
         payload = load_stage(storage, "f")
         extra = payload["extra"]
         if (
-            extra.get("objective") == objective
+            matches_pixelized_objective(extra.get("objective"), objective)
             and extra.get("core_noise_info") == core_info
             and extra.get("source_settings") == objective["source"]
         ):
@@ -1901,8 +1902,8 @@ def parse_args() -> argparse.Namespace:
                    help="Override Stage A/B outer radius in arcsec (default: 2.0)")
     p.add_argument("--r-in", type=float, default=None,
                    help="Override Stage B inner radius in arcsec (default: clip(0.35 * theta_E, 0.15, 0.30))")
-    p.add_argument("--seed-r-in", type=float, help="Override the source seed annulus inner radius in arcsec")
-    p.add_argument("--seed-r-out", type=float, help="Override the source seed annulus outer radius in arcsec")
+    p.add_argument("--seed-r-in", type=float, help="Override the arc mask annulus inner radius in arcsec")
+    p.add_argument("--seed-r-out", type=float, help="Override the arc mask annulus outer radius in arcsec")
     p.add_argument("--pixel-solver", choices=("pcg", "pnpg", "schur_apg"), default="pcg",
                    help="Pixelized-stage linear solver (default: pcg)")
     p.add_argument("--pixel-preconditioner", choices=("gmg", "block"), default="gmg",

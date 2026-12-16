@@ -232,6 +232,23 @@ def require_reference_observation(likelihood, package):
         raise ValueError("Source reference does not match the observation, mask, PSF, or subpixel sampling.")
 
 
+def matches_pixelized_objective(saved, current):
+    """Match an exact objective or the verified equal-mask v2 representation."""
+    if saved == current:
+        return True
+    if not isinstance(saved, dict) or saved.get("version") != 2 or current.get("version") != 3:
+        return False
+    # Recreate the entire old objective from current inputs. This checks its
+    # original fingerprint and all settings without mutating the checkpoint.
+    # Fingerprints alone cannot prove equivalence of an unrestricted PSF halo.
+    observation = dict(current["observation"])
+    arc = observation.pop("arc_mask")
+    observation.update(source_seed_mask=arc, source_support_mask=arc)
+    legacy = {**current, "version": 2, "observation": observation}
+    legacy.pop("fingerprint")
+    return saved == {**legacy, "fingerprint": artifact_fingerprint(legacy)}
+
+
 def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None, upstream=None):
     """Record the actual model settings used to decide whether a stage can resume.
 

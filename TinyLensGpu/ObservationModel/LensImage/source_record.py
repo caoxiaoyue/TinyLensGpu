@@ -6,6 +6,7 @@ import numpy as np
 
 from TinyLensGpu.Inference.param_u import ParamU
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig, MixtureCDFGrid
+from TinyLensGpu.utils.lensing.unstructured import UnstructuredConfig, UnstructuredGrid
 from TinyLensGpu.utils.provenance import artifact_fingerprint
 
 _PNPG_FIELDS = (
@@ -163,6 +164,13 @@ def source_fit_record(model, result):
             "source_bbox_outlier_frac",
         )
     }
+    if source.source_grid_type == "unstructured":
+        # Capture the resolved image-plane geometry even for generated anchors.
+        observation.update(
+            image_plane_anchors=model.sim_obj.grid_builder.anchors,
+            source_seed_image=config.source_seed_image,
+            source_seed_weights=config.source_seed_weights,
+        )
     observation.update(
         image_data=model.image_data,
         noise_map=model.noise_map,
@@ -289,6 +297,13 @@ def replay_source_fit(record, *, lens_mass, lens_light=()):
         options["adaptive_reg_weighting_scheme"] = options.pop("adaptive_reg_weighting")
     if options["mixture_cdf_config"] is not None:
         options["mixture_cdf_config"] = _restore_mixcdf(options["mixture_cdf_config"])
+    if options.get("unstructured_config") is not None:
+        if record["update"] == "dynamic" and observation.get("image_plane_anchors") is None:
+            raise ValueError("Missing original image-plane anchors. Refit the source.")
+        # The constructor selects Wendland itself and forbids a user override.
+        if options.pop("interpolation") != "wendland":
+            raise ValueError("Invalid unstructured interpolation in source record.")
+        options["unstructured_config"] = UnstructuredConfig(**options["unstructured_config"])
     source = PixelizedSourceModel(
         **options, **{k: _restore_strength(v) for k, v in record["strengths"].items()}
     )
@@ -304,7 +319,7 @@ def replay_source_fit(record, *, lens_mass, lens_light=()):
     pcg = {k: solver.pop(k) for k in ("pcg_max_iter", "pcg_rtol") if k in solver}
     if record["update"] == "fixed":
         grid = jax.tree_util.tree_map(jnp.asarray, record["grid"])
-        if isinstance(grid, MixtureCDFGrid):
+        if isinstance(grid, (MixtureCDFGrid, UnstructuredGrid)):
             solver["fixed_source_grid"] = grid
         else:
             x, y = grid

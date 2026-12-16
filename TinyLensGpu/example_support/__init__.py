@@ -3,6 +3,7 @@
 from .adaptation import (
     adapt_image_kwargs,
     artifact_fingerprint,
+    matches_pixelized_objective,
     pixelized_objective_provenance,
     pixelized_observation_provenance,
     recover_source_reference,
@@ -44,6 +45,7 @@ __all__ = [
     "is_square_bbox",
     "load_stage",
     "normalize_source_bbox",
+    "matches_pixelized_objective",
     "pixelized_objective_provenance",
     "pixelized_observation_provenance",
     "posterior_quantiles",

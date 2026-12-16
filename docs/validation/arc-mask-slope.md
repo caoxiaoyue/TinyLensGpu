@@ -1,6 +1,6 @@
 # Dynamic source box: arc-mask control
 
-`benchmarks/arc_mask_slope.py` uses a 24 × 24 EPL + shear mock with an
+`examples/arc_mask_slope.py` uses a 24 × 24 EPL + shear mock with an
 analytic circular Sérsic n=1 source, no foreground, a delta PSF, 0.1 arcsec
 pixels, Gaussian noise σ=0.03 (seed 42) and true γ=2. The 12 × 12 bilinear
 grid follows the same back-projected annulus (0.32–0.83 arcsec) in each fit.
@@ -30,7 +30,7 @@ Reproduce from the repository root in the project environment:
 ref=$(mktemp -d)
 git archive 8c3e3a5 TinyLensGpu | tar -x -C "$ref"
 export JAX_PLATFORMS=cpu OPENBLAS_NUM_THREADS=1
-PYTHONPATH="$ref" python benchmarks/arc_mask_slope.py --legacy > "$ref/abc.csv"
-PYTHONPATH="$PWD" python benchmarks/arc_mask_slope.py > "$ref/d.csv"
+PYTHONPATH="$ref" python examples/arc_mask_slope.py --legacy > "$ref/abc.csv"
+PYTHONPATH="$PWD" python examples/arc_mask_slope.py > "$ref/d.csv"
 diff <(grep '^A,' "$ref/abc.csv" | cut -d, -f2-) <(grep '^D,' "$ref/d.csv" | cut -d, -f2-)
 ```
