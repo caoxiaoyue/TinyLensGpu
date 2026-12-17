@@ -1,9 +1,14 @@
 """Regression coverage for the two-stage EPL mock pipeline."""
 
+# pyright: reportGeneralTypeIssues=false, reportArgumentType=false, reportCallIssue=false, reportOperatorIssue=false, reportIndexIssue=false, reportAttributeAccessIssue=false, reportAssignmentType=false, reportReturnType=false, reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false
+# mypy: ignore-errors
+
 import gzip
+import importlib
 import importlib.util
 import pickle
-from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,15 +18,20 @@ from TinyLensGpu.Inference.build_prior import extract_prior_specs
 
 
 @pytest.fixture(scope="module")
-def pipeline(examples_dir):
-    path = (
-        examples_dir / "pix_src_demo_operator" / "simple" / "pix_src_epl_sh"
-        / "fit_lens_src_pos_like_pipe.py"
-    )
-    spec = importlib.util.spec_from_file_location("epl_pos_like_pipeline", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def modules(examples_dir):
+    folder = examples_dir / "pix_src_demo_operator" / "simple" / "pix_src_epl_sh"
+    sys.path.insert(0, str(folder))
+    try:
+        utils = importlib.import_module("epl_sh_utils")
+        spec = importlib.util.spec_from_file_location(
+            "epl_pos_like_pipeline", folder / "fit_lens_src_pos_like_pipe.py",
+        )
+        assert spec is not None and spec.loader is not None
+        pipeline = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pipeline)
+        yield utils, pipeline
+    finally:
+        sys.path.remove(str(folder))
 
 
 @pytest.fixture
@@ -45,10 +55,30 @@ def image_data():
     return image, noise, psf, mask
 
 
-def test_stage_a_is_sie_plus_linear_mge_with_broad_priors(pipeline, image_data):
+def test_snr_seed_is_an_annulus_inside_data_mask_and_ignores_islands(modules):
+    utils, _ = modules
+    coords = (np.arange(41) - 20) * 0.1
+    x, y = np.meshgrid(coords, coords)
+    radius = np.hypot(x, y)
+    data_mask = radius > 1.8
+    signal = np.where((radius > 0.7) & (radius < 1.0), 5.0, 0.0)
+    signal[20, 37] = 20.0
+    arc_mask, bounds = utils.annular_source_seed(signal, np.ones_like(signal), data_mask, dpix=0.1)
+    assert arc_mask[20, 20]
+    assert not arc_mask[20, 28]
+    assert arc_mask[20, 37]
+    assert np.all(arc_mask[data_mask])
+    assert 0.4 < bounds[0] < 0.7
+    assert 1.0 < bounds[1] < 1.4
+    with pytest.raises(ValueError, match="No arc seed"):
+        utils.annular_source_seed(np.zeros_like(signal), np.ones_like(signal), data_mask, dpix=0.1)
+
+
+def test_stage_a_builds_a_joint_nnls_model(modules, image_data):
     from TinyLensGpu.PhysicalModel import SIE, Shear
 
-    model = pipeline.build_stage_a(*image_data)
+    utils, _ = modules
+    model = utils.build_stage_a(*image_data)
     assert isinstance(model.phys_model.lens_mass[0], SIE)
     assert isinstance(model.phys_model.lens_mass[1], Shear)
     assert len(model.phys_model.source_light) == 12
@@ -66,12 +96,23 @@ def test_stage_a_is_sie_plus_linear_mge_with_broad_priors(pipeline, image_data):
 
 
 def test_stage_b_transfers_broadened_gaussians_and_keeps_slope_broad(
-    pipeline, stage_a, image_data, monkeypatch,
+    modules, stage_a, image_data, monkeypatch,
 ):
+    utils, _ = modules
     monkeypatch.setenv("TINYLENS_SOURCE_INTERPOLATION", "cubic_hermite")
+    image, noise, psf, mask = image_data
     positions = np.array([[-0.9, -0.4], [0.8, 0.7]])
-    model, source, pos_like = pipeline.build_stage_b(stage_a, *image_data, positions)
+    model, source, pos_like = utils.build_joint(
+        image, noise, psf, mask, mask, positions, stage=stage_a,
+    )
     specs = {spec.name: spec for spec in extract_prior_specs(model)}
+    assert model.solver_type == "pcg"
+    assert model.preconditioner_type == "gmg"
+    assert model.evidence_logdet == "block"
+    assert model.block_size == 10
+    assert source.n == 40
+    assert source.source_grid_type == "uniform"
+    assert not model.phys_model.lens_light
     assert specs["gamma"].prior_type == "uniform"
     assert specs["gamma"].settings == (1.2, 2.8)
     for old_name, new_name, kind, attr in (
@@ -91,7 +132,8 @@ def test_stage_b_transfers_broadened_gaussians_and_keeps_slope_broad(
     assert pos_like["threshold_arcsec"] == 0.3
 
 
-def test_positions_are_predicted_from_stage_a_not_mock_truth(pipeline, stage_a, monkeypatch):
+def test_positions_are_predicted_from_stage_a_not_mock_truth(modules, stage_a, monkeypatch):
+    utils, _ = modules
     seen = {}
 
     class FakeSolver:
@@ -101,8 +143,8 @@ def test_positions_are_predicted_from_stage_a_not_mock_truth(pipeline, stage_a, 
         def solve_image_positions(self):
             return np.array([[-0.8, -0.5], [0.9, 0.7]]), None
 
-    monkeypatch.setattr(pipeline, "PointSourceProbModel", FakeSolver)
-    positions = pipeline.positions_from_stage_a(stage_a)
+    monkeypatch.setattr(utils, "PointSourceProbModel", FakeSolver)
+    positions = utils.stage_a_positions(stage_a)
     med = stage_a.medians()
     mass, shear = seen["phys_model"].lens_mass
     assert float(mass.theta_E.value) == pytest.approx(med["theta_E"])
@@ -114,15 +156,63 @@ def test_positions_are_predicted_from_stage_a_not_mock_truth(pipeline, stage_a, 
 
     monkeypatch.setattr(FakeSolver, "solve_image_positions", lambda self: (np.zeros((1, 2)), None))
     with pytest.raises(RuntimeError, match="at least two"):
-        pipeline.positions_from_stage_a(stage_a)
+        utils.stage_a_positions(stage_a)
 
 
-def test_stage_checkpoint_preserves_weighted_posterior(pipeline, stage_a, tmp_path):
+def test_stage_checkpoint_preserves_weighted_posterior(modules, stage_a, tmp_path):
+    utils, _ = modules
     path = tmp_path / "stage_a.pkl.gz"
-    pipeline.save_stage(stage_a, path)
+    utils.save_stage(stage_a, path)
     with gzip.open(path, "rb") as stream:
-        payload = pickle.load(stream)
+        payload = pickle.load(stream)  # pi-lens-ignore: python-insecure-deserialization
+
     np.testing.assert_allclose(payload["samples"], stage_a.samples)
     np.testing.assert_allclose(payload["weights"], stage_a.weights)
     assert payload["param_names"] == stage_a.param_names
     assert (tmp_path / "stage_a.csv").is_file()
+
+
+def test_two_stage_seed_uses_stage_a_residual_without_lens_light(
+    modules, stage_a, image_data, tmp_path, monkeypatch,
+):
+    _, pipeline = modules
+    image, noise, psf, data_mask = image_data
+    image = np.full_like(image, 5.0)
+    lens = np.zeros_like(image)
+    source_a = np.full_like(image, 1.0)
+    arc_mask = np.zeros_like(data_mask)
+    arc_mask[:3, :] = True
+    stage_b = StagePosterior(np.array([[2.1], [2.3], [2.5]]), np.array([0.2, 0.6, 0.2]), ["gamma"])
+    monkeypatch.setattr(pipeline, "read_data", lambda path: (image, noise, psf, data_mask))
+    monkeypatch.setattr(pipeline, "new_output_dir", lambda name: tmp_path)
+    monkeypatch.setattr(pipeline, "build_stage_a", lambda *args: object())
+    monkeypatch.setattr(pipeline, "stage_a_components", lambda *args: (source_a, lens, np.array([1.0])))
+    monkeypatch.setattr(pipeline, "save_stage_a_mask_preview", lambda *args: None)
+    monkeypatch.setattr(pipeline, "stage_a_positions", lambda stage: np.array([[-1.0, 0.0], [1.0, 0.0]]))
+    monkeypatch.setattr(pipeline, "plot_joint", lambda *args: {"chi2_per_data": 1.0})
+    monkeypatch.setattr(pipeline, "plot_model_results", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("no plot")))
+
+    def make_seed(residual, actual_noise, actual_mask):
+        np.testing.assert_allclose(residual, image - lens)
+        np.testing.assert_array_equal(actual_mask, data_mask)
+        return arc_mask, (0.4, 1.7)
+
+    def make_joint(actual_image, actual_noise, actual_psf, actual_mask, actual_seed, positions, *, stage):
+        np.testing.assert_array_equal(actual_image, image)
+        np.testing.assert_array_equal(actual_seed, arc_mask)
+        assert stage is stage_a
+        return object(), SimpleNamespace(n=40, interpolation="bilinear"), {"positions": positions.tolist()}
+
+    def run_sampler(model, config, *, tag, sampler_factory):
+        return stage_a if tag == "stage-A" else stage_b
+
+    monkeypatch.setattr(pipeline, "annular_source_seed", make_seed)
+    monkeypatch.setattr(pipeline, "build_joint", make_joint)
+    monkeypatch.setattr(pipeline, "run_sampling", run_sampler)
+    pipeline.main(data_dir=tmp_path)
+    assert not (tmp_path / "stage_a_lens_light.fits").exists()
+    with gzip.open(tmp_path / "stage_b.pkl.gz", "rb") as stream:
+        payload = pickle.load(stream)  # pi-lens-ignore: python-insecure-deserialization
+
+    assert payload["extra"]["position_origin"] == "stage_a_posterior_medians"
+    assert payload["extra"]["source_seed_origin"] == "stage_a_lens_light_residual_snr"

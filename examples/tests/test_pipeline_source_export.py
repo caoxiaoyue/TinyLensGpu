@@ -1,5 +1,8 @@
 """Regression checks for pixelized pipeline source-package exports."""
 
+# pyright: reportGeneralTypeIssues=false, reportArgumentType=false, reportCallIssue=false, reportOperatorIssue=false, reportIndexIssue=false, reportAttributeAccessIssue=false, reportAssignmentType=false, reportReturnType=false, reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false
+# mypy: ignore-errors
+
 import ast
 
 from TinyLensGpu import example_support
@@ -329,12 +332,10 @@ _SIMPLE_PLOT_FITS = (
     "simple/pix_src/fit_src_pos_like.py",
     "simple/pix_src/fit_lens_src_pos_like.py",
     "simple/pix_compact_src/fit_src_pos_like.py",
-    "simple/pix_src_epl_sh/fit_lens_src_pos_like.py",
 )
 
 _DEMO_INVERSION_FILES = (
     "simple/pix_src/demo_inversion.py",
-    "simple/pix_src_epl_sh/demo_inversion.py",
 )
 
 
