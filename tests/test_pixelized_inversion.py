@@ -776,6 +776,42 @@ def test_pixelized_position_likelihood_penalizes_bad_model() -> None:
 
 
 @pytest.mark.unit
+def test_pixelized_position_likelihood_diagnostics_after_make_likelihood() -> None:
+    """Calling evaluate_with_diagnostics after jitted make_likelihood must not leak tracers."""
+    from TinyLensGpu.Inference.build_prior import extract_prior_specs
+
+    model = _prob_model(
+        image_data=jnp.ones((10, 10)) * 0.05,
+        position_likelihood={
+            "positions": [(-0.5, 0.0), (0.5, 0.0)],
+            "threshold_arcsec": 0.05,
+            "min_log_like": -1.0e4,
+        },
+    )
+    names = [spec.name for spec in extract_prior_specs(model)]
+    theta0 = np.array([{"theta_E": 0.5, "log_lambda_reg": 0.0}[name] for name in names], dtype=np.float32)
+    theta1 = np.array([{"theta_E": 0.15, "log_lambda_reg": 0.0}[name] for name in names], dtype=np.float32)
+
+    loglike = make_likelihood(model, vectorized=True, vectorized_chunk_size=2)
+    scores = np.asarray(loglike(np.stack([theta0, theta1])))
+    assert scores.shape == (2,)
+    assert np.all(np.isfinite(scores))
+
+    res0, diag0 = model.evaluate_with_diagnostics(jnp.asarray(theta0))
+    res1, diag1 = model.evaluate_with_diagnostics(jnp.asarray(theta1))
+    assert diag0.valid and diag0.evidence_valid
+    assert diag1.valid and diag1.evidence_valid
+    assert diag0.position is not None and diag1.position is not None
+    assert diag1.position.penalty < diag0.position.penalty
+    np.testing.assert_allclose(
+        [float(res0.log_evidence), float(res1.log_evidence)],
+        scores,
+        rtol=1e-4,
+        atol=1e-3,
+    )
+
+
+@pytest.mark.unit
 def test_source_grid_shape_invariant_under_mass_param_changes() -> None:
     """Test that source grid shape remains fixed when mass params change."""
     import jax

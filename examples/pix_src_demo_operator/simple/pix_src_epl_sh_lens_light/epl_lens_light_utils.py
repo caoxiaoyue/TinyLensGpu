@@ -19,7 +19,7 @@ from astropy.io import fits
 from scipy.ndimage import binary_dilation, label
 
 from TinyLensGpu.Inference import ParamU
-from TinyLensGpu.ObservationModel import ImageProbModel, PointSourceProbModel
+from TinyLensGpu.ObservationModel import ImageProbModel, PixelizedImageProbModel, PointSourceProbModel
 from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
     PixelizedImageProbModelOperator,
 )
@@ -201,13 +201,18 @@ def build_joint(
     truth=None,
     adaptive_reg_rho=0.0,
     adapt_image=None,
+    source_n=SOURCE_N,
+    source_grid_type="uniform",
+    backend="operator",
 ):
-    """Build a PCG joint inversion, using either Stage A or mock truth priors."""
+    """Build a joint pixelized inversion (operator PCG or dense Cholesky), using Stage A or mock truth priors."""
     if (stage is None) == (truth is None):
         raise ValueError("Provide exactly one of stage or truth")
     epl, shear = _mass_from_stage(stage) if stage is not None else _mass_from_truth(truth)
     source = PixelizedSourceModel(
-        n=SOURCE_N,
+        n=source_n,
+        source_grid_type=source_grid_type,
+        regularization_geometry="metric_energy",
         interpolation=os.environ.get("TINYLENS_SOURCE_INTERPOLATION", "bilinear"),
         regularization_type="first-order",
         log_lambda_reg=uniform_param("log_lambda_reg", float(np.log(1e-3)), float(np.log(1e4))),
@@ -221,12 +226,21 @@ def build_joint(
         "threshold_arcsec": 0.3,
         "min_log_like": -1.0e10,
     }
-    model = PixelizedImageProbModelOperator(
-        image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
-        dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, arc_mask=arc_mask, adapt_image=adapt_image,
-        position_likelihood=pos_config, solver_type="pcg",
-        evidence_logdet="block", block_size=10,
-    )
+    if backend == "operator":
+        model = PixelizedImageProbModelOperator(
+            image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
+            dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, arc_mask=arc_mask, adapt_image=adapt_image,
+            position_likelihood=pos_config, solver_type="pcg",
+            evidence_logdet="block", block_size=10,
+        )
+    elif backend == "dense":
+        model = PixelizedImageProbModel(
+            image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
+            dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, arc_mask=arc_mask, adapt_image=adapt_image,
+            position_likelihood=pos_config, solver_type="cholesky",
+        )
+    else:
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'operator' or 'dense'")
     return model, source, pos_config
 
 
@@ -324,7 +338,6 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
     chi2_per_data = float(diag.chi2) / n_data
     image_extent = [-image_data.shape[1] * DPIX / 2, image_data.shape[1] * DPIX / 2,
                     -image_data.shape[0] * DPIX / 2, image_data.shape[0] * DPIX / 2]
-    source_extent = [float(x) for x in result.source_bbox]
     vmax = np.nanpercentile(image_data[~mask], 99.5)
     fig, axes = plt.subplots(2, 3, figsize=(15, 9))
     source_title = (
@@ -339,12 +352,26 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
          f"Residual (sigma), chi2/N={chi2_per_data:.3f}", image_extent, "RdBu_r", -3, 3),
         (np.asarray(diag.lens_light_image), "Lens light", image_extent, "viridis", 0, vmax),
         (np.asarray(diag.source_image), "Lensed source", image_extent, "viridis", 0, vmax),
-        (np.asarray(result.source_pixels).reshape(source.n, source.n),
-         source_title, source_extent, "viridis", None, None),
     )
     for ax, (image, title, extent, cmap, vmin, vmax_panel) in zip(axes.flat, panels):
         draw_image_panel(ax, image, title=title, xlabel="arcsec", extent=extent,
                          cmap=cmap, vmin=vmin, vmax=vmax_panel)
+    source_ax = axes[1, 2]
+    pixels = np.asarray(result.source_pixels).reshape(source.n, source.n)
+    if source.source_grid_type == "mixture_cdf":
+        grid = result.source_grid
+        mesh = source_ax.pcolormesh(
+            np.asarray(grid.x_axis), np.asarray(grid.y_axis), pixels,
+            shading="nearest", cmap="viridis",
+        )
+        source_ax.set(title=source_title, xlabel="arcsec", aspect="equal")
+        fig.colorbar(mesh, ax=source_ax, fraction=0.046, pad=0.04)
+    else:
+        draw_image_panel(
+            source_ax, pixels, title=source_title, xlabel="arcsec",
+            extent=[float(x) for x in result.source_bbox], cmap="viridis",
+            vmin=None, vmax=None,
+        )
     axes[0, 0].set_ylabel("arcsec")
     axes[1, 0].set_ylabel("arcsec")
     with ck.ActiveContext(model):
@@ -363,8 +390,8 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
         "chi2_per_data": chi2_per_data,
         "lens_light_intensity": np.asarray(result.lens_amplitudes).tolist(),
         "adaptive_reg_rho": float(diag.adaptive_reg_rho),
-        "solver_converged": bool(result.solver_info.converged),
-        "solver_iterations": int(result.solver_info.n_iter),
+        "solver_converged": None if result.solver_info is None else bool(result.solver_info.converged),
+        "solver_iterations": None if result.solver_info is None else int(result.solver_info.n_iter),
         "source_interpolation": source_interpolation_metadata(source.interpolation),
         "position_max_separation": None if diag.position is None else diag.position.max_separation,
         "position_penalty": None if diag.position is None else diag.position.penalty,

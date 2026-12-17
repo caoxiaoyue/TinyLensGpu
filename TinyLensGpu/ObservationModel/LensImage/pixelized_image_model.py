@@ -8,12 +8,11 @@ from dataclasses import replace
 from typing import Dict, NamedTuple, Optional, Union
 
 import caskade as ck
-import functools
 import jax
 import jax.numpy as jnp
 import jax.scipy.linalg as jsl
 import numpy as np
-from jax import Array, jit
+from jax import Array
 
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFGrid
 from TinyLensGpu.utils.lensing.unstructured import UnstructuredGrid
@@ -870,7 +869,6 @@ class PixelizedImageProbModel(ck.Module):
         """Return a finite scalar log evidence."""
         return self.evaluate().log_evidence
 
-    @functools.partial(jit, static_argnums=(0,))
     def _position_likelihood_penalty_jax(self) -> Array:
         """Compute position-likelihood penalty via shared utility (see ``_position_likelihood``)."""
         return compute_position_penalty_jax(

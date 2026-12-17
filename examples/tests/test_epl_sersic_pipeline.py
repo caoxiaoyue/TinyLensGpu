@@ -102,6 +102,7 @@ def test_stage_b_transfers_sersic_and_mass_but_not_linear_amplitudes(modules, st
     assert model.evidence_logdet == "block"
     assert model.block_size == 10
     assert source.n == 40
+    assert source.source_grid_type == "uniform"
     assert specs["gamma"].prior_type == "uniform"
     assert specs["gamma"].settings == (1.2, 2.8)
     for name, attr, low, high in utils.SERSIC_PARAMS:
@@ -158,3 +159,90 @@ def test_two_stage_seed_uses_only_fitted_lens_light_residual(modules, stage_a, d
         payload = pickle.load(stream)
     assert payload["extra"]["position_origin"] == "stage_a_posterior_medians"
     assert payload["extra"]["source_seed_origin"] == "stage_a_lens_light_residual_snr"
+
+
+def test_mixcdf_uses_ideal_arc_only_for_grid_weights(modules, data, tmp_path, monkeypatch):
+    from astropy.io import fits
+
+    utils, _ = modules
+    script = importlib.import_module("fit_lens_src_pos_like_mixcdf")
+    image, noise, _, mask = data
+    arc = np.zeros_like(image)
+    arc[6:10, 6:10] = 5
+    fits.writeto(tmp_path / "arc_ideal.fits", arc)
+    (tmp_path / "truth.json").write_text(
+        '{"mass":{"theta_E":1,"e1":0,"e2":0,"center_x":0,"center_y":0},'
+        '"shear":{"gamma1":0,"gamma2":0}}'
+    )
+    monkeypatch.setattr(script, "read_data", lambda path: data)
+    monkeypatch.setattr(script, "truth_positions", lambda truth: [[-1, 0], [1, 0]])
+    monkeypatch.setattr(script, "new_output_dir", lambda name: tmp_path)
+
+    class SamplingReached(Exception):
+        pass
+
+    def check_model(model, *args, **kwargs):
+        source = model.source_model
+        assert source.n == 30
+        assert source.source_grid_type == "mixture_cdf"
+        assert source.regularization_geometry == "metric_energy"
+        assert source.regularization_type == "first-order"
+        assert source.adaptive_reg_rho == 0
+        assert source.mixture_cdf_config.weighting == "brightness"
+        arc_mask, _ = utils.annular_source_seed(arc, noise, mask)
+        expected = source.mixture_cdf_config.seed_weights(arc, noise, arc_mask, utils.NSUB)
+        np.testing.assert_allclose(model.sim_obj.grid_builder.weights, expected)
+        raise SamplingReached
+
+    monkeypatch.setattr(script, "run_sampling", check_model)
+    with pytest.raises(SamplingReached):
+        script.main(tmp_path)
+
+
+def test_mixcdf_dense_uses_cholesky_and_ideal_arc_weights(modules, data, tmp_path, monkeypatch):
+    from astropy.io import fits
+    from TinyLensGpu.ObservationModel import PixelizedImageProbModel
+
+    utils, _ = modules
+    script = importlib.import_module("fit_lens_src_pos_like_mixcdf_dense")
+    image, noise, _, mask = data
+    arc = np.zeros_like(image)
+    arc[6:10, 6:10] = 5
+    fits.writeto(tmp_path / "arc_ideal.fits", arc)
+    (tmp_path / "truth.json").write_text(
+        '{"mass":{"theta_E":1,"e1":0,"e2":0,"center_x":0,"center_y":0},'
+        '"shear":{"gamma1":0,"gamma2":0}}'
+    )
+    monkeypatch.setattr(script, "read_data", lambda path: data)
+    monkeypatch.setattr(script, "truth_positions", lambda truth: [[-1, 0], [1, 0]])
+
+    def check_output_dir(name):
+        assert name == "output_single_mixcdf_dense"
+        return tmp_path
+
+    monkeypatch.setattr(script, "new_output_dir", check_output_dir)
+
+    class SamplingReached(Exception):
+        pass
+
+    def check_model(model, config, *args, **kwargs):
+        assert isinstance(model, PixelizedImageProbModel)
+        assert model.solver_type == "cholesky"
+        source = model.source_model
+        assert source.n == 30
+        assert source.source_grid_type == "mixture_cdf"
+        assert source.regularization_geometry == "metric_energy"
+        assert source.regularization_type == "first-order"
+        assert source.adaptive_reg_rho == 0
+        assert source.mixture_cdf_config.weighting == "brightness"
+        arc_mask, _ = utils.annular_source_seed(arc, noise, mask)
+        expected = source.mixture_cdf_config.seed_weights(arc, noise, arc_mask, utils.NSUB)
+        np.testing.assert_allclose(model.sim_obj.grid_builder.weights, expected)
+        assert config.vectorized is True
+        assert config.n_batch == 100
+        assert config.vectorized_chunk_size == 4
+        raise SamplingReached
+
+    monkeypatch.setattr(script, "run_sampling", check_model)
+    with pytest.raises(SamplingReached):
+        script.main(tmp_path)
