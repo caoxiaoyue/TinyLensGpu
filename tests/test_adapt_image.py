@@ -41,8 +41,10 @@ def _hermite_kernel(distance, array_module=np):
 
 
 def _reference_projection(image, mask, reference, psf, dpix, nsub, bbox, n, shift,
-                          interpolation="bilinear"):
-    """Independently project fitted rays and convolve the full source image."""
+                          interpolation="bilinear", *, fit_mask=None):
+    """Independently project arc rays and convolve the full source image."""
+    if fit_mask is None:
+        fit_mask = mask
     xmin, xmax, ymin, ymax = bbox
     positive = np.maximum(reference, 0)
     normalized = np.minimum(positive / max(np.percentile(positive[~mask], 99.5), 1e-10), 1)
@@ -74,7 +76,7 @@ def _reference_projection(image, mask, reference, psf, dpix, nsub, bbox, n, shif
     else:
         brightness = np.divide(signal, coverage, out=np.zeros_like(signal), where=coverage > 1e-8)
     design = np.stack(
-        [convolve2d(column, psf, mode="same")[~mask] for column in np.moveaxis(mapping, -1, 0)],
+        [convolve2d(column, psf, mode="same")[~fit_mask] for column in np.moveaxis(mapping, -1, 0)],
         axis=1,
     )
     return brightness, coverage, design
@@ -132,15 +134,21 @@ def _model(model_type, image, noise, psf, rho, shift, *, interpolation="bilinear
 
 @pytest.mark.unit
 @pytest.mark.parametrize("interpolation", ["bilinear", "cubic_hermite"])
-def test_masked_adapt_image_matches_independent_inversion(interpolation):
+@pytest.mark.parametrize("full_fit", [False, True])
+def test_masked_adapt_image_matches_independent_inversion(interpolation, full_fit):
     image, noise, reference, mask, psf = _fixture()
     hermite = interpolation == "cubic_hermite"
     limit = np.float64(0.4 if hermite else 0.49)
     bbox = (-limit, limit, -limit, limit)
     shift = (0.4 if hermite else 0.055, -0.065)
     rho = 1.4
+    # Widen only the fit to include the 1e6 reference outlier and PSF halo.
+    arc_mask = mask
+    if full_fit:
+        mask = np.zeros_like(arc_mask)
     brightness, coverage, design = _reference_projection(
-        image, mask, reference, psf, 0.2, 2, bbox, 5, shift, interpolation,
+        image, arc_mask, reference, psf, 0.2, 2, bbox, 5, shift, interpolation,
+        fit_mask=mask,
     )
     assert np.any(coverage == 0)
     if hermite:
@@ -162,6 +170,7 @@ def test_masked_adapt_image_matches_independent_inversion(interpolation):
         for model_type in (PixelizedImageProbModel, PixelizedImageProbModelOperator):
             model = _model(
                 model_type, image, noise, psf, rho, shift, mask=mask, nsub=2,
+                arc_mask=arc_mask if full_fit else None,
                 fixed_source_bbox=bbox, adapt_image=reference, interpolation=interpolation,
             )
             result, diagnostics = model.evaluate_with_diagnostics(include_components=True)

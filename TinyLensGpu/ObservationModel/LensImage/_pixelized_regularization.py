@@ -124,7 +124,7 @@ def safe_inv_scale(scale):
 
 
 def prepare_adapt_image(adapt_image, image_data, noise_map, simulator, rho, fixed_source_bbox):
-    """Validate the reference and normalize its active native pixels once."""
+    """Normalize on native arc pixels, retaining fitted-ray order for projection."""
     enabled = adaptive_reg_enabled(rho)
     if adapt_image is None:
         if enabled:
@@ -148,8 +148,10 @@ def prepare_adapt_image(adapt_image, image_data, noise_map, simulator, rho, fixe
         return None
     positive = jnp.maximum(reference.ravel()[simulator.flat_indices], 0.0)
     if positive.size:
+        in_arc = simulator.arc_active_mask.ravel()[simulator.flat_indices]
         reference_brightness = jnp.maximum(
-            jnp.percentile(positive, ADAPT_REFERENCE_PERCENTILE), ADAPT_REFERENCE_FLOOR,
+            jnp.percentile(positive[in_arc], ADAPT_REFERENCE_PERCENTILE),
+            ADAPT_REFERENCE_FLOOR,
         )
         positive = jnp.clip(positive / reference_brightness, 0.0, 1.0)
     return simulator.psf_response.expand_fit_values(positive)

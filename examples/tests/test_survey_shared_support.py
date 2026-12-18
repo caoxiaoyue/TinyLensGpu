@@ -11,7 +11,7 @@ from TinyLensGpu.Inference import StagePosterior
 
 PIPE = Path(__file__).resolve().parents[1] / 'pix_src_demo_operator' / 'pipe'
 CASES = (
-    'slacs_examples/pipeline.py', 'euclid_examples/pipeline.py',
+    'slacs_examples/pipeline.py',
     'pre_subtract_lens/pix_src_pipe/model.py',
     'pre_subtract_lens/pix_src_pipe_sersic/model.py',
     'pre_subtract_lens/pix_src_pipe_mge/model.py',
@@ -77,7 +77,7 @@ def test_slacs_checks_source_package_provenance_before_restore(tmp_path, monkeyp
         module.main(skip_done=True, out_dir=tmp_path)
 
 
-@pytest.mark.parametrize("case,late_tag", [(CASES[1], "m3"), (CASES[4], "m3"), (CASES[5], "m2")])
+@pytest.mark.parametrize("case,late_tag", [(CASES[3], "m3"), (CASES[4], "m2")])
 def test_survey_rejects_late_stage_conflicts_before_any_restore(
     case, late_tag, tmp_path, monkeypatch,
 ):

@@ -238,7 +238,8 @@ from its own directory so its relative data paths resolve correctly.
     `adjoint` maps fitted values back to render pixels. Use `convolved_columns`
     for render-subpixel source stencils; it returns `(n_columns, n_fit)`.
   - The models clip negative reference brightness to zero and normalize by
-    its 99.5th percentile over active native pixels, with a denominator floor
+    its 99.5th percentile over native pixels selected by `~arc_mask` (by
+    default `~mask`), with a denominator floor
     of `1e-10` and normalized values capped at one. For each proposal, active
     subpixel rays project their native parent brightness to the reference projection
     nodes. Both signal and coverage include the subpixel averaging factor.

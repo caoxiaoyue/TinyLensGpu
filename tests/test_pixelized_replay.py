@@ -13,9 +13,10 @@ from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator impor
 )
 from TinyLensGpu.PhysicalModel import PhysicalModel, PixelizedSourceModel, Shear
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig
+from TinyLensGpu.utils.provenance import artifact_fingerprint
 
 
-def make_fit(adaptive, fixed=None, *, mix_config=None):
+def make_fit(adaptive, fixed=None, *, mix_config=None, rho=1.2):
     image = np.arange(36, dtype=np.float32).reshape(6, 6) / 36
     mask = np.eye(6, dtype=bool)
     source = PixelizedSourceModel(
@@ -26,7 +27,7 @@ def make_fit(adaptive, fixed=None, *, mix_config=None):
         regularization_type="first-order" if adaptive else "second-order",
         adaptive_reg_weighting_scheme="derivative" if adaptive else "node",
         adaptive_reg_envelope="pow1",
-        adaptive_reg_rho=1.2,
+        adaptive_reg_rho=rho,
         source_grid_type="mixture_cdf" if adaptive else "uniform",
         mixture_cdf_config=(mix_config or MixtureCDFConfig(kernels_per_axis=5)) if adaptive else None,
         adaptive_reg_projection_n=3,
@@ -76,13 +77,12 @@ def test_replay_fitted_source(adaptive):
 
 
 def test_legacy_masks_migrate_only_when_rendering_is_identical():
-    from TinyLensGpu.utils.provenance import artifact_fingerprint
-
-    fit = make_fit(False)
+    fit = make_fit(False, rho=0.0)
     _, diagnostics = fit.evaluate_with_diagnostics(jnp.array([0.7]))
     record = dict(diagnostics.source_record)
-    assert record.pop("version") == 2
+    assert record.pop("version") == 3
     record.pop("fingerprint")
+    assert record.pop("adaptive_reg_normalization_region") == "arc_mask"
     observation = dict(record["observation"])
     arc = observation.pop("arc_mask")
 
@@ -103,9 +103,63 @@ def test_legacy_masks_migrate_only_when_rendering_is_identical():
         replay(psf_kernel=np.ones((3, 3)) / 9)
 
 
-def test_replay_pre_rename_mixcdf_preserves_snr_weights():
-    from TinyLensGpu.utils.provenance import artifact_fingerprint
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_adaptive_replay_requires_equal_masks(version):
+    _, info = make_fit(False).evaluate_with_diagnostics(jnp.array([0.7]))
+    record = dict(info.source_record)
+    record.pop("fingerprint")
+    assert record.pop("adaptive_reg_normalization_region") == "arc_mask"
+    record["version"] = version
+    obs = dict(record["observation"])
+    arc = obs.pop("arc_mask")
 
+    def replay(region):
+        masks = (
+            dict(arc_mask=region)
+            if version == 2
+            else dict(source_seed_mask=region, source_support_mask=region)
+        )
+        saved = {**record, "observation": {**obs, **masks}}
+        saved["fingerprint"] = artifact_fingerprint(saved)
+        return replay_source_fit(saved, lens_mass=[Shear(0.1, 0.03)])
+
+    with pytest.raises(ValueError, match="Legacy adaptive normalization"):
+        replay(arc)
+    replay(obs["mask"])
+
+
+def test_v3_replay_requires_arc_mask_normalization_region():
+    _, info = make_fit(False, rho=0.0).evaluate_with_diagnostics(jnp.array([0.7]))
+    record = dict(info.source_record)
+    record.pop("fingerprint")
+    record["adaptive_reg_normalization_region"] = "mask"
+    record["fingerprint"] = artifact_fingerprint(record)
+    with pytest.raises(ValueError, match="adaptive normalization region"):
+        replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+
+
+def test_stale_fingerprint_rejects_before_normalization_semantics():
+    _, info = make_fit(False, rho=0.0).evaluate_with_diagnostics(jnp.array([0.7]))
+    record = dict(info.source_record)
+    record["adaptive_reg_normalization_region"] = "mask"
+    with pytest.raises(ValueError, match="inconsistent source record"):
+        replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+
+
+def test_legacy_v2_dynamic_zero_rho_rejects_narrow_arc():
+    _, info = make_fit(False, rho=0.0).evaluate_with_diagnostics(jnp.array([0.7]))
+    record = dict(info.source_record)
+    record.pop("fingerprint")
+    assert record.pop("adaptive_reg_normalization_region") == "arc_mask"
+    record["version"] = 2
+    record["strengths"] = dict(record["strengths"])
+    record["strengths"]["adaptive_reg_rho"] = {"value": 0.0, "dynamic": True}
+    record["fingerprint"] = artifact_fingerprint(record)
+    with pytest.raises(ValueError, match="Legacy adaptive normalization"):
+        replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+
+
+def test_replay_pre_rename_mixcdf_preserves_snr_weights():
     config = MixtureCDFConfig(weighting="snr", power=2, snr_threshold=1.5)
     fit = make_fit(True, mix_config=config)
     _, diagnostics = fit.evaluate_with_diagnostics(jnp.array([0.7]))
@@ -203,8 +257,6 @@ def test_fresh_uniform_fit_records_resolved_defaults(backend):
 
 
 def test_legacy_record_cannot_inherit_new_defaults():
-    from TinyLensGpu.utils.provenance import artifact_fingerprint
-
     _, info = make_fit(False).evaluate_with_diagnostics(jnp.array([0.7]))
     record = dict(info.source_record)
     record.pop("fingerprint")

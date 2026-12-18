@@ -9,6 +9,8 @@ from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig, MixtureCDFGr
 from TinyLensGpu.utils.lensing.unstructured import UnstructuredConfig, UnstructuredGrid
 from TinyLensGpu.utils.provenance import artifact_fingerprint
 
+from ._pixelized_regularization import adaptive_reg_enabled
+
 _PNPG_FIELDS = (
     "pnpg_max_iter",
     "pnpg_rtol",
@@ -178,7 +180,8 @@ def source_fit_record(model, result):
     )
     params = model.get_dynamic_params()
     record = dict(
-        version=2,
+        version=3,
+        adaptive_reg_normalization_region="arc_mask",
         source=source.source_settings,
         update="fixed" if model._fixed_source_bbox is not None else "dynamic",
         grid=jax.tree_util.tree_map(np.asarray, result.source_grid),
@@ -199,7 +202,7 @@ def source_fit_record(model, result):
 
 def validate_source_record(record):
     """Verify the original fingerprint, then return normalized replay inputs."""
-    if not isinstance(record, dict) or record.get("version") not in (1, 2):
+    if not isinstance(record, dict) or record.get("version") not in (1, 2, 3):
         raise ValueError("Missing or legacy source record. Regenerate the source fit.")
     required = {
         "n", "source_grid_type", "mixture_cdf_config", "interpolation",
@@ -214,7 +217,16 @@ def validate_source_record(record):
     contents = {k: v for k, v in record.items() if k != "fingerprint"}
     if record.get("fingerprint") != artifact_fingerprint(contents):
         raise ValueError("Incomplete or inconsistent source record.")
-    return _replay_observation(record)
+    observation = _replay_observation(record)
+    if record["version"] == 3:
+        if record.get("adaptive_reg_normalization_region") != "arc_mask":
+            raise ValueError("Missing or unsupported adaptive normalization region. Refit the source.")
+    elif not np.array_equal(observation["mask"], observation["arc_mask"]):
+        # Legacy fits normalized over all fitted pixels, not just the arc.
+        rho = record["strengths"]["adaptive_reg_rho"]
+        if rho.get("dynamic") or adaptive_reg_enabled(rho["value"]):
+            raise ValueError("Legacy adaptive normalization differs for this arc_mask. Refit the source.")
+    return observation
 
 
 def _replay_observation(record):
@@ -223,7 +235,7 @@ def _replay_observation(record):
         raise ValueError("Incomplete source record: missing observation mask.")
     observation = dict(record["observation"])
     legacy = {"source_seed_mask", "source_support_mask"}
-    if record["version"] == 2:
+    if record["version"] in (2, 3):
         if observation.get("arc_mask") is None or legacy.intersection(observation):
             raise ValueError("Invalid arc_mask in source record.")
         return observation

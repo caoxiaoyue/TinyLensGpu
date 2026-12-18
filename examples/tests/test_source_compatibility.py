@@ -91,7 +91,6 @@ def test_examples_do_not_use_removed_operator_api(examples_dir):
 
 _SURVEY_DIAGNOSTIC_SCRIPTS = (
     "slacs_examples/pipeline.py",
-    "euclid_examples/pipeline.py",
     "pre_subtract_lens/pix_src_pipe/model.py",
     "pre_subtract_lens/pix_src_pipe_sersic/model.py",
     "pre_subtract_lens/pix_src_pipe_mge/model.py",
@@ -247,7 +246,6 @@ def test_survey_plot_renders_public_reconstruction(
     assert path.read_bytes().startswith(b"\x89PNG")
     axes = [axis for axis in figures[0].axes if axis.images]
     split = relative_path.endswith("model_split.py")
-    euclid = relative_path.startswith("euclid")
     assert len(axes) == (4 if split else 5)
     active = np.asarray(model.unmask)
     np.testing.assert_allclose(
@@ -272,15 +270,15 @@ def test_survey_plot_renders_public_reconstruction(
     np.testing.assert_array_equal(
         np.ma.getmaskarray(axes[2].images[0].get_array()), ~active,
     )
-    if euclid or split:
+    if split:
         for axis in axes[:2]:
             np.testing.assert_array_equal(
                 np.ma.getmaskarray(axis.images[0].get_array()), ~active,
             )
-    # Existing variants intentionally use different crops: center bounds for
-    # Euclid, pixel edges for split MGE, three-pixel padding for the other cases.
-    xlim = (-0.28, 0.28) if euclid else (-0.32, 0.32) if split else (-0.4, 0.4)
-    ylim = (-0.2, 0.2) if euclid else (-0.24, 0.24) if split else (-0.4, 0.4)
+    # Existing variants intentionally use different crops: pixel edges for
+    # split MGE and three-pixel padding for the other cases.
+    xlim = (-0.32, 0.32) if split else (-0.4, 0.4)
+    ylim = (-0.24, 0.24) if split else (-0.4, 0.4)
     for axis in axes[:3]:
         np.testing.assert_allclose(axis.get_xlim(), xlim, atol=1e-7)
         np.testing.assert_allclose(axis.get_ylim(), ylim, atol=1e-7)

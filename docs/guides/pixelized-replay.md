@@ -27,6 +27,13 @@ returns the fitted vector. It does not rerun posterior sampling. Dynamic
 geometry follows the trial lens. Fixed MixCDF geometry restores the continuous
 coordinate maps as well as the nodes.
 
+Current source records are version 3 and explicitly record
+`adaptive_reg_normalization_region="arc_mask"`: adaptive regularization was
+normalized over the arc. Versions 1 and 2 predate that explicit region. They
+replay only when the fit mask and arc mask are identical, making the two
+normalization regions equivalent, or when adaptive regularization is disabled.
+Otherwise refit the source instead of relabeling the checkpoint.
+
 The example helper `export_source_package` stores the record under
 `package["source_record"]`. With `record_adapt_image=True` use
 `package["reference_provenance"]["source_record"]` instead. The top-level

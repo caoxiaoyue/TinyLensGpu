@@ -22,7 +22,6 @@ _PIPE_PACKAGE_HELPERS = (
     "pre_subtract_lens/pix_src_pipe_sersic/model.py",
     "pre_subtract_lens/pix_src_pipe_mge/model.py",
     "slacs_examples/pipeline.py",
-    "euclid_examples/pipeline.py",
     "galan24_test/model.py",
     "galan24_test/model_predefine_src_box.py",
 )
@@ -32,7 +31,6 @@ _ADAPT_IMAGE_PACKAGE_HELPERS = {
     "pre_subtract_lens/pix_src_pipe_sersic/model.py",
     "pre_subtract_lens/pix_src_pipe_mge/model.py",
     "slacs_examples/pipeline.py",
-    "euclid_examples/pipeline.py",
     "galan24_test/model.py",
     "galan24_test/model_predefine_src_box.py",
 }
@@ -303,7 +301,6 @@ def test_source_package_helper_rejects_invalid_reconstruction(
     relative_path, failure, examples_dir,
 ):
     """Migrated helpers raise 'failed' for real invalid reconstructions."""
-    import jax.numpy as jnp
     import numpy as np
 
     helper = _load_source_package_helper(

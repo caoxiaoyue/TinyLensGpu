@@ -390,6 +390,11 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         "upstream": dict(upstream or {}),
         "regularization_units": source.regularization_geometry,
     }
+    # Older checkpoints normalized over the fit, even for a smaller arc.
+    observation = record["observation"]
+    if (observation["arc_mask"] != observation["mask"]
+            and adaptive_reg_enabled(source.adaptive_reg_rho)):
+        record["adaptive_reg_normalization_region"] = "arc_mask"
     if evidence == "slq" and source.regularization_type == "second-order" and source.n > 6:
         record["evidence_slq"]["factorization"] = likelihood.second_order_slq_factorization
     record = _json_value(record)
