@@ -1,7 +1,8 @@
-"""Unit and stage-flow regression tests for ``examples/pix_src_demo_operator/pipe/euclid_dr1_minimal``."""
+"""Unit and stage-flow regression tests for ``examples/pix_src_demo_operator/pipe/euclid_examples/minimal``."""
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -13,7 +14,7 @@ import pytest
 
 
 def _pipe_dir(examples_dir: Path) -> Path:
-    return examples_dir / "pix_src_demo_operator" / "pipe" / "euclid_dr1_minimal"
+    return examples_dir / "pix_src_demo_operator" / "pipe" / "euclid_examples" / "minimal"
 
 
 def _subprocess_env() -> dict[str, str]:
@@ -27,7 +28,7 @@ def _subprocess_env() -> dict[str, str]:
 @pytest.mark.unit
 def test_core_noise_masks_and_rescaling(examples_dir, monkeypatch):
     monkeypatch.syspath_prepend(str(_pipe_dir(examples_dir)))
-    import core_noise
+    core_noise = importlib.import_module("core_noise")
 
     shape = (31, 31)
     dpix = 0.1

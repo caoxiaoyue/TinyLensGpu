@@ -11,7 +11,7 @@ import pytest
 @pytest.fixture(scope="module")
 def pipe():
     path = (Path(__file__).resolve().parents[1] / "pix_src_demo_operator/pipe"
-            / "euclid_examples_with_perturber/euclid_slam_pipe.py")
+            / "euclid_examples/slam_with_perturber/euclid_slam_pipe.py")
     spec = importlib.util.spec_from_file_location("euclid_perturber_pipe", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

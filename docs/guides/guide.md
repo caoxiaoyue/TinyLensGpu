@@ -617,10 +617,10 @@ option. In the basic fit and inversion scripts, select the mode with
 `TINYLENS_SOURCE_INTERPOLATION=cubic_hermite`.
 
 The staged Euclid VIS operator pipeline
-(`examples/pix_src_demo_operator/pipe/euclid_dr1_minimal/euclid_dr1_pipe.py`,
+(`examples/pix_src_demo_operator/pipe/euclid_examples/minimal/euclid_dr1_pipe.py`,
 stages A → B → C → D → F) also supports `--source-interpolation` and
 `--skip-done` resume validation; see
-`examples/pix_src_demo_operator/pipe/euclid_dr1_minimal/README.md`.
+`examples/pix_src_demo_operator/pipe/euclid_examples/minimal/README.md`.
 
 Pass sampling choices explicitly. For a case using 300 live points, batches of
 100 and vectorized likelihood evaluation, the adapter is:

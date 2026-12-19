@@ -9,7 +9,7 @@ import pytest
 
 @pytest.fixture
 def pipe(monkeypatch):
-    directory = Path(__file__).resolve().parents[1] / "pix_src_demo_operator/pipe/euclid_examples"
+    directory = Path(__file__).resolve().parents[1] / "pix_src_demo_operator/pipe/euclid_examples/slam_no_perturber"
     monkeypatch.syspath_prepend(str(directory))
     return importlib.import_module("euclid_slam_pipe")
 

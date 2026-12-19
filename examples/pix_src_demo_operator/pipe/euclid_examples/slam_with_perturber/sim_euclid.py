@@ -1,6 +1,6 @@
 """Generate a Euclid VIS-like EPL+shear mock with a Pseudo-Jaffe subhalo.
 
-The smooth lens and observation setup mirror ``euclid_examples/sim_euclid.py``
+The smooth lens and observation setup mirror ``../slam_no_perturber/sim_euclid.py``
 (Euclid VIS resolution, circular Gaussian PSF), with an additional
 ``PseudoJaffeSubhalo`` at explicit image-plane coordinates in arcsec.
 The noise map is computed from the

@@ -11,7 +11,7 @@ import pytest
 
 
 ROOT = (Path(__file__).resolve().parents[1] / 'pix_src_demo_operator' / 'pipe'
-        / 'euclid_examples_with_perturber' / 'experiments')
+        / 'euclid_examples' / 'slam_with_perturber' / 'experiments')
 
 
 @pytest.mark.parametrize('group', ['02_injection_recovery', '03_gamma_prior', '04_false_positive'])

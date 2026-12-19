@@ -1419,7 +1419,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--backend", choices=PIXEL_SOLVERS, default=PipeConfig.backend,
                    help="Backend for all four pixelized stages (default: %(default)s)")
     p.add_argument("--out-dir", type=Path,
-                   help="Output directory (default: euclid_examples/output_slam_<backend>)")
+                   help="Output directory (default: output_slam_<backend> beside this script)")
     p.add_argument("--dpix", type=float, default=0.1, help="Pixel scale in arcsec (Euclid VIS = 0.1)")
     p.add_argument("--nsrc", type=int, default=PipeConfig.nsrc, help="Pixelized source grid side length n (n x n)")
     p.add_argument("--nsub", type=int, default=4, help="Subpixel oversampling factor")
