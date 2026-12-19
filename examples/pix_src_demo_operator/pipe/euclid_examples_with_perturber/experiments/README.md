@@ -11,17 +11,25 @@ Use the `tinylens_gpu` environment and run from this directory. Each command
 is independent and writes under `runs/`, never into the reference results.
 The first needs only forward simulation. The others run full nested sampling
 and can take tens of minutes on a GPU. For a repeat, supply a fresh
-`--out-dir` (01) or `--run-dir` (02–04). Do not reuse the demo's `data/`.
+`--out-dir` (01) or `--run-dir` (02–05). Do not reuse the demo's `data/`.
 
 ```bash
 python 01_position_scan/scan_perturber_positions.py
 python 02_injection_recovery/run_experiment.py
 python 03_gamma_prior/run_experiment.py
 python 04_false_positive/run_experiment.py
+python 05_sampling_budget/run_experiment.py
 ```
 
 [experiment.py](experiment.py) sets the positions, strengths and stage order.
-It calls the [demo](../README.md) simulator and pipeline, not copies. The
+It calls the [demo](../README.md) simulator and pipeline. To reproduce the
+archived results, experiments 02–04 use [arc_cdf_pipeline.py](arc_cdf_pipeline.py)
+to supply the historical mask-only position transform (`uniform_arc_area_v1`).
+The current demo instead searches the full bounding rectangle
+(`uniform_arc_bbox_v1`); this changes the physical prior and the evidence.
+For a new rectangular search, run `python ../euclid_slam_pipe.py` directly
+with explicit `--data-dir` and `--out-dir` paths, not the historical runner.
+The
 [reference truth](02_injection_recovery/results/B_arc_peak_truth.json) gives
 the EPL (γ = 2.3, θ_E = 1″), shear, Gaussian source and Sérsic lens light.
 All mocks use 100 × 100 pixels at 0.1″, 16 × 16 subpixels, 0.16″ FWHM PSF,
@@ -29,9 +37,9 @@ All mocks use 100 × 100 pixels at 0.1″, 16 × 16 subpixels, 0.16″ FWHM PSF,
 each perturbed ideal image; the standardized noise draw is shared.
 
 Fits use dense Cholesky, 4 × 4 subpixels, a 30 × 30 dynamic MixCDF source,
-and the demo sampling budgets (500 live points, target 1500 effective samples
-in each comparison fit). Each mock gets its own arc mask, noise calibration
-and upstream fit. Search uses a uniform area prior on the entire allowed arc
+and a target of 1500 effective samples per comparison fit. Experiments 02–04
+explicitly retain 500 live points per fit. Each mock gets its own arc mask,
+noise calibration and upstream fit. In 02–04 Search uses a uniform area prior on the entire allowed arc
 and `b_sub ~ U(0, 0.3″)`. Truth is used only after fitting for diagnostics.
 The comparison is conditional on the data-derived settings. Nested sampling
 and floating-point reductions need not reproduce the last digits.
@@ -39,7 +47,7 @@ and floating-point reductions need not reproduce the last digits.
 Within each mock, Δln Z = ln Z(Search) − ln Z(Control); positive values favor
 Search. Δχ² = χ²(Control) − χ²(Search) at the best sampled models. CSV parameter
 estimates are marginal medians, not a joint best fit. JSON reports preserve
-the individual model results and prior limits. Repeated B rows below refer
+the individual model results and prior limits. Repeated B rows in 02–04 refer
 to the **same historical fits**, not independent trials.
 
 ## 01 · Position scan before refitting
@@ -111,3 +119,10 @@ non-negative continuous prior is not itself a detection. See the
 A false-positive rate would require a specified decision threshold and many
 independent noise realizations. The historical locations were selected after
 examining the scan and residuals; these runs are exploratory.
+
+## 05 · Search sampling budget
+
+[Experiment 05](05_sampling_budget/README.md) uses a new seven-stage B fit,
+then compares 500, 1000 and 2000 live points in the rectangular search
+against a 500-point Arc CDF reference. The two larger runs recovered the
+injection; the 500-point rectangular run missed the dominant mode.

@@ -29,9 +29,11 @@ def fit(case, prior, *, search):
                         '--sub-x', str(x), '--sub-y', str(y), '--b-sub', str(b)], check=True)
     out = case / OUTPUT[prior]
     out.mkdir()
-    command = [sys.executable, DEMO / 'euclid_slam_pipe.py', '--data-dir', data,
+    command = [sys.executable, ROOT / 'arc_cdf_pipeline.py', '--data-dir', data,
                '--out-dir', out, '--backend', 'dense', '--pixel-solver', 'cholesky',
-               '--comparison-gamma-prior', prior]
+               '--comparison-gamma-prior', prior,
+               '--mass-control-n-live', '500', '--mass-control-n-eff', '1500',
+               '--perturber-search-n-live', '500', '--perturber-search-n-eff', '1500']
     # Pair the two B fits on exactly the same upstream inference, not just the same image.
     previous = case / OUTPUT['refined']
     if prior == 'wide' and previous.is_dir():
@@ -58,6 +60,8 @@ def summarize(run_dir, fits, dest):
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f'Cannot read completed search: {report}') from exc
         control, search = result['mass_control'], result['perturber_search']
+        if search['joint_position_prior']['kind'] != 'uniform_arc_area_v1':
+            raise ValueError(f'Historical experiments require the arc CDF: {report}')
         bounds = [stage['prior_edge_report']['gamma'] for stage in (control, search)]
         intervals = [(g['lo'], g['hi']) for g in bounds]
         if intervals[0] != intervals[1] or (intervals[0] == (1.3, 2.8)) != (prior == 'wide'):

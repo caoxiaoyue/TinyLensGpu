@@ -136,10 +136,27 @@ within ±0.5 dex of Pix-Src-2. Bounds are clipped to the pipeline limits.
 
 Search adds a uniform lens strength in [0, `--b-sub-max`] (default 0.3 arcsec)
 with rt tied to the sampled host theta_E. A single global Nautilus run uses
-a joint continuous uniform-area prior over the included arc pixels inside
-the fit. The scalar position specs are only enclosing bounds; see the joint
-prior in the checkpoint objective. `--comparison-n-live` and
-`--comparison-n-eff` default to 500 and 1500 per fit.
+independent uniform x and y priors on the smallest axis-aligned rectangle
+enclosing the fitted arc pixels, measured at their outer edges. The entire
+rectangle is allowed, including holes and gaps. No likelihood veto or evidence
+correction applies. This does not change the arc mask used for the source.
+The posterior plot shows the box in dashed orange and the arc contour in cyan.
+The checkpoint and JSON record `uniform_arc_bbox_v1`, the bounds (arcsec) and
+area (arcsec²). `--skip-done` will not reuse a mask-only Search checkpoint.
+Historical experiments use a different position prior; keep their outputs separate.
+
+The two fits have independent sampling budgets. The shared budget flags have
+been removed. Each checkpoint and comparison report records its own targets.
+
+| Stage | Live points | Target effective samples |
+| --- | --- | --- |
+| Mass-Control | `--mass-control-n-live 500` | `--mass-control-n-eff 1500` |
+| Perturber-Search | `--perturber-search-n-live 1000` | `--perturber-search-n-eff 1500` |
+
+For example, `python euclid_slam_pipe.py --skip-done --perturber-search-n-live 2000`
+reuses a matching Control fit and replaces the Search fit if its budget changed.
+Changing only Control's budget likewise leaves a matching Search reusable.
+See the [sampling budget experiment](experiments/05_sampling_budget/README.md).
 
 `perturber_comparison.json` reports conditional ln Z(Search) − ln Z(Control),
 best sampled parameters, medians, prior edges and chi-square. The mask,

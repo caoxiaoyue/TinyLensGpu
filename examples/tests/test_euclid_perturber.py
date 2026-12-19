@@ -21,23 +21,44 @@ def pipe():
     del sys.modules[spec.name]
 
 
-def test_area_transform(pipe):
+def test_bounding_box(pipe):
+    mask = np.ones((5, 8), dtype=bool)
+    mask[0, 0] = mask[1, 2] = mask[3, 6] = False
+    fit = np.zeros_like(mask)
+    fit[0, 0] = True
+    box = pipe.ArcBoundingBox(mask, fit, .1)
+    assert box.x_bounds == pytest.approx((-.2, .3))
+    assert box.y_bounds == pytest.approx((-.15, .15))
+    assert box.metadata['area_arcsec2'] == pytest.approx(.15)
+    with pytest.raises(ValueError, match='Empty'):
+        pipe.ArcBoundingBox(mask, ~mask, .1)
+
+
+@pytest.fixture
+def legacy(pipe, monkeypatch):
+    import runpy
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    monkeypatch.setitem(sys.modules, 'euclid_slam_pipe', pipe)
+    return runpy.run_path(str(pipe.ROOT / 'experiments/arc_cdf_pipeline.py'))['ArcPositionPrior']
+
+
+def test_area_transform(legacy):
     mask = np.array([[1, 0, 1, 0], [1, 1, 1, 1], [0, 0, 0, 1]], bool)
     fit = np.zeros_like(mask)
     fit[2, 1] = True
     fit[0, 3] = True
-    prior = pipe.ArcPositionPrior(mask, fit, 0.1)
+    prior = legacy(mask, fit, 0.1)
     assert prior.area == pytest.approx(0.03)
     rng = np.random.default_rng(42)
     u = rng.random((60000, 3))
-    t = prior.wrap(lambda a: a * 2, ["center_y_subhalo", "other", "center_x_subhalo"])(u)
+    t = prior.prior_wrapper(lambda a: a * 2, ["center_y_subhalo", "other", "center_x_subhalo"])(u)
     np.testing.assert_equal(t[:, 1], 2 * u[:, 1])
     counts, *_ = np.histogram2d(t[:, 0] / .1, t[:, 2] / .1, bins=mask.shape,
                                 range=[(-1.5, 1.5), (-2, 2)])
     np.testing.assert_allclose(counts, (~(mask | fit)) * 20000, rtol=.025)
     assert np.unique(t[:, 0]).size > 59000
     with pytest.raises(ValueError, match="Empty"):
-        pipe.ArcPositionPrior(mask, ~mask, 0.1)
+        legacy(mask, ~mask, 0.1)
 
 
 @pytest.fixture
@@ -72,7 +93,15 @@ def test_matched_hypotheses_and_replay(pipe, inputs, backend):
         assert spec.prior_type == 'uniform'
     assert specs[names.index('gamma')].settings == (1.3, 2.8)
     assert specs[names.index('b_sub')].settings == (0., .3)
-    point = pos.wrap(prior, names)(np.full(12, .5))
+    assert pos.prior_wrapper is None
+    cube = pipe.jnp.full(12, .5)
+    point = np.array(prior(cube))
+    for name, bounds in zip(pipe.POSITION_NAMES, (pos.x_bounds, pos.y_bounds)):
+        i = names.index(name)
+        assert specs[i].settings == pytest.approx(bounds)
+        assert point[i] == pytest.approx(0., abs=1e-6)  # hole in the arc mask
+        grad = pipe.jax.grad(lambda u: prior(u)[i])(cube)
+        np.testing.assert_allclose(grad, np.eye(12)[i] * (bounds[1] - bounds[0]), atol=1e-6)
     ib = names.index('b_sub')
     point[ib] = 0.
     smooth_point = smooth_prior(pipe.jnp.full(9, .5))
@@ -105,16 +134,19 @@ def test_refined_gamma_prior(pipe, inputs, with_subhalo):
     assert gamma.settings == pytest.approx((2.5, 2.8))
 
 
-def test_search_checkpoint_and_products(pipe, inputs, tmp_path, monkeypatch):
+def test_search_checkpoint_and_products(pipe, inputs, tmp_path, monkeypatch, legacy):
     from TinyLensGpu.Inference.build_prior import make_prior_transformation
     cfg = pipe.PipeConfig(nsrc=8, nsub_pix=2)
     calls = []
 
-    def sample(likelihood, *args, position_prior):
+    budgets = []
+
+    def sample(likelihood, n_live, n_eff, tag, config, *, prior_wrapper):
+        budgets.append((tag, n_live, n_eff))
         prior, specs = make_prior_transformation(likelihood)
         names = [s.name for s in specs]
-        if position_prior is not None:
-            prior = position_prior.wrap(prior, names)
+        if prior_wrapper is not None:
+            prior = prior_wrapper(prior, names)
         calls.append(len(names))
         cube = np.random.default_rng(12).uniform(.4, .6, (20, len(names)))
         points = np.asarray(prior(pipe.jnp.asarray(cube)))
@@ -123,9 +155,13 @@ def test_search_checkpoint_and_products(pipe, inputs, tmp_path, monkeypatch):
 
     monkeypatch.setattr(pipe, '_run_sampler', sample)
     control = pipe.run_comparison_stage('mass_control', cfg, tmp_path, inputs, skip_done=True)
+    old = pipe.run_comparison_stage('perturber_search', cfg, tmp_path,
+                                    dict(inputs, position_factory=legacy), skip_done=True)
+    assert old[0]['joint_position_prior']['kind'] == 'uniform_arc_area_v1'
     pipe.run_comparison_stage('perturber_search', cfg, tmp_path, inputs, skip_done=True)
     search = pipe.run_comparison_stage('perturber_search', cfg, tmp_path, inputs, skip_done=True)
-    assert calls == [9, 12]
+    assert calls == [9, 12, 12]
+    assert search[0]['joint_position_prior']['kind'] == 'uniform_arc_bbox_v1'
     pipe.save_comparison(tmp_path, inputs, cfg, control, search)
     with (tmp_path / 'perturber_comparison.json').open() as stream:
         assert json.load(stream)['delta_log_z'] == 0
@@ -143,4 +179,24 @@ def test_search_checkpoint_and_products(pipe, inputs, tmp_path, monkeypatch):
     refined = pipe.PipeConfig(nsrc=8, nsub_pix=2, comparison_gamma_prior='refined')
     for tag in ('mass_control', 'perturber_search'):
         pipe.run_comparison_stage(tag, refined, tmp_path, inputs, skip_done=True)
-    assert calls == [9, 12, 9, 12]
+    assert calls == [9, 12, 12, 9, 12]
+    assert budgets[-2:] == [('mass_control', 500, 1500), ('perturber_search', 1000, 1500)]
+
+    from dataclasses import replace
+    for tag, field, value in [('perturber_search', 'n_live', 2000),
+                              ('mass_control', 'n_eff', 1800),
+                              ('mass_control', 'n_live', 600),
+                              ('perturber_search', 'n_eff', 1600)]:
+        refined = replace(refined, **{f'{field}_{tag}': value})
+        budgets.clear()
+        for stage in ('mass_control', 'perturber_search'):
+            pipe.run_comparison_stage(stage, refined, tmp_path, inputs, skip_done=True)
+        assert budgets == [(tag, getattr(refined, f'n_live_{tag}'), getattr(refined, f'n_eff_{tag}'))]
+
+
+@pytest.mark.parametrize('flag', ['--comparison-n-live', '--comparison-n-eff'])
+def test_removed_shared_flags(pipe, monkeypatch, flag):
+    monkeypatch.setattr(sys, 'argv', ['pipe', flag, '500'])
+    with pytest.raises(SystemExit) as exc:
+        pipe.parse_args()
+    assert exc.value.code == 2

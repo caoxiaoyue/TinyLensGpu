@@ -41,7 +41,10 @@ def test_experiment_plan(group, tmp_path, monkeypatch):
             for flag, param in [('--sub-x', 'center_x'), ('--sub-y', 'center_y'), ('--b-sub', 'b_sub')]:
                 assert float(cmd[cmd.index(flag) + 1]) == pytest.approx(injected[param])
             return
-        assert cmd[1].name == 'euclid_slam_pipe.py'
+        assert cmd[1] == ROOT / 'arc_cdf_pipeline.py'
+        for stage in ('mass-control', 'perturber-search'):
+            assert cmd[cmd.index(f'--{stage}-n-live') + 1] == '500'
+            assert cmd[cmd.index(f'--{stage}-n-eff') + 1] == '1500'
         prior = cmd[cmd.index('--comparison-gamma-prior') + 1]
         out = cmd[cmd.index('--out-dir') + 1]
         upstream = out / 'stage_refine_mass.pkl'
@@ -67,3 +70,44 @@ def test_experiment_plan(group, tmp_path, monkeypatch):
     assert simulations == list(dict.fromkeys(name for name, _ in expected)) + (
         ['C_max_snr'] if group == '02_injection_recovery' else [])
     assert (run_dir / 'comparison/comparison.csv').read_text() == (results / 'comparison.csv').read_text()
+
+
+def test_budget_plan_and_archive(tmp_path, monkeypatch):
+    directory = ROOT / '05_sampling_budget'
+    results = directory / 'results'
+    module = runpy.run_path(str(directory / 'run_experiment.py'))
+    calls = []
+
+    def invoke(cmd, **kwargs):
+        assert kwargs['check']
+        if cmd[1].name == 'sim_euclid.py':
+            return
+        out = cmd[cmd.index('--out-dir') + 1]
+        assert cmd[cmd.index('--mass-control-n-live') + 1] == '500'
+        for stage in ('mass-control', 'perturber-search'):
+            assert cmd[cmd.index(f'--{stage}-n-eff') + 1] == '1500'
+        if '--stop-after' in cmd:
+            assert cmd[-1] == 'mass-control'
+            out.mkdir()
+            (out / 'stage_mass_control.pkl').touch()
+            return
+        assert (out / 'stage_mass_control.pkl').exists() and '--skip-done' in cmd
+        prior = 'arc_cdf' if cmd[1].name == 'arc_cdf_pipeline.py' else 'bbox'
+        calls.append((prior, int(cmd[cmd.index('--perturber-search-n-live') + 1])))
+
+    monkeypatch.setattr(subprocess, 'run', invoke)
+    monkeypatch.setitem(module['main'].__globals__, 'summarize', lambda *args: {'test': True})
+    module['main'](tmp_path / 'run')
+    assert calls == [('bbox', 500), ('bbox', 1000), ('bbox', 2000), ('arc_cdf', 500)]
+    with (results / 'comparison.csv').open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(r['prior'], int(r['live'])) for r in rows] == calls
+    fingerprints = set()
+    for row in rows:
+        name = f"{row['prior']}_{row['live']}"
+        with (results / f'{name}.json').open() as stream:
+            report = json.load(stream)
+        fingerprints.add(report['mass_control']['objective_fingerprint'])
+        assert float(row['delta_lnZ']) == pytest.approx(report['delta_log_z'])
+        assert (results / f'{name}_posterior.png').is_file()
+    assert len(fingerprints) == 1

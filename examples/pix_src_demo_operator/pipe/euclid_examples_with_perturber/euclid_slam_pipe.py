@@ -24,7 +24,7 @@ Stages:
                 adapt image; log_lambda_reg and rho are fixed to the Pix-Src-2
                 posterior medians.
   Mass-Control / Perturber-Search: matched refits from Refine-Mass,
-                without / with one arc-localized Pseudo-Jaffe subhalo.
+                without / with one Pseudo-Jaffe subhalo in the arc bounding box.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Circle
+from matplotlib.patches import Circle, Rectangle
 
 import jax
 
@@ -154,8 +154,10 @@ class PipeConfig:
     n_eff_lens: int = 800
     n_live_refine: int = 300
     n_eff_refine: int = 800
-    n_live_comparison: int = 500
-    n_eff_comparison: int = 1500
+    n_live_mass_control: int = 500
+    n_eff_mass_control: int = 1500
+    n_live_perturber_search: int = 1000
+    n_eff_perturber_search: int = 1500
     b_sub_max: float = 0.3
     comparison_gamma_prior: str = "wide"
 
@@ -168,7 +170,8 @@ class PipeConfig:
             raise ValueError("Comparison gamma prior must be wide or refined")
         if not np.isfinite(self.b_sub_max) or self.b_sub_max <= 0:
             raise ValueError("--b-sub-max must be finite and positive")
-        if min(self.n_live_comparison, self.n_eff_comparison) < 1:
+        if min(self.n_live_mass_control, self.n_eff_mass_control,
+               self.n_live_perturber_search, self.n_eff_perturber_search) < 1:
             raise ValueError("Comparison sampling budgets must be positive")
         if self.backend not in PIXEL_SOLVERS:
             raise ValueError(f"Unknown pixel backend: {self.backend}")
@@ -239,7 +242,7 @@ def _run_sampler(
     *,
     vectorized: bool = True,
     chunk_size: int | None = None,
-    position_prior=None,
+    prior_wrapper=None,
 ) -> tuple[StagePosterior, dict[str, float]]:
     t0 = time.time()
     scfg = _sampling_config(
@@ -261,9 +264,9 @@ def _run_sampler(
 
     with get_context("spawn").Pool(8) as cpu_pool:
         def factory(prior, loglike, **kwargs):
-            if position_prior is not None:
+            if prior_wrapper is not None:
                 names = [p.name for p in likelihood.get_dynamic_params()]
-                prior = position_prior.wrap(prior, names)
+                prior = prior_wrapper(prior, names)
             return Sampler(prior, loglike, pool=(None, cpu_pool), **kwargs)
 
         stage = run_sampling(
@@ -283,14 +286,14 @@ def _print_summary(tag: str, stage: StagePosterior) -> None:
         print(f"    {name:24s} = {float(q50):+.4f} ({float(q16 - q50):+.4f}, {float(q84 - q50):+.4f})")
 
 
-def _prior_edge_diagnostics(stage: StagePosterior, tag: str, edge_sigma: float = 3.0) -> dict:
+def _prior_edge_diagnostics(stage: StagePosterior, tag: str, edge_sigma: float = 3.0, *, exclude=()) -> dict:
     specs = stage.prior_specs
     if not specs:
         return {}
     report = {}
     print(f"\n[{tag}] Prior-edge check (flag if < {edge_sigma:g} posterior sigma from bound):")
     for spec in specs:
-        if spec.name in POSITION_NAMES:  # Joint mask prior, not a rectangle.
+        if spec.name in exclude:
             continue
         bounds = spec.limits
         if bounds is None and spec.prior_type == "uniform":
@@ -1435,45 +1438,29 @@ def run_refine_mass(
     return stage, summary
 
 
-class ArcPositionPrior:
-    """Inverse area CDF: choose a row by width, then a valid column within it."""
+class ArcBoundingBox:
+    """Independent uniforms over the full pixel-edge rectangle, including gaps."""
+
+    prior_wrapper = None  # Use the standard ParamU transform.
 
     def __init__(self, arc_mask, fit_mask, dpix):
         allowed = ~(np.asarray(arc_mask, bool) | np.asarray(fit_mask, bool))
-        if not allowed.any():
+        rows, cols = np.nonzero(allowed)
+        if not rows.size:
             raise ValueError("Empty perturber search area")
-        self.shape = allowed.shape
-        self.dpix = dpix
-        self.columns = np.nonzero(allowed)[1]
-        self.counts = allowed.sum(axis=1)
-        self.ends = np.cumsum(self.counts)
-        self.area = float(len(self.columns) * dpix**2)
-        self.fingerprint = array_fingerprint(allowed)
+        ny, nx = allowed.shape
+        xmin, xmax = (int(cols.min()) - nx / 2) * dpix, (int(cols.max()) + 1 - nx / 2) * dpix
+        ymin, ymax = (int(rows.min()) - ny / 2) * dpix, (int(rows.max()) + 1 - ny / 2) * dpix
+        self.x_bounds = (xmin, xmax)
+        self.y_bounds = (ymin, ymax)
+        self.metadata = dict(kind="uniform_arc_bbox_v1", x_arcsec=self.x_bounds,
+                             y_arcsec=self.y_bounds, area_arcsec2=(xmax - xmin) * (ymax - ymin))
 
-    def coordinates(self, u, v):
-        ny, nx = self.shape
-        # Guard the closed upper endpoint, including floating-point rounding.
-        total = float(len(self.columns))
-        y = np.minimum(np.asarray(v, float) * total, np.nextafter(total, 0.0))
-        row = np.searchsorted(self.ends, y, side="right")
-        width = self.counts[row]
-        start = self.ends[row] - width
-        x = np.minimum(np.asarray(u, float) * width, np.nextafter(width.astype(float), 0.0))
-        index = x.astype(int)
-        col = self.columns[start + index]
-        return ((col + (x - index) - nx / 2) * self.dpix,
-                (row + (y - start) / width - ny / 2) * self.dpix)
-
-    def wrap(self, prior, names):
-        ix, iy = (names.index(name) for name in POSITION_NAMES)
-
-        def transform(u):
-            # Nautilus applies this same transform to proposals and posterior samples.
-            theta = np.array(prior(u), dtype=float, copy=True)
-            theta[..., ix], theta[..., iy] = self.coordinates(u[..., ix], u[..., iy])
-            return theta
-
-        return transform
+    def draw(self, ax):
+        x0, x1 = self.x_bounds
+        y0, y1 = self.y_bounds
+        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False,
+                               edgecolor="orange", linestyle="--", label="Search box"))
 
 
 def _uniform(name, bounds):
@@ -1491,7 +1478,8 @@ def _dynamic_mass(profile: Callable[..., ck.Module], **params: ParamU) -> ck.Mod
 
 
 def build_comparison_likelihood(cfg, *, image_data, noise_map, psf_kernel, fit_mask,
-                                arc_mask, adapt_image, refined, pix2, lens, with_subhalo):
+                                arc_mask, adapt_image, refined, pix2, lens, with_subhalo,
+                                position_factory: Callable[..., Any] = ArcBoundingBox):
     """Both hypotheses use the same reference, never the Control posterior."""
     def shared(name, half_width, bounds):
         center = float(refined[name])
@@ -1513,14 +1501,11 @@ def build_comparison_likelihood(cfg, *, image_data, noise_map, psf_kernel, fit_m
     mass = [epl, shear]
     positions = None
     if with_subhalo:
-        positions = ArcPositionPrior(arc_mask, fit_mask, cfg.dpix)
-        # The scalar specs are enclosing bounds; the sampler replaces the pair
-        # with the normalized joint transform recorded in the objective below.
-        hy, hx = np.asarray(positions.shape) * cfg.dpix / 2
+        positions = position_factory(arc_mask, fit_mask, cfg.dpix)
         mass.append(_dynamic_mass(
             PseudoJaffeSubhalo, b_sub=_uniform("b_sub", (0, cfg.b_sub_max)), theta_E_host=theta_e,
-            center_x=_uniform(POSITION_NAMES[0], (-hx, hx)),
-            center_y=_uniform(POSITION_NAMES[1], (-hy, hy)),
+            center_x=_uniform(POSITION_NAMES[0], positions.x_bounds),
+            center_y=_uniform(POSITION_NAMES[1], positions.y_bounds),
         ))
     center = float(pix2["log_lambda_reg"])
     width = 0.5 * np.log(10.0)
@@ -1559,13 +1544,18 @@ def recovered_perturbation(likelihood, result, best, names):
 
 
 def run_comparison_stage(tag, cfg, out_dir, inputs, *, skip_done):
+    if tag == "mass_control":
+        n_live, n_eff = cfg.n_live_mass_control, cfg.n_eff_mass_control
+    elif tag == "perturber_search":
+        n_live, n_eff = cfg.n_live_perturber_search, cfg.n_eff_perturber_search
+    else:
+        raise ValueError(f"Unknown comparison stage: {tag}")
     likelihood, positions = build_comparison_likelihood(cfg, **inputs, with_subhalo=tag == "perturber_search")
     upstream: dict[str, Any] = {"adapt_image": array_fingerprint(inputs["adapt_image"])}
     if positions is not None:
-        upstream["joint_position_prior"] = dict(kind="uniform_arc_area_v1", mask=positions.fingerprint,
-                                                  area_arcsec2=positions.area)
-        print(f"[{tag}] Global uniform arc-area prior: {positions.area:.4f} arcsec²")
-    objective = _pixelized_objective(likelihood, cfg.n_live_comparison, cfg.n_eff_comparison, cfg, upstream=upstream)
+        upstream["joint_position_prior"] = positions.metadata
+        print(f"[{tag}] Position prior: {positions.metadata}")
+    objective = _pixelized_objective(likelihood, n_live, n_eff, cfg, upstream=upstream)
     storage = _storage(out_dir, cfg.source_interpolation)
     payload = load_stage(storage, tag) if skip_done and (out_dir / f"stage_{tag}.pkl").exists() else None
     cached = payload is not None and matches_pixelized_objective(payload["extra"].get("objective"), objective)
@@ -1574,16 +1564,18 @@ def run_comparison_stage(tag, cfg, out_dir, inputs, *, skip_done):
         stage = stage_from_payload(payload)
         best = payload["extra"]["best_sample"]
     else:
-        stage, best = _run_sampler(likelihood, cfg.n_live_comparison, cfg.n_eff_comparison,
-                                   tag, cfg, position_prior=positions)
+        stage, best = _run_sampler(likelihood, n_live, n_eff, tag, cfg,
+                                   prior_wrapper=positions.prior_wrapper if positions else None)
     _print_summary(tag, stage)
     result, diag = _plot_pixelized_diagnostics(tag, likelihood, best, stage.param_names, cfg.dpix,
                                               out_dir / f"stage_{tag}_model.png")
     if stage.log_z is None or not np.isfinite(stage.log_z):
         raise ValueError(f"{tag}: missing or non-finite evidence")
     summary: dict[str, Any] = dict(
+        n_live=n_live, n_eff=n_eff,
         log_z=float(stage.log_z), chi2=float(diag.chi2), best_sample=best,
-        medians=stage.medians(), prior_edge_report=_prior_edge_diagnostics(stage, tag),
+        medians=stage.medians(), prior_edge_report=_prior_edge_diagnostics(
+            stage, tag, exclude=POSITION_NAMES if positions and positions.prior_wrapper else ()),
         joint_position_prior=upstream.get("joint_position_prior"),
         objective_fingerprint=objective["fingerprint"],
     )
@@ -1593,11 +1585,11 @@ def run_comparison_stage(tag, cfg, out_dir, inputs, *, skip_done):
     delta = None
     if positions is not None:
         delta = recovered_perturbation(likelihood, result, best, stage.param_names)
-        save_search_diagnostics(out_dir, stage, best, delta, inputs, cfg)
+        save_search_diagnostics(out_dir, stage, best, delta, inputs, cfg, positions)
     return summary, result, diag, delta
 
 
-def save_search_diagnostics(out_dir, stage, best, delta, inputs, cfg):
+def save_search_diagnostics(out_dir, stage, best, delta, inputs, cfg, positions):
     mask = inputs["fit_mask"]
     ny, nx = mask.shape
     extent = np.array([-nx, nx, -ny, ny]) * cfg.dpix / 2
@@ -1615,6 +1607,7 @@ def save_search_diagnostics(out_dir, stage, best, delta, inputs, cfg):
     fig, (ax, hist) = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
     ax.hist2d(x, y, bins=100, weights=stage.weights, range=extent.reshape(2, 2), cmap="magma")
     ax.contour(~inputs["arc_mask"], levels=[0.5], extent=extent, origin="lower", colors="cyan")
+    positions.draw(ax)
     ax.scatter(*(best[n] for n in POSITION_NAMES), marker="+", color="white")
     ax.set(aspect="equal", xlabel="x (arcsec)", ylabel="y (arcsec)", title="Position posterior")
     hist.hist(b, bins=60, range=(0, cfg.b_sub_max), weights=stage.weights)
@@ -1731,8 +1724,10 @@ def parse_args() -> argparse.Namespace:
                    default=PipeConfig.comparison_gamma_prior,
                    help="Gamma in both final fits: full EPL range or Refine-Mass median +/- 0.2")
     p.add_argument("--b-sub-max", type=float, default=PipeConfig.b_sub_max)
-    p.add_argument("--comparison-n-live", type=int, default=PipeConfig.n_live_comparison)
-    p.add_argument("--comparison-n-eff", type=int, default=PipeConfig.n_eff_comparison)
+    p.add_argument("--mass-control-n-live", type=int, default=PipeConfig.n_live_mass_control)
+    p.add_argument("--mass-control-n-eff", type=int, default=PipeConfig.n_eff_mass_control)
+    p.add_argument("--perturber-search-n-live", type=int, default=PipeConfig.n_live_perturber_search)
+    p.add_argument("--perturber-search-n-eff", type=int, default=PipeConfig.n_eff_perturber_search)
     p.add_argument("--stop-after", choices=STAGE_ORDER, default="perturber-search",
                    help="Stop after the named stage")
     args = p.parse_args()
@@ -1750,7 +1745,7 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def main() -> None:
+def main(*, position_factory: Callable[..., Any] = ArcBoundingBox) -> None:
     args = parse_args()
     if args.pixel_block_size < 1 or args.evidence_block_size < 1:
         raise SystemExit("Block widths must be positive integers.")
@@ -1780,7 +1775,9 @@ def main() -> None:
         vectorized_chunk_size=args.vectorized_chunk_size,
         free_n2=args.free_n2, b_sub_max=args.b_sub_max,
         comparison_gamma_prior=args.comparison_gamma_prior,
-        n_live_comparison=args.comparison_n_live, n_eff_comparison=args.comparison_n_eff,
+        n_live_mass_control=args.mass_control_n_live, n_eff_mass_control=args.mass_control_n_eff,
+        n_live_perturber_search=args.perturber_search_n_live,
+        n_eff_perturber_search=args.perturber_search_n_eff,
     )
 
     print(f"[pipeline] Pixel backend={cfg.backend}, solver={cfg.solver}, output={out_dir}")
@@ -1847,7 +1844,8 @@ def main() -> None:
                       pix2=medians_pix2, lens=medians_lens)
         control = run_comparison_stage("mass_control", cfg, out_dir, inputs, skip_done=args.skip_done)
         if args.stop_after == "perturber-search":
-            search = run_comparison_stage("perturber_search", cfg, out_dir, inputs, skip_done=args.skip_done)
+            search = run_comparison_stage("perturber_search", cfg, out_dir,
+                                          dict(inputs, position_factory=position_factory), skip_done=args.skip_done)
             save_comparison(out_dir, inputs, cfg, control, search)
             if args.mock_recovery:
                 plot_mock_recovery(args.data_dir, out_dir, inputs, cfg, search)
