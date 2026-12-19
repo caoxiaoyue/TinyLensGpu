@@ -1,5 +1,8 @@
 # Euclid VIS-like EPL + shear + Pseudo-Jaffe mock
 
+For the position scan, injection recovery, slope-prior comparison and negative
+control, see the [validation experiments](experiments/README.md).
+
 Run from this directory in the `tinylens_gpu` environment:
 
 ```bash
