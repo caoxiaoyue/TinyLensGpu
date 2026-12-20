@@ -42,8 +42,8 @@ is not a fix, because the degeneracy lives on the mass side.
 
 The measurements below come from the SLACS J0946+1006 smooth-vs-subhalo
 comparison in
-[`examples/pix_src_demo_operator/pipe/subhalo_0946/model.py`](../../examples/pix_src_demo_operator/pipe/subhalo_0946/model.py),
-whose full record lives in the untracked scratch directory
+[`examples/pix_src_demo_operator/pipe/subhalo_0946/model_deprecated.py`](../../examples/pix_src_demo_operator/pipe/subhalo_0946/model_deprecated.py),
+whose full record lives in the scratch directory
 `.scratch/subhalo-prior-audit/` (`sensitivity-study.md` plus the probes listed
 in §6).
 
@@ -364,26 +364,21 @@ and 13.1 min at 20 (`time_taken` recorded in each stage payload); the wider
 floors cost more because the perturbed arm's sampling efficiency drops.
 
 These timings and evidence values describe the historical SIS implementation.
-The commands below now run the Pseudo-Jaffe model and must not be interpreted
-as reproducing the old numerical results. Select the desired position mode in
-the module globals before running; the current default is `gaussian_local`.
+The archived pipeline now runs a Pseudo-Jaffe model. Its CLI no longer supports
+`--smooth-sigma-floor` or the historical full-image search, so these commands
+do not reproduce the historical measurements.
 
 ```bash
 cd examples/pix_src_demo_operator/pipe/subhalo_0946
-# 5 sigma floor; set SUBHALO_POSITION_MODE = "full_image" first for a full-image run
-python model.py --skip-done --out-dir output_m4m5_v3
-# localised position prior (truncated Gaussian, sigma = 0.2 arcsec)
-python model.py --skip-done --out-dir output_m4m5_local \
+python model_deprecated.py --skip-done --out-dir output_m4m5_square \
+    --subhalo-position-mode lensing_square
+python model_deprecated.py --skip-done --out-dir output_m4m5_local \
+    --subhalo-position-mode gaussian_local \
     --subhalo-position -0.70744 1.00661 --subhalo-position-sigma 0.2
-# width sensitivity, both configurations
-python model.py --skip-done --out-dir output_m4m5_local_s10 --smooth-sigma-floor 10
-python model.py --skip-done --out-dir output_m4m5_local_s20 --smooth-sigma-floor 20
 ```
 
-The position prior is selected with `SUBHALO_POSITION_MODE`
-(`full_image` | `model_square` | `gaussian_local`). Its current bounds and
-distribution enter the comparison cache key together with the other priors and
-the position-penalty switch.
+The default `lensing_square` prior is uniform in both coordinates over
+[-2, 2] arcsec. Use `gaussian_local` for a localized search.
 
 The cached-result probes below consume newly generated Pseudo-Jaffe posteriors.
 `probe_sis_farfield.py` remains a standalone historical SIS calculation.

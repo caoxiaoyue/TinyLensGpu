@@ -132,7 +132,7 @@ def test_j0946_resumes_before_and_after_source_package(
     from test_survey_shared_support import ControlledSampler
 
     case = load_case(
-        examples_dir, "pipe/subhalo_0946/model.py", monkeypatch, tmp_path,
+        examples_dir, "pipe/subhalo_0946/model_deprecated.py", monkeypatch, tmp_path,
     )
     for name, value in dict(
         Sampler=ControlledSampler, DPIX=0.35, NSUB=1, NSUB_PIX=1, NSRC=4,
@@ -297,7 +297,7 @@ def test_j0946_rejects_incompatible_comparison_caches_before_reuse(
     examples_dir, monkeypatch, tmp_path, stage,
 ):
     case = load_case(
-        examples_dir, "pipe/subhalo_0946/model.py", monkeypatch, tmp_path,
+        examples_dir, "pipe/subhalo_0946/model_deprecated.py", monkeypatch, tmp_path,
     )
     extra = {"source_interpolation": "cubic_hermite"}
     if stage == "m1":
@@ -369,7 +369,7 @@ def test_simple_joint_exports_source_model_choice(
 
 @pytest.mark.parametrize('relative,batch,schema', [
     ('pipe/simult_fit_lens_source/mge_lens_light/model.py', 7, False),
-    ('pipe/subhalo_0946/model.py', 100, True),
+    ('pipe/subhalo_0946/model_deprecated.py', 100, True),
     ('pipe/subhalo_B1938/model.py', 100, True),
 ])
 def test_joint_sampling_and_cache_contract(examples_dir, monkeypatch, tmp_path,
@@ -455,7 +455,7 @@ def test_b1938_protected_m5_and_schema_rejection(examples_dir, monkeypatch, tmp_
     assert not list(output.iterdir())
 
 
-@pytest.mark.parametrize('relative', ['pipe/subhalo_0946/model.py',
+@pytest.mark.parametrize('relative', ['pipe/subhalo_0946/model_deprecated.py',
                                      'pipe/subhalo_B1938/model.py'])
 def test_subhalo_source_package_normalization_and_identity(
     examples_dir, monkeypatch, tmp_path, relative,
@@ -467,7 +467,7 @@ def test_subhalo_source_package_normalization_and_identity(
                    source_x_axis=np.linspace(-0.2, 0.2, 3),
                    source_y_axis=np.linspace(-0.2, 0.2, 3),
                    lambda_best=1.0, log_lambda_best=0.0)
-    if relative == "pipe/subhalo_0946/model.py":
+    if relative == "pipe/subhalo_0946/model_deprecated.py":
         with pytest.raises(ValueError, match="missing verifiable reference provenance"):
             case._adapt_source_kwargs(package)
         return

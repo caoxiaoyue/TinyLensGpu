@@ -25,7 +25,7 @@ import numpy as np
 import jax.numpy as jnp
 
 ROOT = Path(__file__).resolve().parents[2]
-MODEL_PATH = ROOT / "examples/pix_src_demo_operator/pipe/subhalo_0946/model.py"
+MODEL_PATH = ROOT / "examples/pix_src_demo_operator/pipe/subhalo_0946/model_deprecated.py"
 
 spec = importlib.util.spec_from_file_location("subhalo_model", MODEL_PATH)
 model = importlib.util.module_from_spec(spec)

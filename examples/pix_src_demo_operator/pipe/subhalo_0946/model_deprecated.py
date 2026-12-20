@@ -35,9 +35,9 @@ The M5 cache also stores the derived Pseudo-Jaffe mass posterior summary, and
 
 Usage::
 
-    python model.py
-    python model.py --skip-done
-    python model.py --out-dir output_hermite --source-interpolation cubic_hermite
+    python model_deprecated.py
+    python model_deprecated.py --skip-done
+    python model_deprecated.py --out-dir output_hermite --source-interpolation cubic_hermite
 """
 
 from __future__ import annotations

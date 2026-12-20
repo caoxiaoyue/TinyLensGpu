@@ -413,8 +413,8 @@ def test_simple_joint_plots_preserve_per_pixel_and_arc_summaries(
 
 
 _SUBHALO_PIPELINES = [
-    f"pix_src_demo_operator/pipe/{case}/model.py"
-    for case in ("subhalo_0946", "subhalo_B1938")
+    "pix_src_demo_operator/pipe/subhalo_0946/model_deprecated.py",
+    "pix_src_demo_operator/pipe/subhalo_B1938/model.py",
 ]
 
 
