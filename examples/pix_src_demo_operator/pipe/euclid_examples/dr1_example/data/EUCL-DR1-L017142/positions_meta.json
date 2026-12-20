@@ -1,0 +1,57 @@
+{
+  "tile": "Tile102021001RA0513779998602DECNEG0484239831518",
+  "positions_sha": "18a7f27afe8d832c",
+  "version": "2.1",
+  "light_centre": [
+    0.049,
+    0.0495
+  ],
+  "n_raw": 4,
+  "positions_used": [
+    [
+      -0.75,
+      0.25
+    ],
+    [
+      0.95,
+      0.25
+    ],
+    [
+      -0.65,
+      -0.45
+    ],
+    [
+      -0.25,
+      0.85
+    ]
+  ],
+  "dropped": [],
+  "flag_index": null,
+  "s_min_all": 0.0214,
+  "s_min": 0.0214,
+  "J": 0.4416,
+  "threshold": 0.3,
+  "factor": 2.0,
+  "floor": 0.3,
+  "cap": 0.5,
+  "status": "keep",
+  "review_reason": "",
+  "params": {
+    "einstein_radius": 0.897,
+    "ell_comps_0": 0.0519,
+    "ell_comps_1": 0.1618,
+    "gamma_1": 0.0631,
+    "gamma_2": 0.0426
+  },
+  "method": "gate",
+  "finder_version": "2.1",
+  "s_final": 0.0214,
+  "snr": [
+    17.1744,
+    23.6106,
+    13.981,
+    4.8544
+  ],
+  "added": [],
+  "backup": "positions_segmentation_v1.json"
+}

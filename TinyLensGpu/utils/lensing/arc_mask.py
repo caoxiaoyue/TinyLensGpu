@@ -24,11 +24,11 @@ import time
 from typing import Any
 
 import numpy as np
-from scipy.ndimage import binary_dilation, label
+from scipy.ndimage import binary_dilation, label as _label
 from scipy.optimize import least_squares
 from scipy.signal import fftconvolve
 
-__all__ = ["build_lensed_arc_mask"]
+__all__ = ["build_lensed_arc_mask", "build_position_guided_annular_mask"]
 
 _SCATTER_RATIO_HARD_LIMIT = 0.42
 _SCATTER_RATIO_COND_LIMIT = 0.30
@@ -38,6 +38,14 @@ _SCATTER_THETA_E_FLOOR = 0.85
 # ---------------------------------------------------------------------------
 # General helpers & input validation
 # ---------------------------------------------------------------------------
+def _label_components(image: np.ndarray, structure: np.ndarray) -> tuple[np.ndarray, int]:
+    # Without an output buffer scipy returns (labels, count), not just count.
+    result = _label(image, structure=structure)
+    if not isinstance(result, tuple):
+        raise RuntimeError('Expected a label array and component count')
+    return result
+
+
 def _to_json_safe(obj: Any) -> Any:
     """Recursively convert NumPy scalars/arrays into JSON-serializable values."""
     if isinstance(obj, (np.bool_, bool)):
@@ -595,7 +603,7 @@ def _detect_mf_arcs(
         cand = (z_ms >= zl) & valid
         if not np.any(cand):
             return np.zeros_like(valid, dtype=bool)
-        lbl, n_cc = label(cand, structure=struct)
+        lbl, n_cc = _label_components(cand, struct)
         keep = np.zeros_like(valid, dtype=bool)
         for cid in range(1, n_cc + 1):
             comp = lbl == cid
@@ -616,7 +624,7 @@ def _detect_mf_arcs(
         if float(np.max(z_valid)) >= 1.5:
             py, px = np.unravel_index(int(np.argmax(z_valid)), z_valid.shape)
             det[py, px] = True
-            det = (z_ms >= 1.0) & binary_dilation(det, structure=struct) & valid
+            det = (z_ms >= 1.0) & np.asarray(binary_dilation(det, structure=struct), dtype=bool) & valid
             tier = "peak"
         else:
             tier = "empty"
@@ -819,7 +827,7 @@ def _check_physics_self_consistency(
     n_missed_ring = 0
     az_span_deg = 0.0
     if int(np.count_nonzero(missed_bright)) >= 4:
-        lbl_m, n_ccm = label(missed_bright, structure=np.ones((3, 3)))
+        lbl_m, n_ccm = _label_components(missed_bright, np.ones((3, 3)))
         phis: list[float] = []
         in_ring_flux = 0.0
         for cid in range(1, n_ccm + 1):
@@ -852,7 +860,7 @@ def _check_physics_self_consistency(
             noise_s = np.maximum(noise_map, 1e-30)
             unexplained = ((lens_sub - src_mod) / noise_s >= 4.0) & valid & (~p2_keep)
             if int(np.count_nonzero(unexplained)) >= 6:
-                lu, nu = label(unexplained, structure=np.ones((3, 3)))
+                lu, nu = _label_components(unexplained, np.ones((3, 3)))
                 u_ring = sum(
                     1
                     for cid in range(1, nu + 1)
@@ -916,7 +924,7 @@ def _fallback_elliptical_annulus(
         keep = valid & (rr >= max(r_in, r_mid - half_w)) & (rr <= min(r_out, r_mid + half_w))
         return keep, {"fallback_mode": "empty_data_mid_annulus", "det_info": det_info}
 
-    lbl, n_cc = label(det, structure=np.ones((3, 3)))
+    lbl, n_cc = _label_components(det, np.ones((3, 3)))
     rr0 = np.hypot(xx - cx0, yy - cy0)
     if n_cc >= 2:
         stats = [
@@ -1005,6 +1013,82 @@ def _format_result(
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+def build_position_guided_annular_mask(
+    lens_sub: np.ndarray,
+    noise_map: np.ndarray,
+    image_positions: np.ndarray,
+    *,
+    fit_mask: np.ndarray | None = None,
+    dpix: float = 0.1,
+    lens_center: tuple[float, float] = (0.0, 0.0),
+    snr_threshold: float = 3.0,
+    position_tolerance: float = 0.2,
+    radial_padding: float = 0.1,
+    return_info: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
+    """Enclose position-matched, eight-connected S/N detections in a circular annulus.
+
+    Positions are (N, 2) image-plane (x, y) offsets from the cutout center,
+    not from the lens. All lengths are in arcsec. A component matches if any
+    of its pixel centers is within ``position_tolerance`` of any position.
+    Round the joint radial range outwards to multiples of ``dpix``, then
+    pad both sides. Keep all fitted pixels in the ring, including faint gaps.
+    True means excluded. Raise ValueError if no component matches; partial
+    matches are reported by zero-based position index in the diagnostics.
+    """
+    t0 = time.perf_counter()
+    sub = np.asarray(lens_sub, dtype=float)
+    noise = np.asarray(noise_map, dtype=float)
+    points = np.asarray(image_positions, dtype=float)
+    center = np.asarray(lens_center, dtype=float)
+    if sub.ndim != 2 or noise.shape != sub.shape:
+        raise ValueError('lens_sub and noise_map must be matching 2D arrays')
+    if points.ndim != 2 or points.shape[1] != 2 or not len(points) or not np.isfinite(points).all():
+        raise ValueError('image_positions must contain finite (x, y) pairs')
+    if center.shape != (2,) or not np.isfinite(center).all():
+        raise ValueError('lens_center must be a finite (x, y) pair')
+    if not np.isfinite([dpix, snr_threshold, position_tolerance, radial_padding]).all():
+        raise ValueError('Annular mask settings must be finite')
+    if dpix <= 0 or snr_threshold <= 0 or min(position_tolerance, radial_padding) < 0:
+        raise ValueError('Require positive dpix and snr_threshold, nonnegative tolerance and padding')
+    valid = np.ones(sub.shape, dtype=bool) if fit_mask is None else ~np.asarray(fit_mask, dtype=bool)
+    if valid.shape != sub.shape:
+        raise ValueError('fit_mask must match lens_sub')
+    if not (np.isfinite(sub[valid]).all() and np.isfinite(noise[valid]).all() and (noise[valid] > 0).all()):
+        raise ValueError('Fitted pixels require finite residuals and positive finite noise')
+
+    detected = np.zeros_like(valid)
+    detected[valid] = sub[valid] / noise[valid] > snr_threshold
+    labels, n_components = _label_components(detected, np.ones((3, 3), dtype=bool))
+    xx, yy, _ = _coordinate_grids(sub.shape, dpix)
+    x, y, ids = xx[detected], yy[detected], labels[detected]
+    matched = np.zeros(n_components + 1, dtype=bool)
+    unmatched = []
+    eps = dpix * 1e-10  # Include boundary pixels despite floating-point roundoff.
+    for i, (px, py) in enumerate(points):
+        near = np.hypot(x - px, y - py) <= position_tolerance + eps
+        if not near.any():
+            unmatched.append(i)
+        matched[ids[near]] = True
+    if not matched.any():
+        raise ValueError('No S/N component matches the supplied image positions')
+
+    radius = np.hypot(xx - center[0], yy - center[1])
+    radii = radius[matched[labels]]
+    r_min, r_max = radii.min(), radii.max()
+    r_in = max(0.0, np.floor((r_min + eps) / dpix) * dpix - radial_padding)
+    r_out = np.ceil((r_max - eps) / dpix) * dpix + radial_padding
+    keep = valid & (radius >= r_in - eps) & (radius <= r_out + eps)
+    params = dict(dpix=dpix, lens_center=center, image_positions=points,
+                  snr_threshold=snr_threshold, position_tolerance=position_tolerance,
+                  radial_padding=radial_padding)
+    diag = dict(mode='position_guided_annular', n_components=n_components,
+                n_matched_components=matched.sum(), unmatched_positions=unmatched,
+                n_detected=detected.sum(), n_matched_pixels=radii.size,
+                r_min=r_min, r_max=r_max, r_in=r_in, r_out=r_out, n_kept=keep.sum())
+    return _format_result(~keep, params, diag, t0, return_info)
+
+
 def build_lensed_arc_mask(
     lens_sub: np.ndarray,
     noise_map: np.ndarray,
@@ -1142,7 +1226,7 @@ def build_lensed_arc_mask(
         sub, noise, valid, p2_keep, z_ms, xx, yy, r_in_val, mass_med, r_rms_med, source_model
     )
 
-    fb_info: dict[str, Any] = {}
+    fb_info = {}
     if consistent and int(np.count_nonzero(p2_keep)) >= 2:
         mf_add = np.zeros_like(valid, dtype=bool)
         det_v = det_core[valid]

@@ -7,7 +7,7 @@ from .lensing.mapping import (
     source_bbox_from_center_reff,
     infer_source_bbox,
 )
-from .lensing.arc_mask import build_lensed_arc_mask
+from .lensing.arc_mask import build_lensed_arc_mask, build_position_guided_annular_mask
 from .photometry import mag2cps, cps2mag
 
 __all__ = [
@@ -22,6 +22,7 @@ __all__ = [
     'source_bbox_from_center_reff',
     'infer_source_bbox',
     'build_lensed_arc_mask',
+    'build_position_guided_annular_mask',
     'mag2cps',
     'cps2mag',
     'weighted_quantile',
