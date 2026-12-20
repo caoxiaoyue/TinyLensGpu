@@ -29,6 +29,8 @@ def test_dr1_defaults(pipe, monkeypatch, auto):
     cli = pipe.parse_args()
     assert cli.stop_after == 'refine-mass'
     assert cli.r_out == 3.5
+    assert pipe.PipeConfig(backend=cli.backend, pixel_solver_type=cli.pixel_solver).solver == 'nnls'
+    assert pipe.PipeConfig(pixel_solver_type='cholesky').solver == 'cholesky'
     mode = 'auto' if auto else 'dr1'
     assert cli.arc_mask == 'annular'
     assert cli.annular_settings['radial_padding'] == 0.1

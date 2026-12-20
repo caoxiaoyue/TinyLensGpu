@@ -138,7 +138,7 @@ MIXCDF_CONFIG = MixtureCDFConfig(power=1.0, mixing_fraction=0.85, weighting="bri
 
 
 # The first solver is the default for each backend.
-PIXEL_SOLVERS = {"dense": ("cholesky", "nnls"), "operator": ("pcg", "pnpg", "schur_apg")}
+PIXEL_SOLVERS = {"dense": ("nnls", "cholesky"), "operator": ("pcg", "pnpg", "schur_apg")}
 
 
 @dataclass(frozen=True)
@@ -1903,7 +1903,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument('--arc-snr-threshold', type=float, default=3.0)
     p.add_argument('--arc-position-tolerance', type=float, default=0.2, help='Arcsec')
     p.add_argument('--arc-padding', type=float, default=0.1, help='Arcsec per annulus edge (default: %(default)s)')
-    p.add_argument("--pixel-solver", help="Dense: cholesky (default), nnls; operator: pcg (default), pnpg, schur_apg")
+    p.add_argument("--pixel-solver", help="Dense: nnls (default), cholesky; operator: pcg (default), pnpg, schur_apg")
     op = p.add_argument_group("operator only")
     op.add_argument("--pixel-preconditioner", choices=("gmg", "block"), dest="pixel_preconditioner_type")
     op.add_argument("--pixel-block-size", type=int)

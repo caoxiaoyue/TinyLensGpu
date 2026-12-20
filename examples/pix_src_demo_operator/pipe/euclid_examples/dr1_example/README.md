@@ -6,7 +6,7 @@ Run the smooth lens model from this directory in the `tinylens_gpu` environment:
 python euclid_slam_pipe.py --lens EUCL-DR1-L015334
 ```
 
-The default run uses DR1 multiple-image positions, Dense + Cholesky, and stops after **Refine-Mass**. It does not search for a perturber. Use `--help` to list lens directories and options.
+The default run uses DR1 multiple-image positions, Dense + NNLS, and stops after **Refine-Mass**. It does not search for a perturber. Use `--help` to list lens directories and options.
 
 ## Inputs
 
@@ -79,7 +79,7 @@ python euclid_slam_pipe.py --lens EUCL-DR1-L015334 --stop-after arc-mask
 python euclid_slam_pipe.py --lens EUCL-DR1-L015334 --skip-done
 ```
 
-Defaults are `--nsrc 30`, `--nsub 4` and bilinear interpolation. Init-Mass uses NNLS regardless of backend. For pixelized stages, `--backend dense` supports `cholesky` (default) or `nnls`; `--backend operator` supports `pcg` (default), `pnpg` or `schur_apg`. Operator uses an approximate log determinant by default, so evidence estimates need not agree across backends.
+Defaults are `--nsrc 30`, `--nsub 4` and bilinear interpolation. Init-Mass uses NNLS regardless of backend. For pixelized stages, `--backend dense` supports `nnls` (default) or `cholesky`; `--backend operator` supports `pcg` (default), `pnpg` or `schur_apg`. Operator uses an approximate log determinant by default, so evidence estimates need not agree across backends.
 
 ## Optional matched comparison
 
