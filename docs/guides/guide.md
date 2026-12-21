@@ -179,6 +179,53 @@ from its own directory so its relative data paths resolve correctly.
   Luminosity weighting is disabled by default and uses derivative weighting
   when enabled.
 
+- **Dense pixel-source solves**
+
+  `PixelizedImageProbModel` still defaults to unconstrained `cholesky`.
+  `solver_type="nnls"` now uses differentiable non-negative inversion for
+  both the source and any lens-light intensities. **Refit old dense NNLS
+  runs**: records without the new settings cannot be replayed or reused.
+  To run the former interior-point algorithm, select `solver_type="jaxnnls"`.
+  Cache identity includes the requested backend, pivot threshold and both
+  acceleration switches. Pin the backend rather than using `auto` when
+  comparing devices. Parametric and operator solvers are unaffected.
+
+  ```python
+  from TinyLensGpu.ObservationModel import FastNNLSOptions, PixelizedImageProbModel
+
+  model = PixelizedImageProbModel(
+      **inputs, solver_type="nnls",
+      fast_nnls_options=FastNNLSOptions(backend="auto", logdet_pivot_max=None),
+  )
+  value, gradient = jax.jit(jax.value_and_grad(model))(theta)
+  ```
+
+  `auto` uses the tuned FP32 CUDA solver for up to 8192 total coefficients
+  on one visible NVIDIA GPU (SM 8.0+). Tested on Linux with JAX 0.7.1,
+  CUDA 12 wheels (NVRTC and runtime headers), `g++` supporting C++17 and
+  a linkable `libcuda`. No nvcc or install-time compilation is required.
+  First use compiles both FFI modules in `$XDG_CACHE_HOME/tinylensgpu/nnls`
+  (default `~/.cache/tinylensgpu/nnls`). Allow write and execute access.
+  Set `CUDA_VISIBLE_DEVICES` before starting Python to select one GPU.
+  `auto` uses portable JAX for FP64 (enable JAX x64 first), CPU, oversized
+  systems or unavailable CUDA builds. `backend="cuda"` requires CUDA and
+  raises instead; `backend="jax"` never builds kernels. Numerical failure
+  does not change solvers. Invalid proposals receive the sampling penalty;
+  reject nonfinite gradients. The optional `logdet_pivot_max=256.0` guard
+  recomputes suspect FP32 factors using local double precision.
+
+  Structured grids automatically use direct fixed PSF matrices up to 64 MiB
+  unless the design is already cached, and guarded CUDA log determinants
+  for eligible first-order square priors. Set `compact_psf=False` and/or
+  `structured_prior=False` on the model to disable these optimizations.
+  The evidence keeps the full Gaussian determinants, not a truncated integral.
+  Use the scalar call for profiled first derivatives; `evaluate` and
+  `forward_model` differentiate reconstructed intensities on the free set.
+  At exact ties the structured solve chooses the binding branch. Interpolation
+  cell changes and active-set transitions can give discontinuous gradients.
+  Scattered grids retain strict complementarity checks. No Hessian support.
+  See [the self-contained L-BFGS-B example](../../examples/pix_src_demo/nnls_gradient.py).
+
 - **Operator pixel-source solves**
   - `pcg`: fast unconstrained solve; linear intensities may be negative
   - `pnpg`: matrix-free non-negative solve using fixed-budget diagonal

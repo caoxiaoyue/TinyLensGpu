@@ -2014,16 +2014,14 @@ def test_dense_evaluate_keeps_nonfinite_solve_penalty(monkeypatch, solver) -> No
         solver_type=solver,
         fixed_source_bbox=None,
     )
-    n_total = int(model.sim_obj.n_source_pixels)
+    # Both the scalar profiled path and reconstruction consume this system.
+    assemble = model._normal_system
 
-    def bad_solve(*args, **kwargs):
-        return (
-            jnp.full(n_total, jnp.nan),
-            jnp.identity(n_total),
-            jnp.identity(n_total),
-        )
+    def bad_system(*args, **kwargs):
+        h, b, w = assemble(*args, **kwargs)
+        return h, jnp.full_like(b, jnp.nan), w
 
-    monkeypatch.setattr(model, "_solve_source", bad_solve)
+    monkeypatch.setattr(model, "_normal_system", bad_system)
     theta = jnp.asarray(model.get_values("flat"))
     result = model.evaluate(theta)
     assert float(result.log_evidence) == -1.0e10

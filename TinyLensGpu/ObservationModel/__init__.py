@@ -5,6 +5,7 @@ This module provides probability models for comparing model predictions
 with observed data (images, time delays, etc.).
 """
 
+from TinyLensGpu.utils.fast_nnls import FastNNLSOptions
 from .LensImage.source_fits import read_source_fits, write_source_fits
 from .LensImage import (
     BandImageData,
@@ -37,6 +38,7 @@ __all__ = [
     'replay_source_fit',
     'MultiBandImageProbModel',
     'PixelizedImageProbModel',
+    'FastNNLSOptions',
     'PointSourceProbModel',
     'PositionDiagnostics',
     'SingleStepPotentialCorrection',

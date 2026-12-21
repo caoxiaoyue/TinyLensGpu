@@ -16,7 +16,7 @@ from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig
 from TinyLensGpu.utils.provenance import artifact_fingerprint
 
 
-def make_fit(adaptive, fixed=None, *, mix_config=None, rho=1.2):
+def make_fit(adaptive, fixed=None, *, mix_config=None, rho=1.2, **solver):
     image = np.arange(36, dtype=np.float32).reshape(6, 6) / 36
     mask = np.eye(6, dtype=bool)
     source = PixelizedSourceModel(
@@ -50,8 +50,29 @@ def make_fit(adaptive, fixed=None, *, mix_config=None, rho=1.2):
         arc_mask=mask | mask[::-1],
         nsub=2,
         adapt_image=image**2,
-        **options,
+        **options, **solver,
     )
+
+
+def test_dense_nnls_replay_requires_original_settings():
+    from TinyLensGpu.ObservationModel import FastNNLSOptions
+
+    model = make_fit(
+        False, solver_type="nnls", compact_psf=False, structured_prior=False,
+        fast_nnls_options=FastNNLSOptions("jax", logdet_pivot_max=256.0),
+    )
+    assert isinstance(model, PixelizedImageProbModel)
+    _, info = model.evaluate_with_diagnostics(jnp.array([0.7]))  # Caskade parameter vector
+    record = info.source_record
+    mass = [Shear(0.1, 0.03)]
+    replay, _ = replay_source_fit(record, lens_mass=mass)
+    assert isinstance(replay, PixelizedImageProbModel)
+    assert replay.nnls_settings() == model.nnls_settings()
+    legacy = {k: v for k, v in record.items() if k != "fingerprint"}
+    legacy["solver"] = {k: v for k, v in record["solver"].items() if k not in model.nnls_settings()}
+    legacy["fingerprint"] = artifact_fingerprint(legacy)
+    with pytest.raises(ValueError, match="Refit"):
+        replay_source_fit(legacy, lens_mass=mass)
 
 
 @pytest.mark.parametrize("adaptive", [False, True])

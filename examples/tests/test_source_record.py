@@ -14,7 +14,7 @@ from TinyLensGpu.example_support import (
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig
 
 
-def fit(*, fraction=0.8, reference=1.0, **settings):
+def fit(*, fraction=0.8, reference=1.0, solver=None, **settings):
     image = np.arange(36).reshape(6, 6) / 36
     source = PixelizedSourceModel(
         4,
@@ -36,7 +36,29 @@ def fit(*, fraction=0.8, reference=1.0, **settings):
         0.2,
         PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[source]),
         adapt_image=image**2 * reference,
+        **(solver or {}),
     )
+
+
+def test_dense_nnls_checkpoint_identity():
+    from TinyLensGpu.ObservationModel import FastNNLSOptions
+    from TinyLensGpu.example_support.pixelized_stage_cache import matching_pixelized_checkpoint
+    from TinyLensGpu.utils.provenance import artifact_fingerprint
+
+    def objective(**options):
+        return pixelized_objective_provenance(fit(solver=dict(solver_type="nnls", **options)))
+
+    current = objective()
+    legacy = {k: v for k, v in current.items() if k != "fingerprint"}
+    legacy["solver"] = {"type": "nnls"}
+    legacy["fingerprint"] = artifact_fingerprint(legacy)
+    for different in (
+        legacy, objective(compact_psf=False), objective(structured_prior=False),
+        objective(fast_nnls_options=FastNNLSOptions("jax")),
+        objective(fast_nnls_options=FastNNLSOptions(logdet_pivot_max=256.0)),
+    ):
+        cached = {"extra": {"objective": different}}
+        assert matching_pixelized_checkpoint(cached, current, "s") is None
 
 
 def test_export_and_freeze_physical_maps():

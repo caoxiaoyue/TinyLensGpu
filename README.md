@@ -50,7 +50,13 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-`requirements.txt` includes the `jaxnnls` dependency used by the NNLS linear solver in `TinyLensGpu.utils.linear_solver`.
+For dense `PixelizedImageProbModel`, `solver_type="nnls"` now selects the
+first-order differentiable solver (FP32 CUDA when available, otherwise JAX).
+Use `solver_type="jaxnnls"` for the previous implementation. The default
+remains `cholesky`; parametric NNLS still uses `jaxnnls`.
+See [backend requirements and migration](docs/guides/guide.md), the
+[gradient optimization example](examples/pix_src_demo/nnls_gradient.py)
+and [integration checks](docs/validation/dense-nnls.md).
 
 If you plan to contribute to the codebase or run tests, you can install the development dependencies:
 

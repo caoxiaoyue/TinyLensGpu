@@ -322,6 +322,8 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
             fixed_strengths[name] = float(getattr(strength, "value", strength))
 
     solver = {"type": likelihood.solver_type}
+    if likelihood.solver_type == "nnls":
+        solver.update(likelihood.nnls_settings())
     if hasattr(likelihood, "preconditioner_type"):
         solver["preconditioner_type"] = likelihood.preconditioner_type
     for name in ("pcg_max_iter", "pcg_rtol"):

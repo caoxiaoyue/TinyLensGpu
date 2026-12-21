@@ -127,6 +127,26 @@ def test_stable_active_set_source_and_likelihood_derivatives():
                 )
 
 
+def test_failed_solve_cannot_become_a_zero_reconstruction(monkeypatch):
+    from TinyLensGpu.ObservationModel.LensImage import pixelized_image_model as dense
+
+    solve = dense.solve_nnls
+
+    def failed_solve(*args):
+        x, chol, info = solve(*args)
+        return x, chol, info._replace(converged=jnp.asarray(False))
+
+    # Inject a failed certificate independently of device and roundoff.
+    monkeypatch.setattr(dense, "solve_nnls", failed_solve)
+    model = fit(0, np.ones(9))
+    image, pixels = model.forward_model(return_source=True)
+    assert np.isnan(pixels).all() and np.isnan(image).all()
+    result, diagnostics = model.evaluate_with_diagnostics()
+    assert not result.solver_info.converged
+    assert not diagnostics.valid and not diagnostics.evidence_valid
+    assert float(model()) == -1e10
+
+
 def test_weakly_active_node_invalidates_gradients_only():
     # Force zero dual margin at node 1 while node 0 remains bright.
     design = response(0) / NOISE

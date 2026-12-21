@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import Dict, NamedTuple, Optional, Union
 
 import caskade as ck
@@ -29,6 +29,8 @@ from TinyLensGpu.utils.inversion.regularization import (
 from TinyLensGpu.utils.linear_solver import fnnls_jax
 from .inversion_result import InversionDiagnostics, InversionResult, result_bounds
 from ._inversion_diagnostics import evidence_diagnostics, reconstruction_diagnostics
+from TinyLensGpu.utils.fast_nnls import FastNNLSOptions, solve as solve_nnls
+from TinyLensGpu.ForwardSimulation.LensImage._compact_psf import CompactPSF
 from ._dense_nnls import refine_nnls
 from ._inversion_score import penalize_invalid_evidence
 from ._pixelized_regularization import (
@@ -110,6 +112,13 @@ class PixelizedImageProbModel(ck.Module):
         constrained solution with the same full Gaussian determinants as
         Cholesky. It does not integrate a truncated Gaussian. Unstructured
         joint fits require static unit-amplitude lens-light bases.
+        ``"jaxnnls"`` retains the previous interior-point implementation.
+    fast_nnls_options : FastNNLSOptions, optional
+        Select auto (default), cuda or jax for ``nnls``. The CUDA path
+        requires FP32. Use the scalar model call for profiled gradients.
+    compact_psf, structured_prior : bool, optional
+        Allow automatic fixed PSF and first-order prior acceleration for
+        eligible NNLS fits. Set either to False to disable it.
     lens_light_regularization : float, optional
         Finite positive prior precision for each fitted lens-light intensity
         (default 1e-6), independent of the source regularization strength.
@@ -188,10 +197,22 @@ class PixelizedImageProbModel(ck.Module):
         source_seed_weights: Union[np.ndarray, Array, None] = None,
         image_plane_anchors: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
+        fast_nnls_options: FastNNLSOptions = FastNNLSOptions(),
+        compact_psf: bool = True,
+        structured_prior: bool = True,
     ) -> None:
         super().__init__("pixelized_image_prob_model")
-        if solver_type not in ("nnls", "cholesky"):
-            raise ValueError(f"solver_type must be 'nnls' or 'cholesky', got {solver_type}")
+        self._compact: CompactPSF | None
+        self.fast_nnls_options: FastNNLSOptions
+        if solver_type not in ("nnls", "jaxnnls", "cholesky"):
+            raise ValueError(f"solver_type must be 'nnls', 'jaxnnls' or 'cholesky', got {solver_type}")
+        if not isinstance(fast_nnls_options, FastNNLSOptions):
+            raise TypeError("fast_nnls_options must be FastNNLSOptions")
+        if type(compact_psf) is not bool or type(structured_prior) is not bool:
+            raise TypeError("compact_psf and structured_prior must be bool")
+        object.__setattr__(self, "fast_nnls_options", fast_nnls_options)
+        self._structured_prior = structured_prior
+        self._compact_psf = compact_psf
         self.solver_type = solver_type
         self.eps_reg = validate_lens_light_regularization(
             lens_light_regularization
@@ -257,11 +278,28 @@ class PixelizedImageProbModel(ck.Module):
             resolve_position_likelihood_attrs(position_likelihood)
         object.__setattr__(self, "_cached_source_bbox", None)
         self._store_fixed_grid_cache()
+        compact = None
+        if compact_psf and self._profile_nnls and self._prepared.design is None:
+            compact = CompactPSF.prepare(self.sim_obj)
+        object.__setattr__(self, "_compact", compact)
         initial = None
         if getattr(self.source_model, "unstructured_config", None) is not None:
             if all(param.value is not None for param in self.get_dynamic_params()):
                 initial = self.grid_diagnostics()
         object.__setattr__(self, "initial_grid_diagnostics", initial)
+
+    @property
+    def _profile_nnls(self):
+        # Scattered grids retain their strict complementarity test.
+        return self.solver_type == "nnls" and getattr(self.source_model, "unstructured_config", None) is None
+
+    def nnls_settings(self):
+        """Requested constructor settings shared by stage and replay records."""
+        return dict(
+            fast_nnls_options=asdict(self.fast_nnls_options),
+            compact_psf=self._compact_psf,
+            structured_prior=self._structured_prior,
+        )
 
     @ck.forward
     def grid_diagnostics(self):
@@ -454,6 +492,8 @@ class PixelizedImageProbModel(ck.Module):
 
     def _design_terms(self, source_bbox) -> tuple[Array, Array, Array, tuple | None]:
         """Return the data normal equations and any shared proposal stencil."""
+        if self._compact is not None and self._profile_nnls:
+            return self._compact.design(self, source_bbox)
         cached_grid = self._bbox_matches_cached(source_bbox)
         if self._prepared.design is not None and cached_grid:
             return *self._prepared.design, None
@@ -484,10 +524,35 @@ class PixelizedImageProbModel(ck.Module):
         returning the ``z``-space ``chol`` and ``curvature``.
         """
         n_source = self.sim_obj.n_source_pixels
-        n_total = design_matrix.shape[1]  # Ns + Nl
-
         if gram is None or rhs is None:
             _, gram, rhs = self._normal_terms(design_matrix)
+        curvature, rhs_work, w = self._normal_system(gram, rhs, reg_matrix, lambda_reg, scale)
+        solver_info = None
+        if self.solver_type == "nnls":
+            linear_z, chol, info = solve_nnls(curvature, rhs_work, self.fast_nnls_options)
+            linear_z = jnp.where(info.converged, linear_z, jnp.nan)
+            # Structured InversionResult has no solver_info. A failed solve
+            # propagates nonfinite pixels into the shared evidence guard.
+        else:
+            chol = jnp.linalg.cholesky(curvature)
+            if self.solver_type == "jaxnnls":
+                x_aug = jsl.solve_triangular(chol, rhs_work, lower=True)
+                linear_z, _ = fnnls_jax(chol.T, x_aug)
+            else:
+                linear_z = jsl.cho_solve((chol, True), rhs_work)
+        if self.solver_type != "cholesky" and getattr(self.source_model, "unstructured_config", None) is not None:
+            linear_z, solver_info = refine_nnls(curvature, rhs_work, linear_z)
+            linear_z = penalize_invalid_evidence(linear_z, solver_info.gradient_valid, linear_z)
+        linear_params = linear_z if w is None else w * linear_z
+        if return_z:
+            return linear_params, chol, curvature, linear_z[:n_source], solver_info
+        return linear_params, chol, curvature
+
+    def _normal_system(self, gram, rhs, reg_matrix, lambda_reg, scale):
+        """Assemble the same scaled SPD system for reconstruction and profiling."""
+        n_source = self.sim_obj.n_source_pixels
+        n_total = rhs.size
+        w_tilde = None
         dtype = jnp.result_type(
             gram, reg_matrix, *((scale,) if scale is not None else ()),
         )
@@ -513,35 +578,7 @@ class PixelizedImageProbModel(ck.Module):
             lens_light_block = jnp.eye(n_total - n_source, dtype=curvature.dtype) * self.eps_reg
             curvature = curvature.at[n_source:, n_source:].add(lens_light_block)
 
-        chol = jnp.linalg.cholesky(curvature)
-
-        solver_info = None
-        if self.solver_type == "nnls":
-            Z_aug = chol.T  # L^T
-            x_aug = jsl.solve_triangular(chol, rhs_work, lower=True)
-            linear_z, _ = fnnls_jax(Z_aug, x_aug)
-            if getattr(self.source_model, "unstructured_config", None) is not None:
-                linear_z, solver_info = refine_nnls(curvature, rhs_work, linear_z)
-                # Keep the primal fit at transitions but reject amplitude derivatives too.
-                linear_z = penalize_invalid_evidence(
-                    linear_z, solver_info.gradient_valid, linear_z,
-                )
-        else:
-            linear_z = jsl.cho_solve((chol, True), rhs_work)
-
-        z_pixels = linear_z[:n_source]
-        if w_s is not None:
-            source_pixels = w_s * z_pixels
-            if self.has_lens_light:
-                linear_params = jnp.concatenate([source_pixels, linear_z[n_source:]])
-            else:
-                linear_params = source_pixels
-        else:
-            linear_params = linear_z
-
-        if return_z:
-            return linear_params, chol, curvature, z_pixels, solver_info
-        return linear_params, chol, curvature
+        return curvature, rhs_work, w_tilde
 
     def _image_from_active(self, values: Array) -> Array:
         """Scatter active pixels into the masked observation image."""
@@ -578,50 +615,23 @@ class PixelizedImageProbModel(ck.Module):
         source_pixels = linear_params[:n_source]
         lens_amplitudes = linear_params[n_source:] if self.has_lens_light else None
         model_1d = design_matrix @ linear_params
-        _, scale_valid = safe_inv_scale(scale)
         log_evidence = evidence_valid = None
         if compute_evidence or return_details:
-            logdet_h = self._evidence_logdet(source_bbox, scaled_precision)
             resid = self.data_1d - model_1d
             e_d = 0.5 * jnp.sum((resid / self.noise_1d) ** 2)
             e_s = 0.5 * jnp.dot(z_pixels, scaled_precision.astype(z_pixels.dtype) @ z_pixels)
             logdet_a = 2.0 * jnp.sum(jnp.log(jnp.diag(chol)))
-            prior_logdet = logdet_h + n_source * log_lambda_reg
             lens_energy = 0.0
             if lens_amplitudes is not None:
-                prior_logdet += self.n_lens_light * jnp.log(self.eps_reg)
                 lens_energy = self.eps_reg * jnp.sum(lens_amplitudes ** 2)
             penalty_energy = lambda_reg * e_s + 0.5 * lens_energy
-            log_evidence = (
-                -e_d - penalty_energy - 0.5 * logdet_a + 0.5 * prior_logdet
-                - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
-                - 0.5 * self.logdet_C
-            )
-            # The envelope guards its arithmetic by mapping invalid rho to
-            # zero. Reject those proposals even if the solve remained finite.
-            rho_param = self.source_model.adaptive_reg_rho
-            rho = jnp.asarray(getattr(rho_param, "value", rho_param))
-            primary_valid = (
-                jnp.all(jnp.isfinite(linear_params))
-                & jnp.all(jnp.isfinite(model_1d))
-                & source_grid_valid(source_bbox)
-                & scale_valid
-                & jnp.isfinite(rho)
-                & (rho >= 0)
-            )
+            fit_valid = jnp.all(jnp.isfinite(linear_params)) & jnp.all(jnp.isfinite(model_1d))
             if solver_info is not None:
-                primary_valid &= solver_info.converged
-            evidence_valid = primary_valid & jnp.isfinite(log_evidence)
-            penalty = jnp.full_like(log_evidence, -1.0e10)
-            if include_position and self._has_pos_penalty:
-                position_penalty = self._position_likelihood_penalty_jax()
-                log_evidence = log_evidence + position_penalty
-                evidence_valid = evidence_valid & jnp.isfinite(log_evidence)
-                primary_penalty = penalty + position_penalty
-                penalty = jnp.where(
-                    ~primary_valid & jnp.isfinite(primary_penalty), primary_penalty, penalty,
-                )
-            log_evidence = penalize_invalid_evidence(log_evidence, evidence_valid, penalty)
+                fit_valid &= solver_info.converged
+            log_evidence, evidence_valid, prior_logdet = self._finish_evidence(
+                -e_d - penalty_energy - 0.5 * logdet_a, fit_valid, source_bbox,
+                scale, scaled_precision, log_lambda_reg, include_position,
+            )
             if solver_info is not None:
                 # Keep the score at active-set transitions but reject its tangent.
                 log_evidence = penalize_invalid_evidence(
@@ -637,6 +647,30 @@ class PixelizedImageProbModel(ck.Module):
                 lens_energy, DenseEvidenceTerms(evidence_valid, 2 * lambda_reg * e_s, prior_logdet, logdet_a),
             )
         return result
+
+    def _finish_evidence(self, fit, fit_valid, bbox, scale, reg, log_lam, include_position):
+        """Shared prior normalization and invalid-proposal semantics."""
+        prior = self._evidence_logdet(bbox, reg) + self.sim_obj.n_source_pixels * log_lam
+        if self.has_lens_light:
+            prior += self.n_lens_light * jnp.log(self.eps_reg)
+        score = (
+            fit + 0.5 * prior - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
+            - 0.5 * self.logdet_C
+        )
+        rho_param = self.source_model.adaptive_reg_rho
+        rho = jnp.asarray(getattr(rho_param, "value", rho_param))
+        primary = (
+            fit_valid & source_grid_valid(bbox) & safe_inv_scale(scale)[1]
+            & jnp.isfinite(rho) & (rho >= 0)
+        )
+        valid = primary & jnp.isfinite(score)
+        penalty = jnp.full_like(score, -1.0e10)
+        if include_position and self._has_pos_penalty:
+            pos = self._position_likelihood_penalty_jax()
+            score += pos
+            valid &= jnp.isfinite(score)
+            penalty = jnp.where(~primary & jnp.isfinite(penalty + pos), penalty + pos, penalty)
+        return penalize_invalid_evidence(score, valid, penalty), valid, prior
 
     def _log_evidence(self) -> Array:
         """Return dense evidence before the optional position penalty."""
@@ -676,6 +710,15 @@ class PixelizedImageProbModel(ck.Module):
         cached = self._matched_regularization(source_bbox)
         if cached is not None:
             return cached[1]
+        if (
+            self._profile_nnls and self._structured_prior
+            and self.reg_type == "first-order"
+        ):
+            from ._structured_prior import first_order_prior32
+
+            return self.fast_nnls_options.dispatch(
+                first_order_prior32, reg_matrix, size=reg_matrix.shape[0] + self.n_lens_light,
+            )
         sign, logdet = jnp.linalg.slogdet(reg_matrix)
         return jnp.where(sign > 0.0, logdet, -jnp.inf)
 
@@ -770,7 +813,7 @@ class PixelizedImageProbModel(ck.Module):
                 if result.solver_info is not None else None
             ),
             evidence_approximation=(
-                "unconstrained_curvature" if self.solver_type == "nnls" else None
+                "unconstrained_curvature" if self.solver_type != "cholesky" else None
             ),
             lens_light_regularization_energy=float(lens_energy),
             scaled_prior_logdet=float(prior_logdet),
@@ -865,9 +908,24 @@ class PixelizedImageProbModel(ck.Module):
         return self._image_from_active(source_1d), self._image_from_active(lens_1d), bbox
 
     @ck.forward
+    @jax.default_matmul_precision("highest")
     def __call__(self):
-        """Return a finite scalar log evidence."""
-        return self.evaluate().log_evidence
+        """Return scalar evidence, profiling out structured NNLS amplitudes."""
+        if not self._profile_nnls:
+            return self.evaluate().log_evidence
+        from TinyLensGpu.utils.fast_nnls.profile_ad import fit_score
+
+        log_lam = jnp.asarray(self.source_model.log_lambda_reg.value)
+        lam = jnp.exp(log_lam)
+        bbox = self._inversion_source_bbox()
+        design, gram, rhs, stencil = self._design_terms(bbox)
+        reg, scale = self._base_regularization_terms(bbox, source_stencil=stencil)
+        h, b, w = self._normal_system(gram, rhs, reg, lam, scale)
+        fit, valid = self.fast_nnls_options.dispatch(
+            fit_score, h, b, design, self.data_1d, self.noise_1d, w, reg, lam,
+            self.eps_reg, size=b.size,
+        )
+        return self._finish_evidence(fit, valid, bbox, scale, reg, log_lam, True)[0]
 
     def _position_likelihood_penalty_jax(self) -> Array:
         """Compute position-likelihood penalty via shared utility (see ``_position_likelihood``)."""

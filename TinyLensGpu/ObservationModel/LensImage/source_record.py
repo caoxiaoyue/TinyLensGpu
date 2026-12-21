@@ -130,6 +130,8 @@ def source_fit_record(model, result):
         ),
         evidence_logdet="exact",
     )
+    if not operator and model.solver_type == "nnls":
+        solver.update(model.nnls_settings())
     if operator and model._unstructured:
         if model.solver_type == "pnpg":
             solver.update({name: getattr(model, name) for name in _PNPG_FIELDS})
@@ -217,6 +219,11 @@ def validate_source_record(record):
     contents = {k: v for k, v in record.items() if k != "fingerprint"}
     if record.get("fingerprint") != artifact_fingerprint(contents):
         raise ValueError("Incomplete or inconsistent source record.")
+    solver = record.get("solver", {})
+    if solver.get("solver_type") == "nnls" and not {
+        "fast_nnls_options", "compact_psf", "structured_prior"
+    }.issubset(solver):
+        raise ValueError("Missing dense NNLS settings. Refit the source.")
     observation = _replay_observation(record)
     if record["version"] == 3:
         if record.get("adaptive_reg_normalization_region") != "arc_mask":
@@ -325,6 +332,10 @@ def replay_source_fit(record, *, lens_mass, lens_light=()):
     solver = dict(record["solver"])
     if solver["evidence_logdet"] == "exact":
         solver.pop("evidence_logdet")
+        if solver["solver_type"] == "nnls":
+            from TinyLensGpu.utils.fast_nnls import FastNNLSOptions
+
+            solver["fast_nnls_options"] = FastNNLSOptions(**solver["fast_nnls_options"])
         backend = PixelizedImageProbModel
     else:
         backend = PixelizedImageProbModelOperator

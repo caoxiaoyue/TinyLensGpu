@@ -69,6 +69,7 @@ setup(
         "Source Code": "https://github.com/caoxiaoyue/TinyLensGpu",
     },
     packages=find_packages(),
+    package_data={"TinyLensGpu.utils.fast_nnls": ["cuda/*.cu", "cuda/*.cc"]},
     install_requires=install_requires,
     extras_require=extras_require,
     python_requires=">=3.10",

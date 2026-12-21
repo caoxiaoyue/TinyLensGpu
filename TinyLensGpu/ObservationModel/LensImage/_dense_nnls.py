@@ -41,4 +41,7 @@ def refine_nnls(curvature, rhs, estimate):
     )
     solution = jnp.where((primal < 0) & (primal >= -tolerance), 0, solution)
     stable = jnp.all(jnp.where(free, primal, dual) > jnp.sqrt(eps) * scale)
+    # A nonfinite estimate can select an empty free set and yield false zeros.
+    # Weak complementarity alone invalidates derivatives, not the primal fit.
+    solution = jnp.where(converged, solution, jnp.nan)
     return solution, DenseNNLSInfo(converged, converged & stable)
