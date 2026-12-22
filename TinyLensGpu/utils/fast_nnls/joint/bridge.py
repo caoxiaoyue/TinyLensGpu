@@ -82,7 +82,7 @@ def tiny(R, H, b, warm=None):
     return x, t[0], t[1], it
 
 
-def inverse(A, depth=3, method=2):
+def inverse(A, depth=3, method=5):
     """Sweep with paired panels (5), deferred roots (4), immediate (2) or signed (3).
 
     Method 5 fuses positive panels at depth two. Tails and other depths

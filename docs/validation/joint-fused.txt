@@ -1,0 +1,70 @@
+case 0 zeros 122
+wide steps 5 kkt 3.97464165714386e-08 energy 1.4376293258148483e-08
+adaptive steps 4 kkt 3.13219856218705e-08 energy 7.1623082381121115e-09
+previous steps 4 kkt 3.13219856218705e-08 energy 7.1623082381121115e-09
+median ms {'wide': 2.2114, 'adaptive': 1.2646, 'previous': 1.4004}
+case 1 zeros 115
+wide steps 3 kkt 4.430368247973609e-08 energy 1.7979073471594843e-08
+adaptive steps 2 kkt 4.2905554944020844e-08 energy 1.7493782858053343e-08
+previous steps 2 kkt 4.2905554944020844e-08 energy 1.7493782858053343e-08
+median ms {'wide': 1.5506, 'adaptive': 0.9198, 'previous': 0.9945}
+case 2 zeros 187
+wide steps 6 kkt 1.1792190416625543e-07 energy 2.488642439271629e-07
+adaptive steps 3 kkt 5.909934692542452e-08 energy 2.295381788402476e-07
+previous steps 3 kkt 5.909934692542452e-08 energy 2.295381788402476e-07
+median ms {'wide': 2.5176, 'adaptive': 1.2495, 'previous': 1.3969}
+case 3 zeros 264
+wide steps 6 kkt 5.007400785867086e-07 energy 1.1247379007462503e-06
+adaptive steps 3 kkt 5.00270938047914e-08 energy 5.432396247626086e-07
+previous steps 3 kkt 5.00270938047914e-08 energy 5.432396247626086e-07
+median ms {'wide': 2.534, 'adaptive': 1.2656, 'previous': 1.4092}
+case 4 zeros 465
+wide steps 6 kkt 9.179738868370723e-07 energy 1.9031747661046945e-06
+adaptive steps 3 kkt 3.806212039182413e-08 energy 1.2632940933616175e-07
+previous steps 3 kkt 3.806212039182413e-08 energy 1.2632940933616175e-07
+median ms {'wide': 2.4773, 'adaptive': 1.2285, 'previous': 1.3742}
+case 5 zeros 107
+wide steps 3 kkt 7.856467944591834e-08 energy 5.051107340644286e-08
+adaptive steps 2 kkt 7.823977703221281e-08 energy 5.053641848575001e-08
+previous steps 2 kkt 7.823977703221281e-08 energy 5.053641848575001e-08
+median ms {'wide': 1.529, 'adaptive': 0.9032, 'previous': 0.9754}
+case 6 zeros 107
+wide steps 3 kkt 8.126101571497236e-08 energy 3.9586286144493034e-08
+adaptive steps 2 kkt 6.723256710321632e-08 energy 3.800688136562337e-08
+previous steps 2 kkt 6.723256710321632e-08 energy 3.800688136562337e-08
+median ms {'wide': 1.5277, 'adaptive': 0.8844, 'previous': 0.9582}
+case 7 zeros 264
+wide steps 6 kkt 4.982167779220559e-07 energy 9.583254808987457e-07
+adaptive steps 3 kkt 6.045894116445187e-08 energy 5.619873461921568e-07
+previous steps 3 kkt 6.045894116445187e-08 energy 5.619873461921568e-07
+median ms {'wide': 2.532, 'adaptive': 1.2649, 'previous': 1.4059}
+case 8 zeros 107
+wide steps 3 kkt 3.055677392155726e-08 energy 2.682300518207065e-08
+adaptive steps 2 kkt 3.271567051847788e-08 energy 2.6865211109456427e-08
+previous steps 2 kkt 3.271567051847788e-08 energy 2.6865211109456427e-08
+median ms {'wide': 1.5234, 'adaptive': 0.893, 'previous': 0.9564}
+case 9 zeros 110
+wide steps 3 kkt 4.883668362087514e-08 energy 6.315500168471727e-08
+adaptive steps 3 kkt 4.292428527762756e-08 energy 6.355188133732811e-08
+previous steps 3 kkt 4.292428527762756e-08 energy 6.355188133732811e-08
+median ms {'wide': 1.5307, 'adaptive': 1.0235, 'previous': 1.101}
+case 10 zeros 267
+wide steps 6 kkt 3.56730274071132e-07 energy 1.0478116666752194e-06
+adaptive steps 3 kkt 5.404303989674015e-08 energy 6.198192273402257e-07
+previous steps 3 kkt 5.404303989674015e-08 energy 6.198192273402257e-07
+median ms {'wide': 2.5129, 'adaptive': 1.232, 'previous': 1.3697}
+case 11 zeros 125
+wide steps 3 kkt 4.6536494885473135e-08 energy 1.5352257329484487e-08
+adaptive steps 2 kkt 4.660526436133459e-08 energy 1.4179985756455491e-08
+previous steps 2 kkt 4.660526436133459e-08 energy 1.4179985756455491e-08
+median ms {'wide': 1.4555, 'adaptive': 0.8419, 'previous': 0.8994}
+case 12 zeros 122
+wide steps 3 kkt 4.1855636634133086e-08 energy 1.8934962724673143e-08
+adaptive steps 2 kkt 4.303024296420129e-08 energy 1.9400782381523964e-08
+previous steps 2 kkt 4.303024296420129e-08 energy 1.9400782381523964e-08
+median ms {'wide': 1.4613, 'adaptive': 0.833, 'previous': 0.9026}
+case 13 zeros 277
+wide steps 6 kkt 2.965544415829967e-07 energy 8.59352262771684e-07
+adaptive steps 3 kkt 6.65638934360978e-08 energy 4.947420964439845e-07
+previous steps 3 kkt 6.65638934360978e-08 energy 4.947420964439845e-07
+median ms {'wide': 2.4326, 'adaptive': 1.2022, 'previous': 1.338}

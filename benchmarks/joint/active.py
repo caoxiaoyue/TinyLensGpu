@@ -3,26 +3,44 @@ from time import perf_counter
 import numpy as np
 from epl_mock import build, jax
 from nine import ref
-from TinyLensGpu.utils.fast_nnls.joint import solve
+from TinyLensGpu.utils.fast_nnls.joint import solve, bridge, adaptive
+from TinyLensGpu.utils.fast_nnls import gpu
+from unittest.mock import patch
+from functools import partial
 
 
 def main():
     model = build()
     data, noise = model.data_1d, model.noise_1d
     render = jax.jit(lambda t: model.matrices(t))
-    engines = dict(wide=jax.jit(lambda s: solve.solve(s, cap=len(s.f))),
+    engines: dict = dict(wide=jax.jit(lambda s: solve.solve(s, cap=len(s.f))),
                    adaptive=jax.jit(solve.solve))
     rng = np.random.default_rng(703)
-    for strength, offset in [(100, 0), (1, 0), (.01, 0), (.001, 0), (.001, .3)]:
-        design, reg, lam, _ = render(model.point(log_lambda_reg=np.log(strength), center_x=offset))
+    points = [model.point(log_lambda_reg=np.log(s), center_x=o)
+              for s, o in [(100, 0), (1, 0), (.01, 0), (.001, 0), (.001, .3)]]
+    for index, point in enumerate([*points, *model.nine()]):
+        design, reg, lam, _ = render(point)
         system = solve.assemble(design, reg, lam, data, noise)
         h, b, a, _ = ref.normal(*map(np.asarray, (design, reg, lam, data, noise)))
         x = ref.chol_nnls(h, b)
         ld = ref.augmented_light_logdet(h, a, len(reg))
-        print('lambda', strength, 'zeros', np.sum(x[:len(reg)] == 0))
+        print('case', index, 'zeros', np.sum(x[:len(reg)] == 0))
+        if not index:
+            inverse = bridge.inverse
+            def immediate(matrix, depth=3, method=2):
+                return inverse(matrix, depth, method)
+            with patch.object(bridge, 'inverse', immediate), patch.object(
+                adaptive, '_predict', partial(gpu.evolve, predictor=True)
+            ):
+                engines['previous'] = jax.jit(lambda s: solve.solve(s)).lower(system).compile()
+            jax.clear_caches()
+        baseline = jax.device_get(engines['previous'](system))
         for key, fn in engines.items():
             result = jax.device_get(fn(system))
             assert result.success and np.min(result.x) >= 0
+            if key == 'adaptive':
+                np.testing.assert_array_equal(result.x, baseline.x)
+                assert result.halfdet == baseline.halfdet
             err = ref.errors(h, b, a, result.x, x, len(reg))
             err['halfdet'] = abs(ld-result.halfdet)
             err['score'] = abs(ld-result.halfdet-err['gap'])

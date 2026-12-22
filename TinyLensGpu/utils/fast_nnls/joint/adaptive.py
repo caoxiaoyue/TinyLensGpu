@@ -1,6 +1,6 @@
 """Predict source bounds, then solve exact zero or free principal systems."""
 from functools import lru_cache
-from functools import partial
+from .resident import guess as _predict
 import jax
 from jax import lax
 import jax.numpy as jnp
@@ -8,7 +8,6 @@ from .. import gpu
 from . import bridge
 from .core import step, sym, tiny, update
 
-_predict = partial(gpu.evolve, predictor=True)
 
 def complementary(state, sys, red, cap):
     # If more than half the source binds, use the free columns of A.
