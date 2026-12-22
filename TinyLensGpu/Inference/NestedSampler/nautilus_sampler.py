@@ -32,7 +32,8 @@ class NautilusSampler(AbstractInference):
         self._ensure_prior_transform()
         if vectorized:
             # Create vectorized likelihood using JAX vmap
-            likelihood_vec = jax.jit(jax.vmap(self.loglike_jax))
+            likelihood_vec = (self.likelihood if hasattr(self.prob_model, 'sampling_terms')
+                              else jax.jit(jax.vmap(self.loglike_jax)))
             sampler = Sampler(self.prior, likelihood_vec, n_dim=self.ndim, n_live=nlive, 
                             n_batch=n_batch or nlive, vectorized=True, **kwargs)
         else:

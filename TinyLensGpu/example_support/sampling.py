@@ -26,6 +26,7 @@ class SamplingConfig:
     batch_sort_param: str | None = None
     # Optional absolute evidence lower bound for source-only second-order SLQ.
     evidence_floor: float | None = None
+    dtype: np.dtype | None = None
 
 
 def _sort_sampler_batches(loglike, column, chunk_size):
@@ -45,7 +46,7 @@ def _sort_sampler_batches(loglike, column, chunk_size):
 
 def run_sampling(
     likelihood, config: SamplingConfig, *, tag: str,
-    sampler_factory=None, before_sample=None, after_sample=None,
+    sampler_factory=None, before_sample=None, after_sample=None, sampling_callback=None,
 ) -> StagePosterior:
     """Run nested sampling on ``likelihood`` and return a StagePosterior."""
     from TinyLensGpu.Inference import StagePosterior
@@ -66,6 +67,8 @@ def run_sampling(
         vectorized=config.vectorized,
         vectorized_chunk_size=config.vectorized_chunk_size,
         evidence_floor=config.evidence_floor,
+        **({'dtype': config.dtype} if config.dtype is not None else {}),
+        **({'sampling_callback': sampling_callback} if sampling_callback is not None else {}),
     )
     if config.batch_sort_param is not None:
         name = config.batch_sort_param

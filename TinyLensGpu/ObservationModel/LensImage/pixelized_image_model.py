@@ -1023,6 +1023,18 @@ class PixelizedImageProbModel(ck.Module):
         )
         return self._finish_evidence(fit, valid, bbox, scale, reg, log_lam, True)[0]
 
+    @ck.forward
+    @jax.default_matmul_precision('highest')
+    def sampling_terms(self):
+        """Return split imaging score and position separately for CPU samplers."""
+        if not self._joint_requested:
+            return self()
+        from TinyLensGpu.Inference.build_likelihood import SamplingWords
+        result = self._joint_evaluation(False, False)
+        info = result.solver_info
+        pos = self._position_likelihood_penalty_jax() if self._has_pos_penalty else jnp.zeros_like(result.log_evidence)
+        return SamplingWords(result.log_evidence, info.correction, pos, info.converged, info.retry)
+
     def _position_likelihood_penalty_jax(self) -> Array:
         """Compute position-likelihood penalty via shared utility (see ``_position_likelihood``)."""
         return compute_position_penalty_jax(

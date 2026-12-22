@@ -6,10 +6,30 @@ for efficient batch processing.
 # pyright: reportMissingImports=false
 
 from numbers import Integral
-from typing import Callable, Optional
+from typing import Callable, Optional, NamedTuple
+import numpy as np
 import jax
 import jax.numpy as jnp
 from jax import jit
+
+
+class SamplingWords(NamedTuple):
+    imaging: jax.Array
+    correction: jax.Array
+    position: jax.Array
+    converged: jax.Array
+    retry: jax.Array
+
+    def combine(self, callback=None):
+        if isinstance(self.imaging, jax.core.Tracer):
+            score = self.imaging + self.position
+            return jnp.where(self.converged & jnp.isfinite(score), score, -jnp.inf)
+        words = jax.device_get(self)
+        if callback is not None:
+            callback(words)
+        score = (np.asarray(words.imaging, np.float64) + np.asarray(words.correction, np.float64)
+                 + np.asarray(words.position, np.float64))
+        return np.where(words.converged & np.isfinite(score), score, -np.inf)
 
 
 DEFAULT_OVERLAP_CHUNK_SIZE = 8
@@ -74,6 +94,7 @@ def make_likelihood(
     dtype: Optional[jnp.dtype] = None,
     vectorized_chunk_size: Optional[int] = None,
     evidence_floor: float | None = None,
+    sampling_callback: Optional[Callable] = None,
 ) -> Callable:
     """
     Create Nautilus-compatible log-likelihood function with JAX vmap.
@@ -149,6 +170,8 @@ def make_likelihood(
             )
         validator(evidence_floor)
 
+    sampling_terms = getattr(likelihood_obj, 'sampling_terms', likelihood_obj)
+
     @jit
     def loglike_fn(theta):
         """
@@ -165,7 +188,7 @@ def make_likelihood(
             Log-likelihood returned by ``likelihood_obj``.
         """
         if evidence_floor is None:
-            return likelihood_obj(theta)
+            return sampling_terms(theta)
         return likelihood_obj(theta, evidence_floor=evidence_floor)
     
     if vectorized_chunk_size is not None:
@@ -218,10 +241,13 @@ def make_likelihood(
 
         # Batch evaluation using vmap if requested and input is 2D
         if vectorized and theta.ndim > 1 and batch_loglike is not None:
-            return batch_loglike(theta)
+            result = batch_loglike(theta)
+            return result.combine(sampling_callback) if isinstance(result, SamplingWords) else result
         
         # Single evaluation (fallback for 1D or non-vectorized)
         res = loglike_fn(theta)
+        if isinstance(res, SamplingWords):
+            res = res.combine(sampling_callback)
         return res if isinstance(res, jax.core.Tracer) else float(res)
     
     return loglike

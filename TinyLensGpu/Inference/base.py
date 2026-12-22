@@ -97,6 +97,12 @@ class AbstractInference(ABC):
         For JAX vectorization, use `loglike_jax`.
         """
         theta = np.asarray(theta)
+        if hasattr(self.prob_model, 'sampling_terms') and type(self).loglike_jax is AbstractInference.loglike_jax:
+            from .build_likelihood import make_likelihood
+            if getattr(self, '_host_model', None) is not self.prob_model:
+                self._host_loglike = make_likelihood(self.prob_model, dtype=jnp.float32, vectorized=True)
+                self._host_model = self.prob_model
+            return self._host_loglike(theta)
         if theta.ndim > 1:
             theta_jax = jnp.asarray(theta, dtype=jnp.float32)
             out = jax.vmap(self.loglike_jax)(theta_jax)
