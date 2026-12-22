@@ -1,0 +1,24 @@
+calls 8832 routes [1283    0  675 6874] solver/other failures [0 0]
+Maximum posterior replay discrepancy: 5.6986891650012694e-05
+  Sampling done in 116.6 s
+[7] Saving results ...
+[8] Generating MAP visualization ...
+  Saved output/fit_map_visualization.png
+
+============================================================
+Done.
+============================================================
+seed 40719 routes [1283    0  675 6874] failures [0 0]
+samples 8827 ESS 1298.0765392699568 logZ 2402.04666372041 residual RMS 1.0937728
+plot (2684, 1324)
+parameter,median,lower,upper
+theta_E,1.002400,1.001803,1.002982
+e1,0.099758,0.098620,0.100957
+e2,0.003380,0.002279,0.004435
+center_x,0.002091,-0.000052,0.004213
+center_y,0.000852,-0.000686,0.002245
+log_lambda_reg,-0.401458,-0.514637,-0.293724
+e1_lens,0.088832,0.087293,0.090362
+e2_lens,-0.006299,-0.007655,-0.004880
+center_x_lens,0.000075,-0.000220,0.000390
+center_y_lens,0.000296,0.000020,0.000648

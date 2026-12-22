@@ -22,8 +22,8 @@ os.chdir(Path(__file__).parent)
 import numpy as np
 import jax
 
-# Resolve the closely related MGE basis columns in the dense factorization.
-jax.config.update("jax_enable_x64", True)
+# Keep sampled parameters in FP32; the CUDA joint solver widens locally.
+jax.config.update("jax_enable_x64", False)
 
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
@@ -31,6 +31,7 @@ from astropy.io import fits
 from nautilus import Sampler
 
 from TinyLensGpu.Inference import ParamU
+from TinyLensGpu.Inference.build_likelihood import make_likelihood
 from TinyLensGpu.PhysicalModel import PhysicalModel, SIE, GaussianEllipse
 from TinyLensGpu.PhysicalModel.LensImage.Pixelized.Light import PixelizedSourceModel
 from TinyLensGpu.ObservationModel.LensImage import PixelizedImageProbModel
@@ -202,9 +203,9 @@ position_likelihood = {
 # ------------------------------------------------------------------ #
 print("[3] Building probability model ...")
 prob_model = PixelizedImageProbModel(
-    image_data=image_data,
-    noise_map=noise_map,
-    psf_kernel=psf_kernel,
+    image_data=np.asarray(image_data, np.float32),
+    noise_map=np.asarray(noise_map, np.float32),
+    psf_kernel=np.asarray(psf_kernel, np.float32),
     dpix=DPIX,
     phys_model=phys_model,
     mask=mask,
@@ -219,11 +220,45 @@ prob_model = PixelizedImageProbModel(
 # ------------------------------------------------------------------ #
 print("[4] Building prior and likelihood ...")
 t0 = time.time()
+seed = 40719
+routes = np.zeros(4, dtype=int)
+failures = np.zeros(2, dtype=int)
+
+
+def record(words):
+    routes[:] += np.bincount(np.ravel(words.retry), minlength=4)
+    failures[0] += np.count_nonzero(~words.converged)
+    failures[1] += np.count_nonzero(words.converged & ~np.isfinite(words.combine()))
+
+
+def save_scores(sampler, stage):
+    _, _, scores = sampler.posterior()
+    Path('output').mkdir(exist_ok=True)
+    np.savez('output/fit_scores.npz', samples=stage.samples, scores=scores,
+             weights=stage.weights, names=stage.param_names, log_z=stage.log_z,
+             routes=routes, failures=failures, seed=seed)
+    print('calls', sampler.n_like, 'routes', routes, 'solver/other failures', failures)
+    if routes.sum():
+        assert routes.sum() == sampler.n_like
+        replay = make_likelihood(prob_model, vectorized=True, vectorized_chunk_size=8,
+                                 dtype=jnp.float32)
+        with np.load('output/fit_scores.npz') as saved:
+            ids = np.argsort(stage.weights)[-8:]
+            diff = np.abs(replay(saved['samples'][ids]) - saved['scores'][ids])
+            print('Maximum posterior replay discrepancy:', diff.max())
+            assert np.max(diff) < 0.004
+    else:
+        print('Standard backend: no block-Schur diagnostics')
+
+
 stage = run_sampling(
     prob_model,
-    SamplingConfig(n_live=200, n_eff=800, vectorized=False, n_batch=None,
+    SamplingConfig(n_live=int(os.getenv('TINYLENS_NLIVE', '200')),
+                   n_eff=int(os.getenv('TINYLENS_NEFF', '800')),
+                   vectorized=True, n_batch=64, vectorized_chunk_size=8,
+                   sampler_kwargs={'seed': seed}, dtype=np.dtype('float32'),
                    stabilize_weights=True),
-    tag="fit", sampler_factory=Sampler,
+    tag="fit", sampler_factory=Sampler, sampling_callback=record, after_sample=save_scores,
 )
 print(f"  Sampling done in {time.time() - t0:.1f} s")
 samples, weights = stage.samples, stage.weights
@@ -263,12 +298,15 @@ print("[8] Generating MAP visualization ...")
 
 import caskade as ck
 
-best_params = jnp.array(q50_list)
+best_params = jnp.asarray(q50_list, dtype=jnp.float32)
 result, diagnostics = prob_model.evaluate_with_diagnostics(
     best_params, include_components=True,
 )
 require_valid_reconstruction(result, diagnostics, context="plotting reconstruction")
 save_source_record("output/source_record.pkl", diagnostics)
+np.savez('output/fit_components.npz', source=diagnostics.source_image,
+         foreground=diagnostics.lens_light_image, total=result.model_image,
+         residual=diagnostics.normalized_residuals, amplitudes=result.lens_amplitudes)
 
 # Build 2D images
 npix = image_data.shape[0]
