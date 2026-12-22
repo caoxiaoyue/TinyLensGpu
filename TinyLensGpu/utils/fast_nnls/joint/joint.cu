@@ -399,7 +399,7 @@ __device__ __forceinline__ double warp_sum64(double v) {
 }
 extern "C" __global__ void scoreTerms(const float *design, const float *reg, const float *data,
                                       const float *noise, const float *x, double *terms, int n, int m,
-                                      int p, const float *lo) {
+                                      int p, const float *lo, const float *hi) {
     const int b = blockIdx.y, lane = threadIdx.x % 32, i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const int q = n + m;
     x += b * q;
@@ -410,8 +410,8 @@ extern "C" __global__ void scoreTerms(const float *design, const float *reg, con
             terms[b * (p + q) + i] = double(x[i - p]) * double(x[i - p]);
         return;
     }
-    const int cols = i < p ? q : n;
-    const float *a = i < p ? design + (b * p + i) * q : reg + (b * n + i - p) * n;
+    const int cols = n;
+    const float *a = i < p ? design + (b * p + i) * n : reg + (b * n + i - p) * n;
     double v0 = 0., v1 = 0., v2 = 0., v3 = 0.;
     for (int j = lane; j < cols; j += 128) {
         v0 = fma(double(a[j]), double(x[j]), v0);
@@ -421,6 +421,18 @@ extern "C" __global__ void scoreTerms(const float *design, const float *reg, con
             v2 = fma(double(a[j + 64]), double(x[j + 64]), v2);
         if (j + 96 < cols)
             v3 = fma(double(a[j + 96]), double(x[j + 96]), v3);
+    }
+    // Keep the concatenated design's lane and accumulator order without copying it.
+    if (i < p) {
+        for (int j = (lane - n) & 31; j < m; j += 32) {
+            double h = hi[(b * p + i) * m + j], z = x[n + j];
+            switch (((n + j) >> 5) & 3) {
+                case 0: v0 = fma(h, z, v0); break;
+                case 1: v1 = fma(h, z, v1); break;
+                case 2: v2 = fma(h, z, v2); break;
+                case 3: v3 = fma(h, z, v3); break;
+            }
+        }
     }
     if (i < p && lo) {
         for (int j = lane; j < m; j += 32)

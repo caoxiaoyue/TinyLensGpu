@@ -152,7 +152,7 @@ def score(a, reg, data, noise, x, scalars, low=None):
     )
     lo = jnp.zeros(1, jnp.float32) if low is None else low
     return jax.ffi.ffi_call("mj_Score", shapes, vmap_method="broadcast_all")(
-        a, reg, data, noise, x, scalars, lo
+        a[:, :len(reg)], reg, data, noise, x, scalars, lo, a[:, len(reg):]
     )[0]
 
 

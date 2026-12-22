@@ -235,7 +235,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     Packed, pack, BIND.Arg<F>().Arg<I>().Arg<F>().Arg<F>().Ret<F>().Ret<F>().Ret<I>().Attr<int32_t>("size"),
     CB);
 
-static ffi::Error score(CUstream stream, F design, F reg, F data, F noise, F x, F params, F low, Fo out,
+static ffi::Error score(CUstream stream, F design, F reg, F data, F noise, F x, F params, F low, F light, Fo out,
                         Fo work) {
     CHECK(data.dimensions().size() >= 1 && x.dimensions().size() >= 1 && reg.dimensions().size() >= 2);
     int p = data.dimensions().back(), q = x.dimensions().back(), n = reg.dimensions().back();
@@ -244,7 +244,8 @@ static ffi::Error score(CUstream stream, F design, F reg, F data, F noise, F x, 
     CHECK(data.element_count() <= 2147483647 && reg.element_count() <= 2147483647 &&
           design.element_count() <= 2147483647 && noise.element_count() == data.element_count());
     int batch = data.element_count() / p;
-    CHECK(batch <= 65535 && design.element_count() == data.element_count() * q &&
+    CHECK(batch <= 65535 && design.element_count() == data.element_count() * n &&
+          light.element_count() == data.element_count() * m &&
           reg.element_count() == size_t(batch) * n * n && x.element_count() == size_t(batch) * q &&
           params.element_count() == size_t(batch) * 7 && out->element_count() == size_t(batch) * 5 &&
           work->element_count() == size_t(batch) * (p + q) * 2);
@@ -255,14 +256,15 @@ static ffi::Error score(CUstream stream, F design, F reg, F data, F noise, F x, 
     auto z = reinterpret_cast<double *>(work->typed_data());
     CHECK(low.element_count() == size_t(batch) * p * m || low.element_count() == size_t(batch));
     float *lo = low.element_count() == size_t(batch) * p * m ? low.typed_data() : nullptr;
-    void *arg0[] = {&a, &r, &y, &sigma, &sol, &z, &n, &m, &p, &lo};
+    auto hi = light.typed_data();
+    void *arg0[] = {&a, &r, &y, &sigma, &sol, &z, &n, &m, &p, &lo, &hi};
     void *arg1[] = {&z, &v, &dst, &n, &m, &p};
     LAUNCH(metricK, (p + q + 3) / 4, batch, 128, 0, arg0);
     LAUNCH(totalK, batch, 1, 256, 0, arg1);
     return ffi::Error::Success();
 }
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    Score, score, BIND.Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Ret<F>().Ret<F>(),
+    Score, score, BIND.Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Ret<F>().Ret<F>(),
     CB);
 
 static ffi::Error predictSet(CUstream stream, F H, F c, F scales, Io jobs, Io meta, Fo y, Fo u,

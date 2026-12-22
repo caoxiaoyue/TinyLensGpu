@@ -1,0 +1,21 @@
+[CudaDevice(id=0)] 0.7.1 Namespace(case='matched', rounds=5)
+batch 1 N 256 rounds 5 retry [256, 0, 0, 0]
+source valid 1280 / 1280 mean_ms 2.05617 P95_ms 2.14082 max_ms 7.34682 proposals/s 486.34
+standard valid 0 / 1280 mean_ms 2.99434 P95_ms 3.2048 max_ms 8.77634 proposals/s 333.96
+block_schur valid 1280 / 1280 mean_ms 2.90604 P95_ms 3.04539 max_ms 10.22532 proposals/s 344.11
+ratio 1.4133262682395427
+batch 4 N 256 rounds 5 retry [256, 0, 0, 0]
+source valid 1280 / 1280 mean_ms 1.5606 P95_ms 1.59404 max_ms 1.60362 proposals/s 640.78
+standard valid 0 / 1280 mean_ms 2.17014 P95_ms 2.26599 max_ms 2.30113 proposals/s 460.8
+block_schur valid 1280 / 1280 mean_ms 2.28835 P95_ms 2.3626 max_ms 2.38372 proposals/s 437.0
+ratio 1.4663306048601894
+batch 8 N 256 rounds 5 retry [256, 0, 0, 0]
+source valid 1280 / 1280 mean_ms 1.43232 P95_ms 1.44176 max_ms 1.44976 proposals/s 698.17
+standard valid 0 / 1280 mean_ms 2.04662 P95_ms 2.11701 max_ms 2.15036 proposals/s 488.61
+block_schur valid 1280 / 1280 mean_ms 2.10708 P95_ms 2.13 max_ms 2.14019 proposals/s 474.59
+ratio 1.4710979151952777
+batch 16 N 256 rounds 5 retry [256, 0, 0, 0]
+source valid 1280 / 1280 mean_ms 1.38668 P95_ms 1.38972 max_ms 1.39183 proposals/s 721.15
+standard valid 0 / 1280 mean_ms 2.03539 P95_ms 2.09466 max_ms 2.12543 proposals/s 491.31
+block_schur valid 1280 / 1280 mean_ms 2.0127 P95_ms 2.02217 max_ms 2.02241 proposals/s 496.84
+ratio 1.4514538742003757
