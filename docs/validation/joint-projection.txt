@@ -1,0 +1,8 @@
+columns 0 fixed False projection relative value/JVP [9.512750409612636e-08, 6.813331765442854e-08] ms original/ordered 1.0202 0.5172
+columns 0 fixed False likelihood relative value/JVP [0.0, 1.2178567487808323e-07] ms original/ordered 2.3916 1.9505
+columns 4 fixed False projection relative value/JVP [9.43674152154017e-08, 6.750063619165303e-08] ms original/ordered 1.0113 0.5082
+columns 4 fixed False likelihood relative value/JVP [1.9357632652372558e-07, 0.0] ms original/ordered 2.4013 1.9773
+columns 0 fixed True projection relative value/JVP [9.643598986031066e-08, 6.716069833601068e-08] ms original/ordered 0.9939 0.4923
+columns 0 fixed True likelihood relative value/JVP [0.0, 6.059594426233161e-08] ms original/ordered 2.0423 1.6132
+columns 4 fixed True projection relative value/JVP [9.487892782544805e-08, 6.699659138575953e-08] ms original/ordered 0.9942 0.4925
+columns 4 fixed True likelihood relative value/JVP [0.0, 0.0] ms original/ordered 2.1033 1.6796

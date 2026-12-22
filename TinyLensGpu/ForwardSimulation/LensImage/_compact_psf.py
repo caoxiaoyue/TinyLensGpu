@@ -104,12 +104,18 @@ class CompactPSF(NamedTuple):
                 interpolation=getattr(sim.source_model, "interpolation", "bilinear"),
             )
         shape = (self.matrix.shape[1], sim.n_source_pixels)
-        native = (
-            jnp.zeros(shape, weights.dtype)
-            .at[self.parents[:, None], indices]
-            .add(weights / sim.nsub**2, mode="drop")
-        )
-        design = self.matrix @ native
+        ordered = model._ordered_projection
+        if (ordered is not None and not jax.config.jax_disable_jit
+                and weights.dtype == jnp.float32 and indices.dtype == jnp.int32
+                and weights.shape[1] == 4):
+            design = ordered(weights, indices)
+        else:
+            native = (
+                jnp.zeros(shape, weights.dtype)
+                .at[self.parents[:, None], indices]
+                .add(weights / sim.nsub**2, mode='drop')
+            )
+            design = self.matrix @ native
         if sim.has_lens_light:
             design = jnp.concatenate((design, sim.build_lens_light_matrix()), axis=1)
         if (

@@ -288,6 +288,11 @@ class PixelizedImageProbModel(ck.Module):
         if compact_psf and self._profile_nnls and self._prepared.design is None:
             compact = CompactPSF.prepare(self.sim_obj)
         object.__setattr__(self, "_compact", compact)
+        projection = None
+        if compact is not None and self._adapt_brightness is None:
+            from TinyLensGpu.ForwardSimulation.LensImage._ordered import prepare
+            projection = prepare(self.sim_obj, compact)
+        object.__setattr__(self, '_ordered_projection', projection)
         initial = None
         if getattr(self.source_model, "unstructured_config", None) is not None:
             if all(param.value is not None for param in self.get_dynamic_params()):
