@@ -28,9 +28,9 @@ def prepare():
     return bridge.register()
 
 
-def fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low=None, *, portable=False):
+def fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low=None, *, portable=False, paired=False):
     if not portable:
-        return _cuda_fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low)
+        return _cuda_fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low, paired)
     # A GPU-default process may lower this particular function for CPU.
     # Preserve the existing standard JAX solver on that platform only.
     def standard(a, p, strength, log_strength, y, sigma, ld, tail):
@@ -48,14 +48,16 @@ def fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low=None, *, p
         return x, score, info, penalty, prior_logdet, 2*half
 
     def cuda(a, p, strength, log_strength, y, sigma, ld, tail):
-        return _cuda_fit(a, p, strength, log_strength, y, sigma, eps, ld, norm, tail)
+        return _cuda_fit(a, p, strength, log_strength, y, sigma, eps, ld, norm, tail, paired)
 
     return jax.lax.platform_dependent(design, reg, lam, log_lam, data, noise, prior, low,
                                       cuda=cuda, default=standard)
 
 
-def _cuda_fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low=None):
-    from . import bridge, solve
+def _cuda_fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low, paired):
+    from . import bridge, solve, derivatives
+    inputs = design, reg, lam, log_lam, prior
+    design, reg, lam, log_lam, prior = jax.tree.map(jax.lax.stop_gradient, inputs)
     if any(x.dtype != jnp.float32 for x in (design, reg, data, noise, lam)):
         raise ValueError('block_schur requires float32 model inputs')
     system = solve.assemble(design, reg, lam, data, noise, eps, low=low)
@@ -66,4 +68,9 @@ def _cuda_fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low=None
     )
     ok = out.success & jnp.isfinite(score) & jnp.isfinite(correction)
     info = JointInfo(ok, out.kkt, out.gap, out.steps, out.retry, correction)
-    return out.x, score, info, 2*penalty, 2*half_prior, 2*out.halfdet
+    x = out.x
+    if paired:
+        x = derivatives._balance(x, len(reg), derivatives._equal_halves(design, low, len(reg)))
+    values = x, score, 2*penalty, 2*half_prior, 2*out.halfdet
+    x, score, energy, lp, ld = derivatives.attach(eps, paired, data, noise, *inputs, low, ok, values)
+    return x, score, info, energy, lp, ld

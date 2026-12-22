@@ -256,6 +256,8 @@ class PixelizedImageProbModel(ck.Module):
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
         if solver_type == 'nnls' and self.sim_obj.has_lens_light and fast_nnls_options.algorithm != 'standard':
             from TinyLensGpu.ForwardSimulation.LensImage._gaussian_basis import for_simulator
+            from TinyLensGpu.PhysicalModel import GaussianEllipse
+            self._pure_gaussian = all(type(light) is GaussianEllipse for light in self.phys_model.lens_light)
             object.__setattr__(self, '_precise_light', for_simulator(self.sim_obj))
             sigma = np.asarray(self.noise_1d, dtype=float)
             norm = -np.log(sigma).sum() - 0.5 * sigma.size * np.log(2*np.pi)
@@ -561,6 +563,7 @@ class PixelizedImageProbModel(ck.Module):
             scaled, reg, lam, log_lam, self.data_1d, self.noise_1d, self.eps_reg,
             self._evidence_logdet(bbox, reg), self._norm_words, low,
             portable=self.fast_nnls_options.backend == self.fast_nnls_options.algorithm == 'auto',
+            paired=self._pure_gaussian and low is not None and self.n_lens_light % 2 == 0,
         )
         if include_position and self._has_pos_penalty:
             score += self._position_likelihood_penalty_jax()
