@@ -60,3 +60,51 @@ def prepare(x, y, kernel, ids, nsub, group):
             samples=np.int32(nsub**2), kh=np.int32(kh), kw=np.int32(kw))
         return out[0].T, out[1].T
     return render
+
+
+@jax.custom_jvp
+def with_tangent(value, analytic):
+    return value
+
+
+@with_tangent.defjvp
+def _render_jvp(primals, tangents):
+    return primals[0], tangents[1]
+
+
+def for_simulator(sim):
+    """Bind geometry by parameter identity, never by sample position."""
+    from TinyLensGpu.PhysicalModel import GaussianEllipse
+    lights = list(sim.phys_model.lens_light)
+    columns = [i for i, light in enumerate(lights) if type(light) is GaussianEllipse]
+    if not columns or len(columns) > 64:
+        return None
+    groups = {}
+    rows = []
+    mapping = []
+    for index in columns:
+        light = lights[index]
+        params = (light.e1, light.e2, light.center_x, light.center_y)
+        key = tuple(map(id, params))
+        if key not in groups:
+            groups[key] = len(rows)
+            rows.append(params)
+        mapping.append(groups[key])
+    grid = sim.sim_config
+    x, y = ((grid.xgrid_sub, grid.ygrid_sub) if sim.nsub > 1 else (grid.xgrid, grid.ygrid))
+    if any(np.asarray(a).dtype != np.float32 for a in (x, y, sim.psf_kernel)) or sim.nsub > 256:
+        return None
+    render = prepare(x, y, sim.psf_kernel, sim.flat_indices, sim.nsub, mapping)
+
+    def replace(design):
+        geom = jnp.stack([jnp.stack([p.value for p in row]) for row in rows])
+        sigma = jnp.stack([lights[i].sigma.value for i in columns])
+        hi, lo = render(jax.lax.stop_gradient(geom), jax.lax.stop_gradient(sigma))
+        n = sim.n_source_pixels
+        original = design[:, n:]
+        if len(columns) != len(lights):
+            idx = jnp.asarray(columns)
+            hi = original.at[:, idx].set(hi)
+            lo = jnp.zeros_like(original).at[:, idx].set(lo)
+        return jnp.concatenate([design[:, :n], with_tangent(hi, original)], axis=1), lo
+    return replace

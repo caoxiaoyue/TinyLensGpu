@@ -252,6 +252,8 @@ class PixelizedImageProbModel(ck.Module):
             raise ValueError("noise_map must be finite at fitted pixels")
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
         if solver_type == 'nnls' and fast_nnls_options.algorithm == 'block_schur':
+            from TinyLensGpu.ForwardSimulation.LensImage._gaussian_basis import for_simulator
+            object.__setattr__(self, '_precise_light', for_simulator(self.sim_obj))
             sigma = np.asarray(self.noise_1d, dtype=float)
             norm = -np.log(sigma).sum() - 0.5 * sigma.size * np.log(2*np.pi)
             object.__setattr__(self, '_norm_words', (np.float32(norm), np.float32(norm - float(np.float32(norm)))))
@@ -515,6 +517,13 @@ class PixelizedImageProbModel(ck.Module):
     def _joint_requested(self):
         return self.solver_type == 'nnls' and self.fast_nnls_options.algorithm == 'block_schur'
 
+    def _joint_design(self, bbox):
+        design, _, _, stencil = self._design_terms(bbox)
+        low = None
+        if self._precise_light is not None:
+            design, low = self._precise_light(design)
+        return design, low, stencil
+
     def _joint_evaluation(self, include_position, details):
         from TinyLensGpu.utils.fast_nnls import joint
 
@@ -525,7 +534,7 @@ class PixelizedImageProbModel(ck.Module):
             raise ValueError('block_schur requires JIT and float32 inputs')
         joint.prepare()
         bbox = self._inversion_source_bbox()
-        design, _, _, stencil = self._design_terms(bbox)
+        design, low, stencil = self._joint_design(bbox)
         reg, scale = self._base_regularization_terms(bbox, source_stencil=stencil)
         w, scale_ok = safe_inv_scale(scale)
         scaled = design if w is None else design.at[:, :n].multiply(w)
@@ -533,7 +542,7 @@ class PixelizedImageProbModel(ck.Module):
         lam = jnp.exp(log_lam)
         x, score, info, penalty, prior, ld = joint.fit(
             scaled, reg, lam, log_lam, self.data_1d, self.noise_1d, self.eps_reg,
-            self._evidence_logdet(bbox, reg), self._norm_words,
+            self._evidence_logdet(bbox, reg), self._norm_words, low,
         )
         if include_position and self._has_pos_penalty:
             score += self._position_likelihood_penalty_jax()
@@ -956,7 +965,9 @@ class PixelizedImageProbModel(ck.Module):
         if self.has_lens_light and lens_light_intensities is None:
             raise ValueError("lens_light_intensities is required when lens_light is present")
         bbox = self._inversion_source_bbox()
-        if self._prepared.design is not None and self._bbox_matches_cached(bbox):
+        if self._joint_requested:
+            design_matrix, _, _ = self._joint_design(bbox)
+        elif self._prepared.design is not None and self._bbox_matches_cached(bbox):
             design_matrix = self._prepared.design[0]
         else:
             stencil = self._prepared.source_stencil if self._bbox_matches_cached(bbox) else None

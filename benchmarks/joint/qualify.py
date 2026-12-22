@@ -12,7 +12,8 @@ class Capture(Joint):
         assert not isinstance(fit, InversionResult)
         result, details = fit
         arc, lens, _ = self.reconstruct_component_images(result.source_pixels, result.lens_amplitudes)
-        return result, details[:3], details[-1][-1], arc, lens
+        low = self._precise_light(details[0])[1] if self._precise_light else None
+        return result, details[:3], details[-1][-1], arc, lens, low
 
 
 def check(model, points, identifiable):
@@ -21,7 +22,10 @@ def check(model, points, identifiable):
     data, noise = map(np.asarray, (model.data_1d, model.noise_1d))
     for theta in points:
         t = jnp.asarray(theta)
-        r, (design, reg, lam), ld, arc, lens = jax.device_get(capture(t))
+        r, (design, reg, lam), ld, arc, lens, low = jax.device_get(capture(t))
+        if low is not None:
+            design = design.astype(float)
+            design[:,len(reg):] += low
         info = r.solver_info
         assert info.converged, info
         h, b, a, y = ref.normal(design, reg, lam, data, noise)
@@ -52,7 +56,7 @@ if __name__ == '__main__':
         m = build(n=side, m=3, smin=.15, cls=Capture, options=options)
         check(m, [m.point()], True)
     m = build(cls=Capture, options=options)
-    check(m, m.nine(), False)
+    check(m, [*m.nine(), m.point(delta=0), m.point(delta=1e-7)], False)
     invalid = jnp.asarray(m.point(log_lambda_reg=np.nan))
     result, diag = m.evaluate_with_diagnostics(invalid)
     assert not diag.valid and diag.invalid_reason and not result.solver_info.converged
