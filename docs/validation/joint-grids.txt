@@ -1,0 +1,10 @@
+20 1 truth zeros 0 retry 0 kkt 9.264085e-09 gap 3.781283e-11
+20 1 weak zeros 25 retry 0 kkt 4.440816e-08 gap 2.5080606e-08
+30 10 truth zeros 263 retry 0 kkt 1.14990675e-08 gap 1.7382157e-09
+30 10 weak zeros 392 retry 0 kkt 1.6260525e-08 gap 1.13869284e-07
+40 20 truth zeros 155 retry 0 kkt 2.655406e-08 gap 1.4816006e-08
+40 20 weak zeros 556 retry 0 kkt 4.989735e-07 gap 7.75375e-05
+50 40 truth zeros 233 retry 0 kkt 2.6467662e-08 gap 2.1709785e-07
+50 40 weak zeros 975 retry 3 kkt 2.6105091e-08 gap 2.686924e-07
+60 64 truth zeros 300 retry 0 kkt 2.0835252e-08 gap 2.8311906e-08
+60 64 weak zeros 1402 retry 3 kkt 1.9558616e-08 gap 2.7191413e-07

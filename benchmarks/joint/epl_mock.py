@@ -128,6 +128,7 @@ def build(
     smin=0.01,
     smax=3.0,
     options=None,
+    single_group=False,
     **extra,
 ):
     folder = Path(os.environ.get('JOINT_DATA', EX / 'data'))
@@ -155,7 +156,7 @@ def build(
                 cx, cy = [u.gaussian_param(k, 0.0, 0.01, [-0.5, 0.5]) for k in GEOM[4:]]
         else:
             cx = cy = 0.0
-        for g, side in enumerate([-1, 1]):
+        for g, side in enumerate([-1] if single_group else [-1, 1]):
             if static_delta is None:
                 if geometry_prior == "wide":
                     e1, e2 = [
