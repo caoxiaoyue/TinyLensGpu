@@ -4,7 +4,8 @@ from jax import lax
 import jax.numpy as jnp
 from .. import gpu
 from . import bridge
-from .core import (assemble as assemble, audit, f32, reduced, State, System, sym, tiny, initial_state, step)
+from .core import (assemble as assemble, audit, f32, reduced, State, System, sym, tiny, initial_state)
+from .adaptive import adaptive_step
 
 def implied_free(sys):
     """Rows whose lower bound follows from the signs of the other equations.
@@ -42,8 +43,11 @@ def pdas(sys, red, cap, max_steps, safeguard=False):
     def cond(state):
         return (state.i < max_steps) & state.ok & state.changed
 
-    def advance(state, system, factors):
-        return step(state, system, factors, cap)
+    advance = adaptive_step(len(p), cap)
+    if cap < len(p) and max_steps > 1:
+        first = adaptive_step(len(p), cap, True)(init, sys, red)
+        # A prediction cannot certify the new face, even if its mask repeats.
+        init = respect(first, init)._replace(changed=first.changed)
 
     if safeguard:
         # Block pivoting can cycle, even in FP64. After the violation count
@@ -231,7 +235,8 @@ def solve_reduced(sys, red, cap, max_steps=20, retry=True):
 @jax.default_matmul_precision("highest")
 def solve(sys, *, cap=None, max_steps=20, refine=1, retry=True):
     if cap is None:
-        cap = len(sys.f)
+        n = len(sys.f)
+        cap = min(n, max(64, 32 * ((n + 191) // 192)))
     if not 1 <= cap <= 8192 or max_steps < 0 or refine < 0:
         raise ValueError("Invalid source work-space size or iteration count.")
     return solve_reduced(sys, reduced(sys, refine), cap, max_steps, retry)

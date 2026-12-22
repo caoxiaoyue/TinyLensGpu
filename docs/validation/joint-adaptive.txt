@@ -1,0 +1,20 @@
+lambda 100 zeros 122
+wide steps 5 kkt 4.586961588460235e-08 energy 1.4218875523551369e-08
+adaptive steps 4 kkt 3.268919494429942e-08 energy 1.4162956428487928e-08
+median ms {'wide': 2.4463, 'adaptive': 1.3585}
+lambda 1 zeros 115
+wide steps 3 kkt 4.630678099655601e-08 energy 3.0163567491483915e-08
+adaptive steps 2 kkt 4.8969747493009144e-08 energy 2.8626807634677605e-08
+median ms {'wide': 1.6972, 'adaptive': 0.95}
+lambda 0.01 zeros 188
+wide steps 6 kkt 8.477584984156847e-08 energy 2.5305279645603744e-07
+adaptive steps 3 kkt 6.632261783147537e-08 energy 2.5106997453811055e-07
+median ms {'wide': 2.8435, 'adaptive': 1.3964}
+lambda 0.001 zeros 263
+wide steps 6 kkt 3.6596753090192436e-07 energy 7.5552262322206e-07
+adaptive steps 3 kkt 3.782768121515814e-07 energy 7.073022088124848e-07
+median ms {'wide': 2.8401, 'adaptive': 1.3956}
+lambda 0.001 zeros 466
+wide steps 7 kkt 5.418464869749919e-08 energy 1.2788960418864748e-07
+adaptive steps 4 kkt 4.963432844274533e-08 energy 1.2167757867819082e-07
+median ms {'wide': 3.0563, 'adaptive': 1.8037}
