@@ -1904,7 +1904,11 @@ def test_dense_evaluate_matches_call_and_forward_outputs(solver, joint) -> None:
     # Highest matmul precision avoids TF32 noise in batched-vs-single checks.
     with jax.default_matmul_precision("highest"):
         results = jax.jit(jax.vmap(model.evaluate))(proposals)
-    assert results.solver_info is None
+    if results.solver_info is not None:
+        assert joint and solver == 'nnls'
+        np.testing.assert_array_equal(results.solver_info.converged, [True] * len(pairs))
+    else:
+        assert not model._joint_requested
     assert results.source_bbox is not None and results.source_bbox[0].shape == (3,)
     for i, (lam, rho_value) in enumerate(pairs):
         theta = _theta_for(model, log_lambda_reg=lam, adaptive_reg_rho=rho_value)
@@ -2052,7 +2056,9 @@ def _assert_result_matches_evaluate(model, theta, result) -> None:
         )
     for got, expected in zip(result.source_bbox, reference.source_bbox):
         np.testing.assert_allclose(float(got), float(expected), rtol=1e-6, atol=1e-6)
-    assert result.solver_info is None
+    assert (result.solver_info is None) == (reference.solver_info is None)
+    if reference.solver_info is not None:
+        np.testing.assert_allclose(result.solver_info, reference.solver_info)
 
 
 @pytest.mark.unit
@@ -2078,7 +2084,10 @@ def test_diagnostics_match_evaluate_and_report_unrequested_none(solver, joint, f
 
     assert isinstance(diagnostics, InversionDiagnostics)
     assert diagnostics.valid and diagnostics.invalid_reason is None
-    assert result.solver_info is None
+    if model._joint_requested:
+        assert joint and solver == 'nnls' and result.solver_info.converged
+    else:
+        assert result.solver_info is None
     # Unrequested optional fields stay None
     assert diagnostics.effective_parameters is None
     assert diagnostics.residual_dof is None

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
+from functools import cached_property
 from typing import Dict, NamedTuple, Optional, Union
 
 import caskade as ck
@@ -254,14 +255,6 @@ class PixelizedImageProbModel(ck.Module):
         if not jnp.all(jnp.isfinite(self.noise_1d)):
             raise ValueError("noise_map must be finite at fitted pixels")
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
-        if solver_type == 'nnls' and self.sim_obj.has_lens_light and fast_nnls_options.algorithm != 'standard':
-            from TinyLensGpu.ForwardSimulation.LensImage._gaussian_basis import for_simulator
-            from TinyLensGpu.PhysicalModel import GaussianEllipse
-            self._pure_gaussian = all(type(light) is GaussianEllipse for light in self.phys_model.lens_light)
-            object.__setattr__(self, '_precise_light', for_simulator(self.sim_obj))
-            sigma = np.asarray(self.noise_1d, dtype=float)
-            norm = -np.log(sigma).sum() - 0.5 * sigma.size * np.log(2*np.pi)
-            object.__setattr__(self, '_norm_words', (np.float32(norm), np.float32(norm - float(np.float32(norm)))))
         self._adapt_brightness = prepare_adapt_image(
             adapt_image, self.image_data, self.noise_map, self.sim_obj,
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
@@ -540,6 +533,25 @@ class PixelizedImageProbModel(ck.Module):
             dtype = jnp.float64
         return options.use_joint(dtype, self.sim_obj.n_source_pixels, self.n_lens_light,
                                  structured=self._profile_nnls, pixels=self.data_1d.size)
+
+    # Solver selection can change after a fixed design was cached. Keep these
+    # static helpers lazy and independent of the initial solver choice.
+    @cached_property
+    def _precise_light(self):
+        from TinyLensGpu.ForwardSimulation.LensImage._gaussian_basis import for_simulator
+        return for_simulator(self.sim_obj)
+
+    @cached_property
+    def _pure_gaussian(self):
+        from TinyLensGpu.PhysicalModel import GaussianEllipse
+        return all(type(light) is GaussianEllipse for light in self.phys_model.lens_light)
+
+    @cached_property
+    def _norm_words(self):
+        sigma = np.asarray(self.noise_1d, dtype=float)
+        norm = -np.log(sigma).sum() - 0.5 * sigma.size * np.log(2*np.pi)
+        high = np.float32(norm)
+        return high, np.float32(norm - float(high))
 
     def _joint_design(self, bbox):
         design, _, _, stencil = self._design_terms(bbox)

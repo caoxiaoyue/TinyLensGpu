@@ -43,3 +43,16 @@ def test_auto_public_and_dtype():
         with pytest.raises(ValueError,match='float32'):
             make_likelihood(forced)(host)
         assert np.isfinite(make_likelihood(forced,dtype=jnp.float32)(host))
+
+
+def test_double_proposal_retains_precision():
+    from TinyLensGpu.utils.fast_nnls.precision import enable_x64
+
+    with enable_x64():
+        auto = make_model('mixed', algorithm='auto', dynamic=True)
+        theta = jnp.asarray(auto.get_values(), jnp.float64)
+        result = jax.jit(auto.evaluate)(theta)
+        assert result.log_evidence.dtype == jnp.float64
+        assert np.isfinite(result.log_evidence) and result.solver_info is None
+        with pytest.raises(ValueError, match='float32'):
+            jax.jit(make_model('mixed', dynamic=True))(theta)

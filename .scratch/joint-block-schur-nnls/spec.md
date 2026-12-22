@@ -1,6 +1,9 @@
 # Mixed-precision block-Schur NNLS for dense joint semi-linear inversion
 
 **Status:** ready-for-agent
+**State:** resolved
+
+All 18 tickets resolved. See the [release verification and limitations](../../docs/validation/joint-release.md) and [numerical, timing and sampling report](../../docs/validation/joint-nnls.md).
 
 ## Problem Statement
 

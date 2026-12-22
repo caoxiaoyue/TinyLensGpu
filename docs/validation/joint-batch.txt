@@ -1,0 +1,4 @@
+1 max score, source relative, component rms [2.44140625e-04 7.55760193e-05 1.55918224e-05]
+4 max score, source relative, component rms [2.44140625e-04 1.50452950e-04 4.22447665e-05]
+8 max score, source relative, component rms [2.44140625e-04 1.32755013e-04 2.36383312e-05]
+16 max score, source relative, component rms [9.76562500e-04 1.28228960e-04 2.78942771e-05]
