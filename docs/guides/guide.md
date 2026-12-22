@@ -186,7 +186,7 @@ from its own directory so its relative data paths resolve correctly.
   both the source and any lens-light intensities. **Refit old dense NNLS
   runs**: records without the new settings cannot be replayed or reused.
   To run the former interior-point algorithm, select `solver_type="jaxnnls"`.
-  Cache identity includes the requested backend, pivot threshold and both
+  Cache identity includes the requested backend, algorithm, pivot threshold and both
   acceleration switches. Pin the backend rather than using `auto` when
   comparing devices. Parametric and operator solvers are unaffected.
 
@@ -200,7 +200,11 @@ from its own directory so its relative data paths resolve correctly.
   value, gradient = jax.jit(jax.value_and_grad(model))(theta)
   ```
 
-  `auto` uses the tuned FP32 CUDA solver for up to 8192 total coefficients
+  For a structured source with lens light, see [joint block-Schur NNLS](joint-nnls.md).
+  `algorithm="auto"` uses this path when eligible (up to 8192 source
+  coefficients **plus** 64 foreground amplitudes); `algorithm="standard"`
+  selects the earlier joint algorithm. The standard `auto` backend uses
+  the tuned FP32 CUDA solver for up to 8192 total coefficients
   on one visible NVIDIA GPU (SM 8.0+). Tested on Linux with JAX 0.7.1,
   CUDA 12 wheels (NVRTC and runtime headers), `g++` supporting C++17 and
   a linkable `libcuda`. No nvcc or install-time compilation is required.
