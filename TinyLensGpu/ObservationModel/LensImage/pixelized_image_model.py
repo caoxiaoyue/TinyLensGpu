@@ -251,6 +251,10 @@ class PixelizedImageProbModel(ck.Module):
         if not jnp.all(jnp.isfinite(self.noise_1d)):
             raise ValueError("noise_map must be finite at fitted pixels")
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
+        if solver_type == 'nnls' and fast_nnls_options.algorithm == 'block_schur':
+            sigma = np.asarray(self.noise_1d, dtype=float)
+            norm = -np.log(sigma).sum() - 0.5 * sigma.size * np.log(2*np.pi)
+            object.__setattr__(self, '_norm_words', (np.float32(norm), np.float32(norm - float(np.float32(norm)))))
         self._adapt_brightness = prepare_adapt_image(
             adapt_image, self.image_data, self.noise_map, self.sim_obj,
             self.source_model.adaptive_reg_rho, self._fixed_source_bbox,
@@ -483,6 +487,8 @@ class PixelizedImageProbModel(ck.Module):
 
     def _normal_terms(self, design_matrix: Array) -> tuple[Array, Array, Array]:
         """Return the design matrix and the data-only normal-equation terms."""
+        if self._joint_requested:
+            return design_matrix, None, None
         weighted = design_matrix / self.noise_1d[:, None]
         # Preserve float32 inputs on tensor cores when forming normal equations.
         with jax.default_matmul_precision("highest"):
@@ -504,6 +510,47 @@ class PixelizedImageProbModel(ck.Module):
             source_bbox=source_bbox, _source_stencil=source_stencil,
         )
         return *self._normal_terms(design_matrix), source_stencil
+
+    @property
+    def _joint_requested(self):
+        return self.solver_type == 'nnls' and self.fast_nnls_options.algorithm == 'block_schur'
+
+    def _joint_evaluation(self, include_position, details):
+        from TinyLensGpu.utils.fast_nnls import joint
+
+        n = self.sim_obj.n_source_pixels
+        if not self._profile_nnls or not (1 <= n <= 8192 and 1 <= self.n_lens_light <= 64):
+            raise ValueError('block_schur needs a structured grid of 1..8192 pixels and 1..64 lens-light columns')
+        if jax.config.jax_disable_jit or self.image_data.dtype != jnp.float32:
+            raise ValueError('block_schur requires JIT and float32 inputs')
+        joint.prepare()
+        bbox = self._inversion_source_bbox()
+        design, _, _, stencil = self._design_terms(bbox)
+        reg, scale = self._base_regularization_terms(bbox, source_stencil=stencil)
+        w, scale_ok = safe_inv_scale(scale)
+        scaled = design if w is None else design.at[:, :n].multiply(w)
+        log_lam = jnp.asarray(self.source_model.log_lambda_reg.value)
+        lam = jnp.exp(log_lam)
+        x, score, info, penalty, prior, ld = joint.fit(
+            scaled, reg, lam, log_lam, self.data_1d, self.noise_1d, self.eps_reg,
+            self._evidence_logdet(bbox, reg), self._norm_words,
+        )
+        if include_position and self._has_pos_penalty:
+            score += self._position_likelihood_penalty_jax()
+        rho = self.source_model.adaptive_reg_rho
+        rho = jnp.asarray(getattr(rho, 'value', rho))
+        valid = (info.converged & source_grid_valid(bbox) & scale_ok
+                 & jnp.isfinite(score) & jnp.isfinite(rho) & (rho >= 0))
+        score = jnp.where(valid, score, -jnp.inf)
+        src = x[:n] if w is None else w * x[:n]
+        lens = x[n:]
+        result = InversionResult(score, self._image_from_active(scaled @ x), src,
+                                 lens, result_bounds(bbox, self.source_model), info)
+        if not details:
+            return result
+        light_energy = self.eps_reg * (lens @ lens)
+        terms = DenseEvidenceTerms(valid, penalty - light_energy, prior, ld)
+        return result, (design, reg, lam, None, None, scale, light_energy, terms)
 
     def _solve_source(
         self,
@@ -593,6 +640,8 @@ class PixelizedImageProbModel(ck.Module):
         return_details: bool = False,
     ) -> InversionResult | tuple[InversionResult, tuple]:
         """Prepare, solve and reconstruct once; optionally compute exact determinant terms."""
+        if self._joint_requested:
+            return self._joint_evaluation(include_position, return_details)
         log_lambda_reg = jnp.asarray(self.source_model.log_lambda_reg.value)
         lambda_reg = jnp.exp(log_lambda_reg)
         source_bbox = self._inversion_source_bbox()
@@ -717,7 +766,7 @@ class PixelizedImageProbModel(ck.Module):
             from ._structured_prior import first_order_prior32
 
             return self.fast_nnls_options.dispatch(
-                first_order_prior32, reg_matrix, size=reg_matrix.shape[0] + self.n_lens_light,
+                first_order_prior32, reg_matrix, size=reg_matrix.shape[0] + (0 if self._joint_requested else self.n_lens_light),
             )
         sign, logdet = jnp.linalg.slogdet(reg_matrix)
         return jnp.where(sign > 0.0, logdet, -jnp.inf)
@@ -820,7 +869,22 @@ class PixelizedImageProbModel(ck.Module):
             scaled_curvature_logdet=float(curvature_logdet),
         )
         if include_effective_dof:
-            if diagnostics.valid:
+            if diagnostics.valid and curvature is None:
+                # Optional host diagnostic only. Never promote a rounded Gram.
+                matrix = np.asarray(design_matrix, float) / np.asarray(self.noise_1d, float)[:, None]
+                if scale is not None:
+                    matrix[:, :n_source] /= np.asarray(scale, float)
+                h = matrix.T @ matrix
+                h[:n_source, :n_source] += float(lambda_reg) * np.asarray(scaled_precision, float)
+                h[n_source:, n_source:] += self.eps_reg * np.eye(self.n_lens_light)
+                effective = len(h) - float(lambda_reg) * np.trace(
+                    np.linalg.inv(h)[:n_source, :n_source] @ np.asarray(scaled_precision, float)
+                )
+                dof = len(matrix) - effective
+                diagnostics = replace(diagnostics, effective_parameters=effective, residual_dof=dof,
+                                      reduced_chi2=diagnostics.chi2 / dof if dof > 0 else 0.0,
+                                      effective_dof_method='dense_curvature')
+            elif diagnostics.valid:
                 reg_full = jnp.zeros_like(curvature).at[:n_source, :n_source].set(
                     scaled_precision.astype(curvature.dtype)
                 )
@@ -911,7 +975,7 @@ class PixelizedImageProbModel(ck.Module):
     @jax.default_matmul_precision("highest")
     def __call__(self):
         """Return scalar evidence, profiling out structured NNLS amplitudes."""
-        if not self._profile_nnls:
+        if not self._profile_nnls or self._joint_requested:
             return self.evaluate().log_evidence
         from TinyLensGpu.utils.fast_nnls.profile_ad import fit_score
 

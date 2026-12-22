@@ -113,7 +113,8 @@ class CompactPSF(NamedTuple):
         if sim.has_lens_light:
             design = jnp.concatenate((design, sim.build_lens_light_matrix()), axis=1)
         if (
-            1800 <= design.shape[1] <= 8192
+            not model._joint_requested
+            and 1800 <= design.shape[1] <= 8192
             and design.dtype == jnp.float32
             and model.noise_1d.dtype == jnp.float32
         ):

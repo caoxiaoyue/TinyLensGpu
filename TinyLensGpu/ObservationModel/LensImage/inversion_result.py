@@ -21,6 +21,7 @@ from TinyLensGpu.utils.lensing.unstructured import (
 )
 from TinyLensGpu.utils.pnpg_solver import PNPGInfo, ScatteredPNPGInfo
 from TinyLensGpu.utils.schur_apg_solver import SchurAPGInfo
+from TinyLensGpu.utils.fast_nnls.joint import JointInfo
 from ._dense_nnls import DenseNNLSInfo
 
 
@@ -59,7 +60,7 @@ def result_bounds(bbox, source_model):
 class InversionResult(NamedTuple):
     """One inversion's evidence and reconstruction on the returned source grid.
 
-    ``solver_info`` reports convergence for operator and dense unstructured
+    ``solver_info`` reports convergence for operator, block-Schur and dense unstructured
     NNLS fits. Other dense fits return None. Operator failures zero the reconstruction.
     Dense reconstruction retains its existing numerical-failure behavior.
     ``log_evidence`` is ``None`` when only reconstruction was requested.
@@ -71,7 +72,7 @@ class InversionResult(NamedTuple):
     source_pixels: Array
     lens_amplitudes: Array | None
     source_bbox: tuple[Array, Array, Array, Array]
-    solver_info: PCGInfo | PNPGInfo | ScatteredPNPGInfo | SchurAPGInfo | DenseNNLSInfo | None
+    solver_info: PCGInfo | PNPGInfo | ScatteredPNPGInfo | SchurAPGInfo | DenseNNLSInfo | JointInfo | None
 
     @classmethod
     def from_unstructured(

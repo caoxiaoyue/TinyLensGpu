@@ -35,10 +35,15 @@ class FastNNLSOptions:
 
     backend: str = "auto"
     logdet_pivot_max: float | None = None
+    algorithm: str = 'auto'
 
     def __post_init__(self):
         if self.backend not in ("auto", "jax", "cuda"):
             raise ValueError("backend must be 'auto', 'jax' or 'cuda'")
+        if self.algorithm not in ('auto', 'standard', 'block_schur'):
+            raise ValueError('algorithm must be auto, standard or block_schur')
+        if self.algorithm == 'block_schur' and self.backend == 'jax':
+            raise ValueError('block_schur requires CUDA, not the JAX backend')
         # Validate the optional pivot threshold without initializing a device.
         replace(solver.FP32, logdet_pivot_max=self.logdet_pivot_max)
 

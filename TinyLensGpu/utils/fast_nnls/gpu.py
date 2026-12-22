@@ -31,7 +31,7 @@ NVIDIA = Path(sysconfig.get_path("purelib")) / "nvidia"
 _LOCK = RLock()
 
 
-def compile_cuda(lib, src, arch):
+def compile_cuda(lib, src, arch, includes=()):
     """Build for the physical SM, keeping the Python module free of nvcc."""
     prog = ct.c_void_p()
     rc = lib.nvrtcCreateProgram(ct.byref(prog), src, b"gpu_kernels.cu", 0, None, None)
@@ -42,6 +42,7 @@ def compile_cuda(lib, src, arch):
             f"--gpu-architecture=sm_{arch}".encode(),
             b"--std=c++17",
             b"--use_fast_math",
+            *(os.fsencode('-I' + str(path)) for path in includes),
         ]
         if os.getenv("NNLS_VERBOSE"):
             options.append(b"--ptxas-options=-v")
