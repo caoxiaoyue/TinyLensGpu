@@ -28,7 +28,33 @@ def prepare():
     return bridge.register()
 
 
-def fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low=None):
+def fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low=None, *, portable=False):
+    if not portable:
+        return _cuda_fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low)
+    # A GPU-default process may lower this particular function for CPU.
+    # Preserve the existing standard JAX solver on that platform only.
+    def standard(a, p, strength, log_strength, y, sigma, ld, tail):
+        from .. import solver
+        n, m = len(p), a.shape[1]-len(p)
+        weighted = a / sigma[:, None]
+        h = (weighted.T @ weighted).at[:n,:n].add(strength*p)
+        h = h.at[n:,n:].add(eps*jnp.eye(m,dtype=a.dtype))
+        x, half, status = solver.solve_logdet(h, weighted.T @ (y/sigma), solver.Options(backend='jax'))
+        penalty = strength*(x[:n] @ p @ x[:n]) + eps*(x[n:] @ x[n:])
+        prior_logdet = ld + n*log_strength + m*jnp.log(eps)
+        score = norm[0] - half + .5*(prior_logdet-penalty-jnp.sum(((a@x-y)/sigma)**2))
+        info = JointInfo(status.converged, status.kkt, status.gap_bound,
+                         status.iterations, jnp.int32(0), jnp.zeros_like(score))
+        return x, score, info, penalty, prior_logdet, 2*half
+
+    def cuda(a, p, strength, log_strength, y, sigma, ld, tail):
+        return _cuda_fit(a, p, strength, log_strength, y, sigma, eps, ld, norm, tail)
+
+    return jax.lax.platform_dependent(design, reg, lam, log_lam, data, noise, prior, low,
+                                      cuda=cuda, default=standard)
+
+
+def _cuda_fit(design, reg, lam, log_lam, data, noise, eps, prior, norm, low=None):
     from . import bridge, solve
     if any(x.dtype != jnp.float32 for x in (design, reg, data, noise, lam)):
         raise ValueError('block_schur requires float32 model inputs')

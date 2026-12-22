@@ -92,6 +92,9 @@ def make_likelihood(
     vectorized : bool, optional
         Whether to support batched evaluation (default: False)
         If True, uses JAX vmap for efficient vectorization.
+    dtype : optional
+        Explicit input precision, e.g. ``jnp.float32`` for mixed CUDA NNLS.
+        Omit to retain the JAX input dtype. This does not change global x64.
     vectorized_chunk_size : int, optional
         Maximum number of samples evaluated by one internal ``vmap``. The
         sampler still submits and receives the original batch as a whole, but
@@ -206,6 +209,11 @@ def make_likelihood(
         float | jnp.ndarray
             Scalar for single input, vector of log-likelihoods for batched input.
         """
+        options = getattr(likelihood_obj, 'fast_nnls_options', None)
+        if (getattr(options, 'algorithm', None) == 'block_schur'
+                and getattr(likelihood_obj, 'solver_type', None) == 'nnls'
+                and (dtype if dtype is not None else getattr(params, 'dtype', None)) == jnp.float64):
+            raise ValueError('block_schur requires float32; explicitly select dtype=jnp.float32')
         theta = jnp.asarray(params, dtype=dtype) if dtype is not None else jnp.asarray(params)
 
         # Batch evaluation using vmap if requested and input is 2D

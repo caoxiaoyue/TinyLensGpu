@@ -10,7 +10,7 @@ ref = import_module('joint_reference')
 def main(output):
     output.mkdir(exist_ok=True, parents=True)
     backend = 'cuda' if jax.default_backend() == 'gpu' else 'jax'
-    model = build(options=FastNNLSOptions(backend))
+    model = build(options=FastNNLSOptions(backend, algorithm='standard'))
     render = jax.jit(lambda p: model.matrices(p))
     standard = jax.jit(lambda p: model(p))
     data, noise = map(np.asarray, (model.data_1d, model.noise_1d))

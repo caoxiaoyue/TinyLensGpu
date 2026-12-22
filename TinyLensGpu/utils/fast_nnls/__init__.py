@@ -47,6 +47,33 @@ class FastNNLSOptions:
         # Validate the optional pivot threshold without initializing a device.
         replace(solver.FP32, logdet_pivot_max=self.logdet_pivot_max)
 
+    def use_joint(self, dtype, n, m, *, structured=True, pixels=1):
+        """Resolve the dense algorithm before any numerical work."""
+        if self.algorithm == 'standard':
+            return False
+        reason = None
+        if self.backend == 'jax' or jax.config.jax_disable_jit:
+            reason = 'JIT-enabled CUDA execution required'
+        elif not structured or not 1 <= n <= 8192 or not 1 <= m <= 64:
+            reason = 'requires structured source (1..8192) plus 1..64 lens-light columns'
+        elif not 1 <= pixels <= 1000000:
+            reason = 'requires 1..1000000 fitted pixels'
+        elif dtype != jnp.float32:
+            reason = 'requires float32 inputs'
+        elif self.logdet_pivot_max is not None:
+            reason = 'logdet_pivot_max applies to the standard algorithm only'
+        elif getattr(jax.config.jax_default_device, 'platform', 'gpu') != 'gpu':
+            reason = 'select a CUDA device'
+        else:
+            from .joint import prepare
+            try:
+                prepare()
+            except (OSError, RuntimeError, CalledProcessError, AttributeError) as exc:
+                reason = str(exc)
+        if reason is not None and self.algorithm == 'block_schur':
+            raise ValueError(f'block_schur: {reason}')
+        return reason is None
+
     def resolve(self, dtype, size):
         """Check CUDA eligibility, not the eventual JIT execution platform."""
         if self.backend != "jax":
@@ -98,6 +125,8 @@ def solve(h, b, options=FastNNLSOptions()):
     systems; check info.converged before using the result. First derivatives
     use the free principal system, choosing the binding branch at exact ties.
     """
+    if options.algorithm == 'block_schur':
+        raise ValueError('block_schur requires original joint design columns, not a Gram matrix')
     return options.dispatch(solver.solve, h, b, size=b.size)
 
 

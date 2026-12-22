@@ -217,6 +217,9 @@ class PixelizedImageProbModel(ck.Module):
         self.eps_reg = validate_lens_light_regularization(
             lens_light_regularization
         )
+        # Remember host precision before JAX canonicalizes dtypes with x64 off.
+        self._joint_input_fp64 = any(getattr(a, 'dtype', None) == np.float64
+                                     for a in (image_data, noise_map, psf_kernel))
         self.image_data = jnp.asarray(image_data)
         self.noise_map = jnp.asarray(noise_map)
         if jnp.any(self.noise_map <= 0.0):
@@ -251,7 +254,7 @@ class PixelizedImageProbModel(ck.Module):
         if not jnp.all(jnp.isfinite(self.noise_1d)):
             raise ValueError("noise_map must be finite at fitted pixels")
         self.logdet_C = jnp.sum(jnp.log(self.noise_1d**2))
-        if solver_type == 'nnls' and fast_nnls_options.algorithm == 'block_schur':
+        if solver_type == 'nnls' and self.sim_obj.has_lens_light and fast_nnls_options.algorithm != 'standard':
             from TinyLensGpu.ForwardSimulation.LensImage._gaussian_basis import for_simulator
             object.__setattr__(self, '_precise_light', for_simulator(self.sim_obj))
             sigma = np.asarray(self.noise_1d, dtype=float)
@@ -509,7 +512,10 @@ class PixelizedImageProbModel(ck.Module):
             return self._compact.design(self, source_bbox)
         cached_grid = self._bbox_matches_cached(source_bbox)
         if self._prepared.design is not None and cached_grid:
-            return *self._prepared.design, None
+            cached = self._prepared.design
+            if cached[1] is None and not self._joint_requested:
+                return *self._normal_terms(cached[0]), None
+            return *cached, None
         source_stencil = self._prepared.source_stencil if cached_grid else None
         if self._adapt_brightness is not None and source_stencil is None:
             source_stencil = self.sim_obj.source_stencil(source_bbox)
@@ -520,7 +526,18 @@ class PixelizedImageProbModel(ck.Module):
 
     @property
     def _joint_requested(self):
-        return self.solver_type == 'nnls' and self.fast_nnls_options.algorithm == 'block_schur'
+        options = self.fast_nnls_options
+        if self.solver_type != 'nnls' or options.algorithm == 'standard':
+            return False
+        if not self.has_lens_light and options.algorithm == 'auto':
+            return False
+        params = (p.value for p in self.get_dynamic_params())
+        dtype = jnp.result_type(self.image_data, self.noise_map, self.sim_obj.psf_kernel,
+                                *(p for p in params if p is not None))
+        if self._joint_input_fp64:
+            dtype = jnp.float64
+        return options.use_joint(dtype, self.sim_obj.n_source_pixels, self.n_lens_light,
+                                 structured=self._profile_nnls, pixels=self.data_1d.size)
 
     def _joint_design(self, bbox):
         design, _, _, stencil = self._design_terms(bbox)
@@ -533,11 +550,6 @@ class PixelizedImageProbModel(ck.Module):
         from TinyLensGpu.utils.fast_nnls import joint
 
         n = self.sim_obj.n_source_pixels
-        if not self._profile_nnls or not (1 <= n <= 8192 and 1 <= self.n_lens_light <= 64):
-            raise ValueError('block_schur needs a structured grid of 1..8192 pixels and 1..64 lens-light columns')
-        if jax.config.jax_disable_jit or self.image_data.dtype != jnp.float32:
-            raise ValueError('block_schur requires JIT and float32 inputs')
-        joint.prepare()
         bbox = self._inversion_source_bbox()
         design, low, stencil = self._joint_design(bbox)
         reg, scale = self._base_regularization_terms(bbox, source_stencil=stencil)
@@ -548,6 +560,7 @@ class PixelizedImageProbModel(ck.Module):
         x, score, info, penalty, prior, ld = joint.fit(
             scaled, reg, lam, log_lam, self.data_1d, self.noise_1d, self.eps_reg,
             self._evidence_logdet(bbox, reg), self._norm_words, low,
+            portable=self.fast_nnls_options.backend == self.fast_nnls_options.algorithm == 'auto',
         )
         if include_position and self._has_pos_penalty:
             score += self._position_likelihood_penalty_jax()

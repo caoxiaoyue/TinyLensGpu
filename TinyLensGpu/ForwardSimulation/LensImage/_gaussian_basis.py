@@ -99,9 +99,14 @@ def for_simulator(sim):
     def replace(design):
         geom = jnp.stack([jnp.stack([p.value for p in row]) for row in rows])
         sigma = jnp.stack([lights[i].sigma.value for i in columns])
-        hi, lo = render(jax.lax.stop_gradient(geom), jax.lax.stop_gradient(sigma))
         n = sim.n_source_pixels
         original = design[:, n:]
+        def standard(g, s):
+            light = jax.lax.stop_gradient(original[:, jnp.asarray(columns)])
+            return light, jnp.zeros_like(light)
+        hi, lo = jax.lax.platform_dependent(jax.lax.stop_gradient(geom),
+                                            jax.lax.stop_gradient(sigma),
+                                            cuda=render, default=standard)
         if len(columns) != len(lights):
             idx = jnp.asarray(columns)
             hi = original.at[:, idx].set(hi)
