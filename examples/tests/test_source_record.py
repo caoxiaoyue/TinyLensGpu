@@ -4,17 +4,25 @@ import numpy as np
 import pytest
 
 from TinyLensGpu.ObservationModel import PixelizedImageProbModel
-from TinyLensGpu.PhysicalModel import PixelizedSourceModel, PhysicalModel, Shear
+from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
+    PixelizedImageProbModelOperator,
+)
+from TinyLensGpu.PhysicalModel import GaussianEllipse, PixelizedSourceModel, PhysicalModel, Shear
 from TinyLensGpu.example_support import (
     adapt_image_kwargs,
     export_source_package,
     pixelized_objective_provenance,
     recover_source_reference,
+    require_stage_source,
+    stage_source_metadata,
 )
+from TinyLensGpu.example_support.pixelized_stage_cache import matching_pixelized_checkpoint
 from TinyLensGpu.utils.lensing.mixture_cdf import MixtureCDFConfig
+from TinyLensGpu.utils.provenance import artifact_fingerprint
 
 
-def fit(*, fraction=0.8, reference=1.0, solver=None, **settings):
+def fit(*, fraction=0.8, reference=1.0, solver=None, backend=PixelizedImageProbModel,
+        lens_light=None, **settings):
     image = np.arange(36).reshape(6, 6) / 36
     source = PixelizedSourceModel(
         4,
@@ -29,12 +37,12 @@ def fit(*, fraction=0.8, reference=1.0, solver=None, **settings):
         }
     )
     source.log_lambda_reg.to_dynamic()
-    return PixelizedImageProbModel(
+    return backend(
         image,
         np.full_like(image, 0.1),
         np.ones((1, 1)),
         0.2,
-        PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[source]),
+        PhysicalModel(lens_mass=[Shear(0.1, 0.03)], source_light=[source], lens_light=lens_light),
         adapt_image=image**2 * reference,
         **(solver or {}),
     )
@@ -42,8 +50,6 @@ def fit(*, fraction=0.8, reference=1.0, solver=None, **settings):
 
 def test_dense_nnls_checkpoint_identity():
     from TinyLensGpu.ObservationModel import FastNNLSOptions
-    from TinyLensGpu.example_support.pixelized_stage_cache import matching_pixelized_checkpoint
-    from TinyLensGpu.utils.provenance import artifact_fingerprint
 
     def objective(**options):
         return pixelized_objective_provenance(fit(solver=dict(solver_type="nnls", **options)))
@@ -59,6 +65,29 @@ def test_dense_nnls_checkpoint_identity():
     ):
         cached = {"extra": {"objective": different}}
         assert matching_pixelized_checkpoint(cached, current, "s") is None
+
+
+@pytest.mark.parametrize("backend", [PixelizedImageProbModel, PixelizedImageProbModelOperator])
+def test_foreground_checkpoint_requires_matching_evidence_mode(backend):
+    def build(mode):
+        light = GaussianEllipse(flux=1.0, sigma=0.2, e1=0.0, e2=0.0, center_x=0.0, center_y=0.0)
+        return fit(backend=backend, lens_light=[light], solver={"evidence_mode": mode})
+
+    current = build("source_only")
+    objective = pixelized_objective_provenance(current)
+    same = {"extra": stage_source_metadata(build("source_only"))}
+    assert matching_pixelized_checkpoint(same, objective, "s") is same
+    require_stage_source(same, current)
+
+    joint = stage_source_metadata(build("joint"))
+    assert joint["objective"]["fingerprint"] != objective["fingerprint"]
+    legacy = {k: v for k, v in joint["objective"].items() if k not in ("fingerprint", "evidence_mode")}
+    legacy["fingerprint"] = artifact_fingerprint(legacy)
+    for saved in (joint["objective"], legacy, None):
+        cached = {"extra": {**joint, "objective": saved}}
+        assert matching_pixelized_checkpoint(cached, objective, "s", producer=True) is None
+        with pytest.raises(ValueError, match="objective"):
+            require_stage_source(cached, current)
 
 
 def test_export_and_freeze_physical_maps():
@@ -97,10 +126,6 @@ def test_export_and_freeze_physical_maps():
     ],
 )
 def test_checkpoint_changes_with_source_objective(change):
-    from TinyLensGpu.example_support.pixelized_stage_cache import (
-        matching_pixelized_checkpoint,
-    )
-
     objective = pixelized_objective_provenance(fit())
     cached = {"extra": {"objective": objective}}
     assert (
@@ -125,9 +150,6 @@ def test_recovery_rejects_changed_input_arc_even_with_same_bounds():
 @pytest.mark.parametrize("include_schema", [True, False])
 def test_saved_posterior_transfers_strength_to_operator(tmp_path, include_schema):
     from TinyLensGpu.Inference import StagePosterior
-    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
-        PixelizedImageProbModelOperator,
-    )
     from TinyLensGpu.example_support import (
         StageStorageConfig,
         save_stage,
@@ -171,8 +193,6 @@ def test_saved_posterior_transfers_strength_to_operator(tmp_path, include_schema
 
 
 def test_resume_requires_matching_source_settings():
-    from TinyLensGpu.example_support import require_stage_source
-
     current = fit()
     payload = {"extra": {
         "source_settings": current.source_model.source_settings,
@@ -195,9 +215,6 @@ def test_resume_requires_matching_source_settings():
 def test_second_order_slq_provenance(x64, legacy, method):
     import jax
     from TinyLensGpu.Inference import ParamU
-    from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator import (
-        PixelizedImageProbModelOperator,
-    )
 
     with jax.experimental.enable_x64(x64):
         # Traced ray coordinates can promote the precision above the image dtype.

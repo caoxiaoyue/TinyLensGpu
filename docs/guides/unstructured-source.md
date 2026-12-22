@@ -120,8 +120,10 @@ convolution can still spread light to other fitted pixels.
   PCG uses Jacobi by default. Try `preconditioner_type="block"` with
   `block_size` nodes per spatial block (default 10). Joint fits use
   unit-amplitude lens-light bases and separate positive
-  `lens_light_regularization` (default 1e-6), with block-Schur coupling
-  in the operator. No GMG, Schur APG, warm-start source, overlap or
+  `lens_light_regularization` (default 1e-3), with block-Schur coupling
+  in the operator. By default `evidence_mode="source_only"` uses the joint
+  residual but only source energy and determinants. Select `"joint"` to
+  score the lens prior and full curvature as well. No GMG, Schur APG, warm-start source, overlap or
   block evidence is available for scattered nodes.
 * Use fixed SLQ probes for both determinants. Start with
   `slq_probe_count=16`, `slq_lanczos_steps=24`, `slq_seed=42` only

@@ -175,15 +175,15 @@ def _envelope_residual(m, a, low, x, n):
     return residual / m.noise_1d
 
 
-@partial(jax.custom_jvp, nondiff_argnums=(0, 1))
-def attach(eps, paired, data, noise, a, reg, lam, log_lam, prior, low, valid, values):
+@partial(jax.custom_jvp, nondiff_argnums=(0, 1, 2))
+def attach(eps, paired, source_only, data, noise, a, reg, lam, log_lam, prior, low, valid, values):
     """Attach the analytic tangent to the audited CUDA values, not the iteration."""
     return values
 
 
 @attach.defjvp
 @jax.default_matmul_precision('highest')
-def _jvp(eps, paired, primals, tangents):
+def _jvp(eps, paired, source_only, primals, tangents):
     data, noise, a, reg, lam, _, _, low, valid, values = primals
     _, _, da, dr, dlam, dlog, dprior, *_ = tangents
     x = values[0]
@@ -192,10 +192,14 @@ def _jvp(eps, paired, primals, tangents):
     system, red, F, Q = _base(m, a, reg, lam, low)
     dM = da / noise[:, None]
     dP = lam * dr + dlam * reg
-    W, cov = _full_gradient(system, red, F, Q)
     equal = _equal_halves(a, low, n) if paired else False
     even = _even_design(dM, n, equal) if paired else dM
-    dld = (even * W).sum() + .5 * (dP * cov).sum()
+    if source_only:
+        cov = red[0]  # inverse of source principal block
+        dld = (even[:, :n] * (F @ cov)).sum() + .5 * (dP * cov).sum()
+    else:
+        W, cov = _full_gradient(system, red, F, Q)
+        dld = (even * W).sum() + .5 * (dP * cov).sum()
     dx = _tangent(m, system, a, x, even, dP, low)
     if paired:
         dx = _odd_response(m, a, low, x, dx, dM, n, equal)
@@ -208,9 +212,13 @@ def _jvp(eps, paired, primals, tangents):
             residual -= low @ x[n:]
         residual /= noise
     strength = x[:n] @ dP @ x[:n]
-    dpenalty = strength + 2*(lam * (dx[:n] @ reg @ x[:n]) + eps * (dx[n:] @ x[n:]))
+    dlight = eps * (dx[n:] @ x[n:])
+    dpenalty = strength + 2*(lam * (dx[:n] @ reg @ x[:n]) + (0 if source_only else dlight))
     dlp = dprior + n*dlog
     dscore = residual @ (even @ envelope) - .5*strength + .5*dlp - dld
+    if source_only:
+        # The joint envelope includes -eps*||a||²/2; undo its derivative.
+        dscore += dlight
     guard = jnp.where(valid, 1., jnp.nan)
     return values, tuple(v*guard for v in (dx, dscore, dpenalty, dlp, 2*dld))
 

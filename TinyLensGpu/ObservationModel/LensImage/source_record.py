@@ -129,6 +129,7 @@ def source_fit_record(model, result):
             model.lens_light_regularization if operator else model.eps_reg
         ),
         evidence_logdet="exact",
+        evidence_mode=model.evidence_mode,
     )
     if not operator and model.solver_type == "nnls":
         solver.update(model.nnls_settings())
@@ -330,6 +331,8 @@ def replay_source_fit(record, *, lens_mass, lens_light=()):
         lens_mass=list(lens_mass), lens_light=list(lens_light), source_light=[source]
     )
     solver = dict(record["solver"])
+    # Records predating the mode switch always used the joint determinant.
+    solver.setdefault("evidence_mode", "joint")
     if solver["evidence_logdet"] == "exact":
         solver.pop("evidence_logdet")
         if solver["solver_type"] == "nnls":

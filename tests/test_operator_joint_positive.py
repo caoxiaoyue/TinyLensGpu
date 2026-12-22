@@ -85,7 +85,7 @@ def test_positive_fit(solver, joint, fixed):
         target = (
             diag.chi2
             + diag.source_regularization_energy
-            + diag.lens_light_regularization_energy
+            + (EPSILON * np.sum(np.asarray(expected.lens_amplitudes)**2) if joint else 0)
         )
         # Dense interior-point iterates approach active bounds from above.
         # Check the optimum more tightly with an independent active-set solve.
@@ -197,12 +197,14 @@ def test_exhausted_joint_budget(fixed, solver):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("solver", ["pcg", "pnpg", "schur_apg"])
-def test_joint_score_includes_foreground_schur_complement(solver):
+@pytest.mark.parametrize("mode", ["source_only", "joint"])
+def test_joint_score_foreground_schur_convention(solver, mode):
     with jax.experimental.enable_x64():
         theta = jnp.array([0.13])
         dense = model(
             *ARGS,
             solver_type="cholesky" if solver == "pcg" else "nnls",
+            evidence_mode=mode,
             lens_light=foreground(),
             lens_light_regularization=EPSILON,
         )
@@ -215,6 +217,7 @@ def test_joint_score_includes_foreground_schur_complement(solver):
             pnpg_rtol=1e-8,
             schur_apg_rtol=1e-8,
             slq_seed=17,
+            evidence_mode=mode,
         )
         fit.pcg_rtol = 1e-11
         expected, ref = dense.evaluate_with_diagnostics(theta)
@@ -227,7 +230,7 @@ def test_joint_score_includes_foreground_schur_complement(solver):
 
         def objective(solution, info):
             s, a = np.asarray(solution.source_pixels), np.asarray(solution.lens_amplitudes)
-            return info.chi2 + s @ prior @ s + EPSILON * (a @ a)
+            return info.chi2 + s @ prior @ s + (EPSILON * (a @ a) if mode == "joint" else 0)
 
         gap = objective(result, diag) - objective(expected, ref)
         assert abs(gap) < (1e-7 if solver == "pcg" else 1e-5)

@@ -23,7 +23,9 @@ def matching_pixelized_checkpoint(cached, objective, tag, *, producer=False):
     if cached is None:
         return None
     saved = (cached.get("extra") or {}).get("objective")
-    if matches_pixelized_objective(saved, objective) or (producer and saved is None):
+    # A pre-objective producer cannot establish how fitted lens light was scored.
+    legacy_producer = producer and saved is None and not objective.get("lens_light")
+    if matches_pixelized_objective(saved, objective) or legacy_producer:
         return cached
     print(f"[stage-{tag.upper()}] cached objective differs; recomputing.")
     return None

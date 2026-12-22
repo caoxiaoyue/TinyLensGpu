@@ -221,10 +221,15 @@ def solve_reduced(sys, red, cap, max_steps=20, retry=True):
 
 
 @jax.default_matmul_precision("highest")
-def solve(sys, *, cap=None, max_steps=20, refine=1, retry=True):
+def solve(sys, *, cap=None, max_steps=20, refine=1, retry=True, source_only=False):
     if cap is None:
         n = len(sys.f)
         cap = min(n, max(64, 32 * ((n + 191) // 192)))
     if not 1 <= cap <= 8192 or max_steps < 0 or refine < 0:
         raise ValueError("Invalid source work-space size or iteration count.")
-    return solve_reduced(sys, reduced(sys, refine), cap, max_steps, retry)
+    red = reduced(sys, refine)
+    out = solve_reduced(sys, red, cap, max_steps, retry)
+    if source_only:
+        # Use the original source pivots, not a constrained face or Schur factor.
+        out = out._replace(halfdet=jnp.log(red[-1]).sum())
+    return out

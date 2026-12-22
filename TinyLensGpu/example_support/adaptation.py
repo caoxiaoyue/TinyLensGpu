@@ -392,6 +392,9 @@ def pixelized_objective_provenance(likelihood, *, reference=None, sampling=None,
         "upstream": dict(upstream or {}),
         "regularization_units": source.regularization_geometry,
     }
+    # Without foreground bases the modes are identical. Keep those cache keys stable.
+    if record["lens_light"]:
+        record["evidence_mode"] = likelihood.evidence_mode
     # Older checkpoints normalized over the fit, even for a smaller arc.
     observation = record["observation"]
     if (observation["arc_mask"] != observation["mask"]

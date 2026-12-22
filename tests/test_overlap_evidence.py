@@ -370,7 +370,7 @@ def _joint_problem(
         image, noise, psf, dpix, physical, mask=mask, nsub=nsub,
         fixed_source_bbox=bbox, adapt_image=reference, block_size=1,
         preconditioner_type=preconditioner_type,
-        lens_light_regularization=lens_strength, solver_type=solver,
+        lens_light_regularization=lens_strength, solver_type=solver, evidence_mode="joint",
         pnpg_max_iter=3000, pnpg_rtol=1e-8, initial_source=initial,
         evidence_block_size=tile, position_likelihood=position, **evidence,
     )
@@ -1317,6 +1317,7 @@ def test_joint_chromatic_overlap_isolates_primary_schur_and_overflow_failures():
         block_size=4,
         preconditioner_type="block",
         lens_light_regularization=1e-3,
+        evidence_mode="joint",
         position_likelihood=position,
         evidence_logdet="overlap",
         evidence_block_size=tile,

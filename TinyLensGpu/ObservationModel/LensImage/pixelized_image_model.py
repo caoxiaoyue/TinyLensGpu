@@ -110,7 +110,7 @@ class PixelizedImageProbModel(ck.Module):
         Linear solver for MAP source/lens-light amplitudes. ``"cholesky"``
         (default) uses unconstrained normal equations; ``"nnls"`` enforces
         non-negativity on both blocks via NNLS. The NNLS score uses the
-        constrained solution with the same full Gaussian determinants as
+        constrained solution with the same unconstrained Gaussian determinants as
         Cholesky. It does not integrate a truncated Gaussian. Unstructured
         joint fits require static unit-amplitude lens-light bases.
         ``"jaxnnls"`` retains the previous interior-point implementation.
@@ -122,7 +122,11 @@ class PixelizedImageProbModel(ck.Module):
         eligible NNLS fits. Set either to False to disable it.
     lens_light_regularization : float, optional
         Finite positive prior precision for each fitted lens-light intensity
-        (default 1e-6), independent of the source regularization strength.
+        (default 1e-3), independent of the source regularization strength.
+    evidence_mode : {"source_only", "joint"}, optional
+        Both modes fit all amplitudes together. The default ``source_only``
+        scores the joint residual but only source energy and determinants.
+        ``joint`` includes the lens prior, energy and full curvature.
     fixed_source_grid : MixtureCDFGrid or UnstructuredGrid, optional
         Pass a reference inversion's ``result.source_grid`` to freeze both
         MixCDF axes and maps. Trial rays and luminosity weights still vary.
@@ -201,6 +205,7 @@ class PixelizedImageProbModel(ck.Module):
         fast_nnls_options: FastNNLSOptions = FastNNLSOptions(),
         compact_psf: bool = True,
         structured_prior: bool = True,
+        evidence_mode: str = "source_only",
     ) -> None:
         super().__init__("pixelized_image_prob_model")
         self._compact: CompactPSF | None
@@ -215,6 +220,9 @@ class PixelizedImageProbModel(ck.Module):
         self._structured_prior = structured_prior
         self._compact_psf = compact_psf
         self.solver_type = solver_type
+        if evidence_mode not in ("source_only", "joint"):
+            raise ValueError("evidence_mode must be 'source_only' or 'joint'.")
+        self.evidence_mode = evidence_mode
         self.eps_reg = validate_lens_light_regularization(
             lens_light_regularization
         )
@@ -575,6 +583,7 @@ class PixelizedImageProbModel(ck.Module):
             scaled, reg, lam, log_lam, self.data_1d, self.noise_1d, self.eps_reg,
             self._evidence_logdet(bbox, reg), self._norm_words, low,
             portable=self.fast_nnls_options.backend == self.fast_nnls_options.algorithm == 'auto',
+            source_only=self.evidence_mode == "source_only",
             paired=self._pure_gaussian and low is not None and self.n_lens_light % 2 == 0,
         )
         if include_position and self._has_pos_penalty:
@@ -590,7 +599,7 @@ class PixelizedImageProbModel(ck.Module):
                                  lens, result_bounds(bbox, self.source_model), info)
         if not details:
             return result
-        light_energy = self.eps_reg * (lens @ lens)
+        light_energy = self.eps_reg * (lens @ lens) if self.evidence_mode == "joint" else 0.0
         terms = DenseEvidenceTerms(valid, penalty - light_energy, prior, ld)
         return result, (design, reg, lam, None, None, scale, light_energy, terms)
 
@@ -711,9 +720,14 @@ class PixelizedImageProbModel(ck.Module):
             resid = self.data_1d - model_1d
             e_d = 0.5 * jnp.sum((resid / self.noise_1d) ** 2)
             e_s = 0.5 * jnp.dot(z_pixels, scaled_precision.astype(z_pixels.dtype) @ z_pixels)
-            logdet_a = 2.0 * jnp.sum(jnp.log(jnp.diag(chol)))
+            # Source columns come first: the leading Cholesky block already
+            # factors the source principal matrix, not a Schur complement.
+            diagonal = jnp.diag(chol)
+            if self.evidence_mode == "source_only":
+                diagonal = diagonal[:n_source]
+            logdet_a = 2.0 * jnp.sum(jnp.log(diagonal))
             lens_energy = 0.0
-            if lens_amplitudes is not None:
+            if lens_amplitudes is not None and self.evidence_mode == "joint":
                 lens_energy = self.eps_reg * jnp.sum(lens_amplitudes ** 2)
             penalty_energy = lambda_reg * e_s + 0.5 * lens_energy
             fit_valid = jnp.all(jnp.isfinite(linear_params)) & jnp.all(jnp.isfinite(model_1d))
@@ -742,7 +756,7 @@ class PixelizedImageProbModel(ck.Module):
     def _finish_evidence(self, fit, fit_valid, bbox, scale, reg, log_lam, include_position):
         """Shared prior normalization and invalid-proposal semantics."""
         prior = self._evidence_logdet(bbox, reg) + self.sim_obj.n_source_pixels * log_lam
-        if self.has_lens_light:
+        if self.has_lens_light and self.evidence_mode == "joint":
             prior += self.n_lens_light * jnp.log(self.eps_reg)
         score = (
             fit + 0.5 * prior - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
@@ -898,6 +912,7 @@ class PixelizedImageProbModel(ck.Module):
         n_source = self.sim_obj.n_source_pixels
         diagnostics = replace(
             diagnostics,
+            evidence_mode=self.evidence_mode,
             source_regularization_energy=float(energy),
             gradient_valid=(
                 bool(evidence_valid & result.solver_info.gradient_valid)
@@ -1019,7 +1034,10 @@ class PixelizedImageProbModel(ck.Module):
     @jax.default_matmul_precision("highest")
     def __call__(self):
         """Return scalar evidence, profiling out structured NNLS amplitudes."""
-        if not self._profile_nnls or self._joint_requested:
+        # The joint envelope derivative assumes the scored energy equals the
+        # minimized one. Omitting lens energy requires the solution tangent.
+        if (not self._profile_nnls or self._joint_requested
+                or (self.has_lens_light and self.evidence_mode == "source_only")):
             return self.evaluate().log_evidence
         from TinyLensGpu.utils.fast_nnls.profile_ad import fit_score
 

@@ -218,7 +218,7 @@ class InversionDiagnostics:
     reconstruction keeps the three statistics ``None`` and explains why in
     ``effective_dof_reason``. Both backends report score validity and
     any evidence failure separately from reconstruction validity.
-    Dense NNLS labels its full Gaussian determinant approximation in
+    Dense NNLS labels its unconstrained Gaussian determinant approximation in
     ``evidence_approximation``. For unstructured NNLS, ``gradient_valid``
     requires valid evidence and a stable active set. None means unchecked.
     For dense scattered fits with valid node geometry, grid_diagnostics
@@ -246,17 +246,18 @@ class InversionDiagnostics:
     evidence_invalid_reason: str | None = None
     adaptive_reg_envelope: str = "asinh"
     # Dense Gaussian terms in z = D s coordinates. Both determinants include
-    # global strength and any lens-light block. Source energy is sᵀ R s.
+    # global strength and, in joint mode, the lens-light block. Source energy is sᵀ R s.
     source_regularization_energy: float | None = None
     scaled_prior_logdet: float | None = None
     scaled_curvature_logdet: float | None = None
-    # Dense foreground energy ε aᵀa in physical amplitudes, zero without bases.
+    # Foreground energy counted in the score (zero in source_only mode).
     lens_light_regularization_energy: float | None = None
     # Host-only fitted point and inputs for replay_source_fit.
     source_record: dict | None = None
     evidence_approximation: str | None = None
     gradient_valid: bool | None = None
     grid_diagnostics: dict[str, Array] | None = None
+    evidence_mode: str | None = None
 
 
 __all__ = [

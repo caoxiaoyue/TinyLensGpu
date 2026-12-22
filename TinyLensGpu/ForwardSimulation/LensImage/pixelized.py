@@ -22,7 +22,7 @@ from .parametric import bin_image_general
 from .results import SimulationResult
 
 
-EPSILON_REG = 1e-6  # Tiny Tikhonov regularization for lens-light amplitudes
+EPSILON_REG = 1e-3  # Tiny Tikhonov regularization for lens-light amplitudes
 LENS_LIGHT_INTENSITY_NAMES = ("Ie", "flux", "amp", "intensity")
 
 

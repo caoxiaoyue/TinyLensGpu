@@ -454,7 +454,6 @@ def _exact_chunked_dense_log_evidence_scan(
 
     out: list[float] = []
     const_term = -0.5 * n_data * math.log(2.0 * math.pi) - 0.5 * logdet_c
-    lens_prior_term = 0.5 * n_lens * math.log(eps_reg) if n_lens > 0 else 0.0
     for ll in log_lambdas:
         lam = math.exp(ll)
         curvature = gram.copy()
@@ -467,7 +466,7 @@ def _exact_chunked_dense_log_evidence_scan(
         model_1d = M @ lin
         e_d = 0.5 * float(np.sum(((data_1d - model_1d) / noise_1d) ** 2))
         e_s = 0.5 * float(src @ (R_src @ src))
-        logdet_a = 2.0 * float(np.sum(np.log(np.diag(c_fac[0]))))
+        logdet_a = 2.0 * float(np.sum(np.log(np.diag(c_fac[0])[:n_src])))
         log_e = (
             -e_d
             - lam * e_s
@@ -476,9 +475,6 @@ def _exact_chunked_dense_log_evidence_scan(
             + 0.5 * float(logdet_r)
             + const_term
         )
-        if n_lens > 0:
-            amp = lin[n_src:]
-            log_e += -0.5 * eps_reg * float(np.sum(amp**2)) + lens_prior_term
         out.append(float(log_e))
     return out
 

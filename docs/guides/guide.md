@@ -222,7 +222,7 @@ from its own directory so its relative data paths resolve correctly.
   unless the design is already cached, and guarded CUDA log determinants
   for eligible first-order square priors. Set `compact_psf=False` and/or
   `structured_prior=False` on the model to disable these optimizations.
-  The evidence keeps the full Gaussian determinants, not a truncated integral.
+  The selected Gaussian determinants use unconstrained curvature, not a truncated integral.
   Use the scalar call for profiled first derivatives; `evaluate` and
   `forward_model` differentiate reconstructed intensities on the free set.
   At exact ties the structured solve chooses the binding branch. Interpolation
@@ -407,13 +407,20 @@ from its own directory so its relative data paths resolve correctly.
     `compact_gemm`/`masked_gemm` routing with runtime overflow detection
     (marking evidence invalid on overflow while keeping valid primary
     reconstructions), and 4-batch vectorized Inclusion–Exclusion Cholesky.
-    Both SLQ and Overlap add the exact physical source–lens-light Schur
-    determinant term for joint fits. Explicit
+    Dense and operator models default to `evidence_mode="source_only"`.
+    The solve still fits source and lens light together with a positive
+    `lens_light_regularization` (now `1e-3`). The residual uses both components,
+    but the energy and both log determinants use only the source principal
+    blocks. This follows the default unregularized linear-light convention
+    in PyAutoLens. To reproduce the former defaults, set `evidence_mode="joint"`
+    **and** `lens_light_regularization=1e-6`. Joint mode includes the lens
+    energy and prior normalization; SLQ and Overlap also add the physical
+    lens Schur determinant. With no lens light the modes coincide. Explicit
     `evidence_logdet="block"` and `preconditioner_type="block"` retain the
     historical block-diagonal preconditioner path. All evidence choices share
     the same reconstruction solve and use unconstrained curvature for the
-    determinants, including with PNPG and Schur-APG. Dense fits use complete
-    determinants. [Matched mock score comparison](../validation/adaptive-image-overlap-euclid-mock.md)
+    determinants, including with PNPG and Schur-APG. Dense fits use exact
+    determinants for the selected blocks. [Matched mock score comparison](../validation/adaptive-image-overlap-euclid-mock.md)
   - Block-Schur preconditioning caches the inverse lower factor for a single
     lens-light basis or a Float64 Schur block. Float32 multi-basis blocks
     keep triangular solves because collinear basis fits are sensitive to

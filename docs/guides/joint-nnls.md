@@ -61,7 +61,7 @@ print(loglike(theta), loglike(jnp.stack([theta, theta])))
 ## What the score measures
 
 Let F and L be noise-weighted source and light columns, y weighted data,
-P the scaled source prior and ε the positive light precision (default 1e-6).
+P the scaled source prior and ε the positive light precision (default 1e-3).
 Minimize `(||Fs + La − y||² + sᵀPs + ε aᵀa)/2` with **both** s and a
 non-negative. Factor `RᵀR = LᵀL + εI` locally in FP64 from the original
 columns, not a rounded Gram matrix. With `Q = L R⁻¹` and `t = R a`, the
@@ -72,11 +72,13 @@ Predictions initialize the face; signed changes update it, using the zero
 or complementary free block as appropriate. Direct solves and safeguarded
 pivots recover from unreliable updates. Acceptance audits both blocks.
 
-The likelihood re-evaluates physical residual and prior energies. The full
-curvature log determinant is `logdet A + 2 logdet R + logdet(I − BᵀA⁻¹B)`;
-it does not shrink with the free set. The normalization and full prior
-determinant are retained. This is the existing score at the constrained mode,
-not the integral of a truncated Gaussian. It can favor nearly coincident
+Both modes use the full residual and noise normalization. The default
+`evidence_mode="source_only"` scores `sᵀPs` and `logdet A − logdet P`;
+ε stabilizes the solve but contributes no explicit score term. With
+`evidence_mode="joint"`, add `ε aᵀa`, use the full curvature log determinant
+`logdet A + 2 logdet R + logdet(I − BᵀA⁻¹B)` and subtract the full prior
+log determinant `logdet P + len(a) log ε`. Neither determinant shrinks with
+the free set. This is not the integral of a truncated Gaussian. It can favor nearly coincident
 bases. Compare predictions and summed fluxes, not individual degenerate fluxes.
 
 Gaussian columns use split words on compatible grids and retain original
@@ -84,7 +86,7 @@ component order in mixed bases. Sérsic and other bases use ordinary rendering.
 Independently, eligible compact FP32 CUDA designs with bilinear interpolation,
 4×4 subpixels and no adaptive brightness use fixed-order source accumulation
 and skip exactly zero PSF blocks. Other designs retain ordinary projection.
-First-order JVP/VJP differentiate the locally free solution and full determinant,
+First-order JVP/VJP differentiate the locally free solution and selected determinant,
 not pivot decisions. Exact matched Gaussian halves have a symmetric response;
 individual near-coincident amplitudes can be very sensitive. Do not assume a
 unique derivative at a bound change, grid-bin transition or mask crossing.

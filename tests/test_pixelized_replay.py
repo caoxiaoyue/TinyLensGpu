@@ -90,11 +90,25 @@ def test_replay_fitted_source(adaptive):
         assert record["solver"]["slq_seed"] == 13
     replay, theta = replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
     repeated, check = replay.evaluate_with_diagnostics(theta)
+    assert record["solver"]["evidence_mode"] == replay.evidence_mode == "source_only"
     assert diagnostics.valid and check.valid
     np.testing.assert_allclose(repeated.source_grid.x_axis, result.source_grid.x_axis)
     # Float32 CUDA reductions can differ by a few ulps on host round trips.
     np.testing.assert_allclose(repeated.source_pixels, result.source_pixels, atol=2e-6)
     np.testing.assert_allclose(repeated.log_evidence, result.log_evidence, rtol=2e-6)
+
+
+def test_pre_mode_record_replays_joint_score():
+    fit = make_fit(False, evidence_mode="joint", lens_light_regularization=1e-6)
+    _, diag = fit.evaluate_with_diagnostics(jnp.array([0.7]))
+    record = dict(diag.source_record)
+    record.pop("fingerprint")
+    record["solver"] = dict(record["solver"])
+    assert record["solver"].pop("evidence_mode") == "joint"
+    record["fingerprint"] = artifact_fingerprint(record)
+    replay, _ = replay_source_fit(record, lens_mass=[Shear(0.1, 0.03)])
+    assert isinstance(replay, PixelizedImageProbModel)
+    assert replay.evidence_mode == "joint" and replay.eps_reg == 1e-6
 
 
 def test_legacy_masks_migrate_only_when_rendering_is_identical():

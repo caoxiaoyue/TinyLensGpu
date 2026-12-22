@@ -28,11 +28,10 @@ def check(model, points, identifiable):
             design[:,len(reg):] += low
         info = r.solver_info
         assert info.converged, info
-        h, b, a, y = ref.normal(design, reg, lam, data, noise)
+        h, b, a, y = ref.normal(design, reg, lam, data, noise, eps=model.eps_reg)
         x = ref.chol_nnls(h, b)
         n = len(reg)
-        half = ref.augmented_light_logdet(h, a, n)
-        target = ref.score(h, a, y, reg, lam, x, noise, half_h=half)
+        half, target = ref.source_score(h, a, y, reg, lam, x, noise)
         solution = np.r_[r.source_pixels, r.lens_amplitudes]
         err = ref.errors(h, b, a, solution, x, n)
         err.update(score=abs(float(r.log_evidence)+float(info.correction)-target),

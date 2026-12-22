@@ -40,7 +40,7 @@ MEDIAN = dict(
 )
 BASE = {**TRUTH["mass"], **TRUTH["shear"], "log_lambda_reg": MEDIAN["log_lambda_reg"]}
 GEOM = ["e1_g1", "e2_g1", "e1_g2", "e2_g2", "cx_lens", "cy_lens"]
-EPS = 1.0e-6
+EPS = 1.0e-3
 
 
 class Joint(PixelizedImageProbModel):

@@ -737,7 +737,8 @@ def test_operator_evidence_floor_validation_eager_and_jit_safe():
 
 
 @pytest.mark.unit
-def test_operator_joint_block_evidence_with_gmg_reuses_cross_and_lens_block(monkeypatch):
+@pytest.mark.parametrize("mode", ["source_only", "joint"])
+def test_operator_joint_block_evidence_with_gmg_reuses_cross_and_lens_block(monkeypatch, mode):
     from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import GaussianEllipse
 
     image, noise, _, mask, psf = _fixture()
@@ -772,6 +773,7 @@ def test_operator_joint_block_evidence_with_gmg_reuses_cross_and_lens_block(monk
             mask=mask,
             fixed_source_bbox=bbox,
             preconditioner_type=precond_type,
+            evidence_mode=mode,
             evidence_logdet="block",
         )
         model.pcg_rtol = 1e-7
@@ -818,7 +820,10 @@ def test_operator_joint_block_evidence_with_gmg_reuses_cross_and_lens_block(monk
     res_blk = model_blk.evaluate(theta)
     assert bool(res_gmg.solver_info.converged) and bool(res_blk.solver_info.converged)
     assert len(lens_block_calls) == 1
-    assert schur_calls == [(False, True), (True, True)]
+    expected_calls = [(False, True)]
+    if mode == "joint":
+        expected_calls.append((True, True))
+    assert schur_calls == expected_calls
     assert len(schur_adjoint_calls) == 1
     np.testing.assert_allclose(
         float(res_gmg.log_evidence), float(res_blk.log_evidence), rtol=1e-4, atol=1e-4,

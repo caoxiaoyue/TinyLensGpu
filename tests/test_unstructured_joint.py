@@ -103,7 +103,7 @@ def explicit_design(radius, log_strength, *, joint=True, order=0):
     return design, np.array(prior), nodes, areas
 
 
-def explicit_system(radius, log_strength=np.log(2.5), *, joint=True):
+def explicit_system(radius, log_strength=np.log(2.5), *, joint=True, mode="source_only"):
     design, prior, nodes, _ = explicit_design(radius, log_strength, joint=joint)
     F = design / NOISE[~MASK, None]
     d = DATA[~MASK] / NOISE[~MASK]
@@ -111,8 +111,9 @@ def explicit_system(radius, log_strength=np.log(2.5), *, joint=True):
     solution = np.linalg.solve(curvature, F.T @ d)
     image = np.zeros_like(DATA)
     image[~MASK] = design @ solution
-    objective = np.sum((F @ solution - d) ** 2) + prior @ (solution**2)
-    logdet = np.linalg.slogdet(curvature)[1] - np.log(prior).sum()
+    k = len(nodes) if mode == "source_only" else len(prior)
+    objective = np.sum((F @ solution - d) ** 2) + prior[:k] @ (solution[:k]**2)
+    logdet = np.linalg.slogdet(curvature[:k, :k])[1] - np.log(prior[:k]).sum()
     evidence = -0.5 * (objective + logdet + np.log(2 * np.pi * NOISE[~MASK] ** 2).sum())
     return solution, image, evidence, curvature[: len(nodes), len(nodes) :]
 
@@ -136,16 +137,17 @@ def test_joint_cholesky_matches_explicit_masked_system():
             np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
 
 
-def test_joint_evidence_gradient_includes_moving_prior_and_curvature():
+@pytest.mark.parametrize("mode", ["source_only", "joint"])
+def test_joint_evidence_gradient_includes_moving_prior_and_curvature(mode):
     with jax.experimental.enable_x64():
-        model = fit(dynamic=True)
+        model = fit(dynamic=True, evidence_mode=mode)
         theta = np.array([0.42, np.log(2.5)])
         value, gradient = jax.jit(jax.value_and_grad(model))(jnp.asarray(theta))
-        np.testing.assert_allclose(value, explicit_system(*theta)[2], rtol=1e-10)
+        np.testing.assert_allclose(value, explicit_system(*theta, mode=mode)[2], rtol=1e-10)
         for h in (1e-5, 5e-6):
             for component, step in zip(gradient, h * np.eye(2)):
-                plus = explicit_system(*(theta + step))[2]
-                minus = explicit_system(*(theta - step))[2]
+                plus = explicit_system(*(theta + step), mode=mode)[2]
+                minus = explicit_system(*(theta - step), mode=mode)[2]
                 np.testing.assert_allclose(
                     component, (plus - minus) / (2 * h), rtol=1e-5, atol=1e-8
                 )

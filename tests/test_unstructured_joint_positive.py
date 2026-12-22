@@ -12,7 +12,7 @@ from TinyLensGpu.ObservationModel.LensImage.pixelized_image_model_operator impor
 )
 from TinyLensGpu.utils.lensing import UnstructuredGrid
 
-from .test_unstructured_joint import DATA, MASK, NOISE, explicit_design, fit
+from .test_unstructured_joint import ANCHORS, DATA, MASK, NOISE, explicit_design, fit
 
 THETA = np.array([0.42, np.log(2.5)])
 
@@ -36,10 +36,11 @@ def reference_nnls(design, prior, data):
     augmented = np.vstack([design / noise[:, None], np.diag(np.sqrt(prior))])
     target = np.r_[data[~MASK] / noise, np.zeros(len(prior))]
     expected, norm = nnls(augmented, target)
+    n = len(ANCHORS)
     score = -0.5 * (
-        norm**2
-        + np.linalg.slogdet(augmented.T @ augmented)[1]
-        - np.log(prior).sum()
+        norm**2 - prior[n:] @ (expected[n:] ** 2)
+        + np.linalg.slogdet(augmented[:, :n].T @ augmented[:, :n])[1]
+        - np.log(prior[:n]).sum()
         + np.log(2 * np.pi * noise**2).sum()
     )
     return expected, norm, score, augmented, target
@@ -154,7 +155,7 @@ def test_pnpg_failure_distinguishes_primary_from_auxiliary_solve():
     with jax.experimental.enable_x64():
         _, _, data, _ = scene(0, True)
         for budget in (1, 1000):
-            model = positive("pnpg", data=data, pnpg_max_iter=budget)
+            model = positive("pnpg", data=data, pnpg_max_iter=budget, evidence_mode="joint")
             model.pcg_max_iter = 1
             result, diag = model.evaluate_with_diagnostics(model.get_values())
             assert diag.source_record["solver"]["pnpg_max_iter"] == budget

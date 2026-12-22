@@ -220,6 +220,14 @@ def score(h, a, y, r, lam, x, noise, pos=0.0, eps=1.0e-6, half_h=None):
     )
 
 
+def source_score(h, a, y, r, lam, x, noise, pos=0.0):
+    """Score the joint solution conditional on its fitted foreground."""
+    n = len(r)
+    half = halfdet(h[:n, :n])
+    residual_data = y - a[:, n:] @ x[n:]
+    return half, score(h[:n, :n], a[:, :n], residual_data, r, lam, x[:n], noise, pos, half_h=half)
+
+
 def errors(h, b, a, x, ref, n):
     dx = x.astype(float) - ref
     im = a[:, :n] @ dx[:n]

@@ -478,7 +478,8 @@ extern "C" __global__ void scoreTotal(const double *terms, const float *scalars,
         double lp = warp_sum64(lane < 8 ? tmp[2][lane] : 0.);
         if (!lane) {
             double lam = scalars[0], log_lam = scalars[1], eps = scalars[2];
-            double prior = .5 * (double(scalars[3]) + n * log_lam + m * log(eps));
+            // Only the score receives eps=0 for source-only evidence.
+            double prior = .5 * (double(scalars[3]) + n * log_lam + (eps > 0. ? m * log(eps) : 0.));
             double ld = scalars[4], norm = double(scalars[5]) + double(scalars[6]);
             double pen = .5 * (lam * sp + eps * lp);
             double score = norm - de - pen + prior - ld;

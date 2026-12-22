@@ -45,7 +45,7 @@ def test_joint_reconstruction(method):
 
 def test_schur_correction_uses_physical_cross_even_when_jacobi_needs_damping():
     with jax.experimental.enable_x64():
-        dense = fit()
+        dense = fit(evidence_mode="joint")
         reference = dense.evaluate()
         design, _ = dense.sim_obj.design_matrix()
         f = np.asarray(design) / NOISE[~MASK, None]
@@ -74,6 +74,7 @@ def test_schur_correction_uses_physical_cross_even_when_jacobi_needs_damping():
             model = fit(
                 backend=PixelizedImageProbModelOperator,
                 preconditioner_type=method,
+                evidence_mode="joint",
                 block_size=n,
             )
             result, diag = model.evaluate_with_diagnostics(include_components=True)
@@ -141,6 +142,7 @@ def test_joint_pcg_failure_distinguishes_primary_and_schur_solves(zero_rhs, tmp_
             backend=PixelizedImageProbModelOperator,
             dynamic=True,
             data=np.zeros_like(DATA) if zero_rhs else DATA,
+            evidence_mode="joint",
         )
         model.pcg_max_iter = 1
         theta = model.get_values()

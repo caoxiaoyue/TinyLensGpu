@@ -54,10 +54,9 @@ def main():
         da,_,dr,dlam = [np.asarray(z,float) for z in delta]
         def cold(step):
             design, reg, strength = a+step*da,r+step*dr,lam+step*dlam
-            h,b,M,y=ref.normal(design,reg,strength,data,noise)
+            h,b,M,y=ref.normal(design,reg,strength,data,noise,eps=model.eps_reg)
             x=ref.chol_nnls(h,b)
-            half=ref.augmented_light_logdet(h,M,len(r))
-            return ref.score(h,M,y,reg,strength,x,noise,half_h=half), x
+            return ref.source_score(h,M,y,reg,strength,x,noise)[1], x
         step=1e-4
         left,x0=cold(-step)
         right,x1=cold(step)

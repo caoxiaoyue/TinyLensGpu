@@ -202,7 +202,7 @@ class PixelizedImageProbModelOperator(ck.Module):
     PCG reports the recomputed residual norm and iteration count.
     PNPG constrains both blocks for either MLS order. Only order zero
     preserves nonnegativity between nodes. The reported
-    ``unconstrained_curvature`` approximation uses the full determinants
+    ``unconstrained_curvature`` approximation uses the selected determinants
     including binding variables and omits truncated Gaussian normalization.
     Fixed probes do not eliminate SLQ error in the score or its gradient.
     Check ``solver_info.gradient_valid`` for KKT and active-set stability.
@@ -210,7 +210,7 @@ class PixelizedImageProbModelOperator(ck.Module):
     Set pcg_max_iter, pcg_backward_max_iter and pcg_rtol before tracing.
     For evidence, call evaluate() or differentiate the scalar model with
     jax.value_and_grad. Both determinants use paired, diagonally equilibrated
-    SLQ. Joint fits add the undamped lens Schur log determinant and the
+    SLQ. Only ``evidence_mode="joint"`` adds the undamped lens Schur log determinant and the
     lens prior normalization. A nonfinite estimate rejects the score and its gradient while
     retaining a converged reconstruction in evaluate_with_diagnostics().
 
@@ -263,6 +263,12 @@ class PixelizedImageProbModelOperator(ck.Module):
         parameters constrained to be non-negative; ``"schur_apg"`` combines
         factor-form QR Schur-complement lens initialization, masked Block-Schur
         PCG, flat adaptive projected Nesterov, and optional active-set polishing.
+    lens_light_regularization : float, optional
+        Positive lens-light diagonal stabilization (default 1e-3).
+    evidence_mode : {"source_only", "joint"}, optional
+        By default only source energy and determinants enter the score.
+        ``joint`` also includes lens energy, prior and Schur determinant.
+        Both modes solve jointly and use the full residual.
     evidence_logdet : {"slq", "overlap", "block"}, optional
         Log-determinant estimator for Bayesian evidence. The default ``"slq"``
         for historical pixel/node block and GMG fits uses matched-pivot
@@ -276,7 +282,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         It combines unsquared Golub-Kahan bidiagonalization with 2D
         signed-probing Stochastic Lanczos Quadrature (and an exact
         square-root determinant-lemma evaluation for tiny ``n <= 6`` grids)
-        plus the exact lens-light Schur term for joint fits. With zero-order
+        plus the lens-light Schur term in joint evidence mode. With zero-order
         regularization it uses an exact determinant when at most 36 pixels
         are fitted or at most 36 source nodes have nonzero data support.
         The first- and second-order paths
@@ -406,6 +412,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         source_seed_image: Union[np.ndarray, Array, None] = None,
         source_seed_weights: Union[np.ndarray, Array, None] = None,
         adapt_image: Union[np.ndarray, Array, None] = None,
+        evidence_mode: str = "source_only",
         evidence_logdet: str = "slq",
         evidence_block_size: int = 10,
         preconditioner_type: str | None = None,
@@ -425,6 +432,9 @@ class PixelizedImageProbModelOperator(ck.Module):
                 "solver_type must be 'pcg', 'pnpg', or 'schur_apg', "
                 f"got {solver_type!r}"
             )
+        if evidence_mode not in ("source_only", "joint"):
+            raise ValueError("evidence_mode must be 'source_only' or 'joint'.")
+        self.evidence_mode = evidence_mode
         if evidence_logdet not in ("slq", "overlap", "block"):
             raise ValueError("evidence_logdet must be 'slq', 'overlap', or 'block'.")
         self._unstructured = any(
@@ -1674,7 +1684,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                 source, operator.data.regularization.prior_matvec(source)
             )
             total_energy = energy
-            if lens is not None:
+            if lens is not None and self.evidence_mode == "joint":
                 correction, schur_solved = self._logdet_lens_schur(
                     operator, preconditioner, cross, lens_matrix, data, bbox,
                 )
@@ -1892,13 +1902,15 @@ class PixelizedImageProbModelOperator(ck.Module):
                 converged=primary_converged,
                 failed=solver_info.failed | ~prior_valid,
             )
-        source_logdets = None
+        source_logdets = source_energy = None
         log_evidence = evidence_valid = schur_solved = overlap_overflow = None
         if compute_evidence:
             if evidence_floor is None:
                 e_d = 0.5 * jnp.sum(((self.data_1d - model) / self.noise_1d) ** 2)
                 e_s = 0.5 * jnp.dot(z_source, self._uniform_reg_matvec(z_source, reg_data))
                 fit_score = -e_d - lambda_reg * e_s
+                if return_details:
+                    source_energy = 2 * lambda_reg * e_s
             position_penalty = (
                 self._position_likelihood_penalty_jax()
                 if include_position and self._has_pos_penalty
@@ -1926,8 +1938,9 @@ class PixelizedImageProbModelOperator(ck.Module):
                 )
             else:
                 log_evidence = fit_score
+                joint_score = lens is not None and self.evidence_mode == "joint"
                 if self.evidence_logdet == "block":
-                    if self.has_lens_light:
+                    if joint_score:
                         if not self._use_gmg:
                             logdet_p = self._logdet_block_schur(preconditioner)
                         else:
@@ -1945,8 +1958,10 @@ class PixelizedImageProbModelOperator(ck.Module):
                         logdet_h = jnp.sum(jnp.log(reg_data.scaled_bands.diagonal))
                     elif logdet_h is None:
                         logdet_h = self._regularization_logdet(None, reg_blocks, bbox=bbox)
-                    if self._bind_prior and not self.has_lens_light:
+                    if return_details:
                         prior_ld = n_source * log_lambda + logdet_h
+                        if joint_score:
+                            prior_ld += self.n_lens_light * jnp.log(self.lens_light_regularization)
                         source_logdets = SourceLogdets(prior_ld, logdet_p, logdet_p - prior_ld)
                     log_evidence = (
                         log_evidence - 0.5 * logdet_p
@@ -1971,9 +1986,9 @@ class PixelizedImageProbModelOperator(ck.Module):
                         log_lambda=log_lambda,
                     )
                     log_evidence = log_evidence - 0.5 * ratio
-                # Block evidence already includes the preconditioner Schur term.
-                # Source-only estimators need the undamped joint correction.
-                if lens is not None and self.evidence_logdet != "block":
+                # In joint mode block already includes the preconditioner Schur
+                # term. SLQ and overlap need the undamped physical correction.
+                if joint_score and self.evidence_logdet != "block":
                     schur_logdet, schur_solved = self._logdet_lens_schur(
                         source_operator, source_preconditioner, cross, lens_matrix, op_data, bbox,
                     )
@@ -1990,7 +2005,7 @@ class PixelizedImageProbModelOperator(ck.Module):
                     - 0.5 * self.data_1d.size * jnp.log(2.0 * jnp.pi)
                     - 0.5 * self.logdet_C
                 )
-                if lens is not None:
+                if joint_score:
                     log_evidence = (
                         log_evidence
                         - 0.5 * self.lens_light_regularization * jnp.sum(lens**2)
@@ -2037,6 +2052,7 @@ class PixelizedImageProbModelOperator(ck.Module):
         return result, _EvaluationDetails(
             block_chols, reg_blocks, lambda_reg, model_source, model_lens,
             scale, evidence_valid, schur_solved, bbox, overlap_overflow, source_logdets,
+            source_energy=source_energy,
         )
 
     def _log_evidence(self) -> Array:
@@ -2104,6 +2120,17 @@ class PixelizedImageProbModelOperator(ck.Module):
             schur_solved=details.schur_solved,
             overlap_overflow=details.overlap_overflow,
         )
+        lens = result.lens_amplitudes
+        diagnostics = replace(
+            diagnostics, evidence_mode=self.evidence_mode,
+            source_regularization_energy=(
+                float(details.source_energy) if details.source_energy is not None else None
+            ),
+            lens_light_regularization_energy=(
+                float(self.lens_light_regularization * jnp.dot(lens, lens))
+                if lens is not None and self.evidence_mode == "joint" else 0.0
+            ),
+        )
         if details.source_logdets is not None:
             diagnostics = replace(
                 diagnostics,
@@ -2113,7 +2140,6 @@ class PixelizedImageProbModelOperator(ck.Module):
         if self._unstructured:
             diagnostics = replace(
                 diagnostics,
-                source_regularization_energy=float(details.source_energy),
                 gradient_valid=(
                     bool(diagnostics.evidence_valid and result.solver_info.gradient_valid)
                     if self.solver_type == "pnpg"

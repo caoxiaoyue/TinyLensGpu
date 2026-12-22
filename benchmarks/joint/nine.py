@@ -18,18 +18,17 @@ def main(output):
     print('case standard min_light_eigenvalue objective kkt gap logdet score')
     for i, theta in enumerate(model.nine()):
         design, reg, lam, pos = map(np.asarray, render(theta))
-        h, b, a, y = ref.normal(design, reg, lam, data, noise)
+        h, b, a, y = ref.normal(design, reg, lam, data, noise, eps=model.eps_reg)
         x = ref.chol_nnls(h, b)
         n = len(reg)
-        ld = ref.augmented_light_logdet(h, a, n)
-        score = ref.score(h, a, y, reg, lam, x, noise, pos, half_h=ld)
+        ld, score = ref.source_score(h, a, y, reg, lam, x, noise, pos)
         grad = h @ x - b
         mu = np.where(x == 0, np.maximum(grad, 0), 0)
         gap = x @ mu + 0.5 * (grad-mu) @ np.linalg.solve(h, grad-mu)
         light = design[:, n:] / noise[:, None]
-        c = light.T @ light + np.eye(light.shape[1], dtype='f') * 1e-6
+        c = light.T @ light + np.eye(light.shape[1], dtype='f') * model.eps_reg
         eigen = np.linalg.eigvalsh(c.astype(float))[0]
-        energy = ref.energy(a, y, reg.astype(float), lam, x)
+        energy = ref.energy(a, y, reg.astype(float), lam, x, eps=model.eps_reg)
         kkt = ref.certify(h, b, x)
         value = float(standard(theta))
         print(i, value, eigen, energy, kkt, gap, 2*ld, score, flush=True)

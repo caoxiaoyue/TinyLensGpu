@@ -1852,15 +1852,11 @@ def test_dense_zspace_congruence_envelopes_and_diagnostics(envelope, solver, joi
             resid = (np.asarray(model.data_1d) - design @ vec_ref) / np.asarray(model.noise_1d)
             chi2_ref = float(np.sum(resid ** 2))
             s_ref = vec_ref[:n_s]
-            a_ref = vec_ref[n_s:]
-            log_prior_ref = (
-                n_s * np.log(lam) + np.linalg.slogdet(R_phys)[1] + n_l * np.log(model.eps_reg)
-            )
+            log_prior_ref = n_s * np.log(lam) + np.linalg.slogdet(R_phys)[1]
             logz_joint_ref = -0.5 * (
                 chi2_ref
                 + lam * float(s_ref @ R_phys @ s_ref)
-                + model.eps_reg * float(np.sum(a_ref ** 2))
-                + float(np.linalg.slogdet(H_s)[1])
+                + float(np.linalg.slogdet(H_s[:n_s, :n_s])[1])
                 - log_prior_ref
                 + float(np.sum(np.log(np.asarray(model.noise_1d) ** 2)))
                 + model.data_1d.size * np.log(2.0 * np.pi)

@@ -76,6 +76,10 @@ with the suffix `.source.pkl`. A posterior alone cannot reconstruct a fit.
 
 The dense Stage M, joint Stage B and split M1/M2 workflows compare the
 current likelihood with the saved objective before reusing a posterior.
+For fits with lens light, the objective must record the same `evidence_mode`
+and `lens_light_regularization`. A stage cache missing the mode requires a
+refit, even though `replay_source_fit` can still evaluate an older fitted
+point using the historical `joint` convention.
 Changing a strength prior, image, mask, PSF, integration factor or upstream
 model can require a refit. For a missing or mismatched objective, keep
 the historical output and run in a fresh directory without `--skip-done`.

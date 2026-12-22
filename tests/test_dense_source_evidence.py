@@ -233,7 +233,8 @@ def test_trial_normalization_matches_fresh_fixed_mass_fit(vary):
 @pytest.mark.parametrize("solver", ["nnls", "cholesky"])
 @pytest.mark.parametrize("joint", [True, False])
 @pytest.mark.parametrize("weighting", ["derivative", "node"])
-def test_dense_joint_physical_fit(solver, joint, weighting):
+@pytest.mark.parametrize("mode", ["source_only", "joint"])
+def test_dense_joint_physical_fit(solver, joint, weighting, mode):
     """Compare with an augmented least-squares solve in physical units."""
     with jax.experimental.enable_x64():
         lights = [
@@ -252,6 +253,7 @@ def test_dense_joint_physical_fit(solver, joint, weighting):
             solver_type=solver,
             lens_light=lights,
             lens_light_regularization=epsilon,
+            evidence_mode=mode,
         )
         result, diag = fit.evaluate_with_diagnostics(include_components=True)
         design, _ = fit.sim_obj.design_matrix(source_bbox=result.source_bbox)
@@ -279,6 +281,8 @@ def test_dense_joint_physical_fit(solver, joint, weighting):
             expected = np.linalg.lstsq(augmented, target, rcond=None)[0]
             tol = 1e-10
         s, a = expected[:16], expected[16:]
+        assert diag.evidence_mode == mode
+        count = n if mode == "joint" else 16
         assert diag.valid and diag.evidence_valid
         np.testing.assert_allclose(result.source_pixels, s, atol=tol, rtol=tol)
         if joint:
@@ -295,15 +299,15 @@ def test_dense_joint_physical_fit(solver, joint, weighting):
             (diag.normalized_residuals[~MASK], residual),
             (diag.chi2, residual @ residual),
             (diag.source_regularization_energy, s @ r @ s),
-            (diag.lens_light_regularization_energy, epsilon * (a @ a)),
+            (diag.lens_light_regularization_energy, epsilon * (a @ a) if mode == "joint" else 0),
         ):
             np.testing.assert_allclose(actual, reference, rtol=tol, atol=tol)
 
         # Only source variables change units. Both full determinants acquire
         # the same Jacobian, even with active non-negativity constraints.
         jacobian = 2 * np.log(d).sum()
-        log_prior = np.linalg.slogdet(prior)[1]
-        log_curvature = np.linalg.slogdet(f.T @ f + prior)[1]
+        log_prior = np.linalg.slogdet(prior[:count, :count])[1]
+        log_curvature = np.linalg.slogdet((f.T @ f + prior)[:count, :count])[1]
         np.testing.assert_allclose(diag.scaled_prior_logdet, log_prior - jacobian)
         np.testing.assert_allclose(
             diag.scaled_curvature_logdet, log_curvature - jacobian
@@ -319,4 +323,7 @@ def test_dense_joint_physical_fit(solver, joint, weighting):
         fitted = np.r_[result.source_pixels, result.lens_amplitudes] if joint else result.source_pixels
         gap = np.linalg.norm(augmented @ fitted - target) ** 2 - np.linalg.norm(augmented @ expected - target) ** 2
         assert -1e-10 <= gap <= tol
+        if mode == "source_only":
+            score += 0.5 * epsilon * np.sum(fitted[16:] ** 2)
         np.testing.assert_allclose(result.log_evidence, score - 0.5 * gap, atol=1e-7, rtol=1e-10)
+        np.testing.assert_allclose(fit(), result.log_evidence, atol=1e-8)
