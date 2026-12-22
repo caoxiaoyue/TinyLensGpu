@@ -15,19 +15,20 @@ def register():
             (gpu.DIR / "gpu_kernels.cu").read_bytes(),
             (HERE / "single.cu").read_bytes(),
             (HERE / "joint.cu").read_bytes(),
+            (HERE / "compact.cu").read_bytes(),
 
         ]
     )
     return load(
         HERE / "bridge.cc",
         src,
-        ["Score", "Packed", "Single", "Rotated", "Basis"],
+        ["Score", "Packed", "Single", "Rotated", "Basis", "PredictSet"],
     )
 
 
 def can_predict():
     """A small signed sweep needs 64 KiB of opt-in shared memory per block."""
-    return False
+    return bool(register().can_predict())
 
 
 def basis(l, noise, eps, low=None):

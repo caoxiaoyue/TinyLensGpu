@@ -74,7 +74,10 @@ def adaptive_step(n, cap, start=False):
                     return guess(x, y, z, initial=True)
                 if start and 256 <= n <= 1024 and (w > cap or w == half) and cap < n:
                     seed = guess_dense(x, y, z)
-                    return seed
+                    if (batch and w < half) or not bridge.can_predict():
+                        return seed
+                    from .signed import anchored
+                    return anchored(seed, y, z, half)
                 if w == half and cap < n:
                     return complementary(x, y, z, w)
                 q = step(x, y, z, w)

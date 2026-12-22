@@ -10,7 +10,9 @@ using Fo = ffi::ResultBuffer<ffi::F32>;
 using Io = ffi::ResultBuffer<ffi::S32>;
 static CUmodule mod;
 static CUcontext ctx;
-static CUfunction metricK, totalK, revealK, signReveal;
+static CUfunction metricK, totalK, revealK, signReveal, smallK, testK;
+static int enough_memory = 0;
+extern "C" int can_predict() { return enough_memory; }
 static CUfunction fusedK, rapidK, signedK, signedUp;
 static CUfunction lateK, lateReveal, pairedK;
 static CUfunction idsK, packK;
@@ -54,6 +56,13 @@ extern "C" int init(const char *path) {
         INIT(cuModuleGetFunction(&lateK, mod, "latePanel32"));
         INIT(cuModuleGetFunction(&pairedK, mod, "doublePanel"));
         INIT(cuModuleGetFunction(&lateReveal, mod, "revealLate"));
+        INIT(cuModuleGetFunction(&smallK, mod, "compactSolveFaces"));
+        INIT(cuModuleGetFunction(&testK, mod, "compactAssess"));
+        int optin = 0;
+        INIT(cuDeviceGetAttribute(&optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev));
+        if (optin >= 128 * 128 * 4 + 2048)
+            enough_memory = cuFuncSetAttribute(smallK, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                               128 * 128 * 4) == CUDA_SUCCESS;
         INIT(cuModuleGetFunction(&metricK, mod, "scoreTerms"));
         INIT(cuModuleGetFunction(&totalK, mod, "scoreTotal"));
         return 0;
@@ -255,4 +264,31 @@ static ffi::Error score(CUstream stream, F design, F reg, F data, F noise, F x, 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     Score, score, BIND.Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Arg<F>().Ret<F>().Ret<F>(),
     CB);
+
+static ffi::Error predictSet(CUstream stream, F H, F c, F scales, Io jobs, Io meta, Fo y, Fo u,
+                             int rounds) {
+    CHECK(enough_memory && c.dimensions().size() > 0);
+    int n = c.dimensions().back();
+    CHECK(n > 0 && n <= 8192 && c.element_count() <= 2147483647 / n);
+    int batch = c.element_count() / n;
+    CHECK(rounds > 0 && rounds <= 32 && batch <= 65535 && H.element_count() == size_t(batch) * n * n &&
+          c.element_count() == scales.element_count() && jobs->element_count() == c.element_count() &&
+          y->element_count() == c.element_count() && u->element_count() == c.element_count() &&
+          meta->element_count() == size_t(batch) * 130);
+    if (!batch)
+        return ffi::Error::Success();
+    auto a = H.typed_data(), r = c.typed_data(), d = scales.typed_data(), s = y->typed_data(),
+         l = u->typed_data();
+    auto j = jobs->typed_data(), m = meta->typed_data();
+    for (int step = 0; step < rounds; ++step) {
+        void *args0[] = {&a, &r, &d, &n, &step, &j, &m, &s, &l};
+        void *args1[] = {&a, &r, &d, &n, &l, &m, &s, &j};
+        LAUNCH(smallK, batch, 1, 384, 128 * 128 * 4, args0);
+        LAUNCH(testK, (n + 31) / 32, batch, 256, 0, args1);
+    }
+    return ffi::Error::Success();
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PredictSet, predictSet,
+    BIND.Arg<F>().Arg<F>().Arg<F>().Ret<I>().Ret<I>().Ret<F>().Ret<F>().Attr<int32_t>("rounds"), CB);
 

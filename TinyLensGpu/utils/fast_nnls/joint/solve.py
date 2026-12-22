@@ -7,19 +7,7 @@ from . import bridge
 from .core import (assemble as assemble, audit, f32, reduced, State, System, sym, tiny, initial_state)
 from .adaptive import adaptive_step
 
-def implied_free(sys):
-    """Rows whose lower bound follows from the signs of the other equations.
-
-    Each such row has zero cross block, nonpositive off-diagonal entries and
-    nonnegative RHS. Holding the other, feasible coordinates fixed, its
-    unconstrained scalar optimum is >=0. Joint elimination of all these
-    rows is also safe: their principal matrix is an SPD M-matrix.
-    No data/regularization row or determinant factor is discarded.
-    """
-    A, B, _, f, _ = sys
-    i = jnp.arange(len(f))
-    offpos = jnp.any((A > 0.0) & (i[:, None] != i[None, :]), axis=1)
-    return (f >= 0.0) & ~offpos & jnp.all(B == 0.0, axis=1)
+from .signed import implied_free
 
 
 def pdas(sys, red, cap, max_steps, safeguard=False):
