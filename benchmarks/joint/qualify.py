@@ -51,3 +51,9 @@ if __name__ == '__main__':
     for side in [5, 30]:
         m = build(n=side, m=3, smin=.15, cls=Capture, options=options)
         check(m, [m.point()], True)
+    m = build(cls=Capture, options=options)
+    check(m, m.nine(), False)
+    invalid = jnp.asarray(m.point(log_lambda_reg=np.nan))
+    result, diag = m.evaluate_with_diagnostics(invalid)
+    assert not diag.valid and diag.invalid_reason and not result.solver_info.converged
+    assert np.isneginf(jax.jit(m)(invalid))

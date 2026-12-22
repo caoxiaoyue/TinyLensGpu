@@ -1,225 +1,237 @@
-"""GPU source sweep with original-coordinate lens-light passive-set pivots."""
-
-from typing import NamedTuple
+"""Coupled face refinement and safeguarded full-width recovery."""
 import jax
-import jax.numpy as jnp
 from jax import lax
+import jax.numpy as jnp
 from .. import gpu
 from . import bridge
+from .core import (assemble as assemble, audit, f32, reduced, State, System, sym, tiny, initial_state, step)
 
-f32 = jnp.float32
+def implied_free(sys):
+    """Rows whose lower bound follows from the signs of the other equations.
 
-
-def sym(a):
-    return (a + a.T) * 0.5
-
-
-class System(NamedTuple):
-    """Source Gram A, cross term B with the whitened light basis, packed
-    light triangular factor/inverse R, and two data projections f and g.
-    R stores [R_high, R_low, inverse_high, inverse_low] in four FP32 planes.
+    Each such row has zero cross block, nonpositive off-diagonal entries and
+    nonnegative RHS. Holding the other, feasible coordinates fixed, its
+    unconstrained scalar optimum is >=0. Joint elimination of all these
+    rows is also safe: their principal matrix is an SPD M-matrix.
+    No data/regularization row or determinant factor is discarded.
     """
-
-    A: jax.Array
-    B: jax.Array
-    R: jax.Array
-    f: jax.Array
-    g: jax.Array
+    A, B, _, f, _ = sys
+    i = jnp.arange(len(f))
+    offpos = jnp.any((A > 0.0) & (i[:, None] != i[None, :]), axis=1)
+    return (f >= 0.0) & ~offpos & jnp.all(B == 0.0, axis=1)
 
 
-class Inversion(NamedTuple):
-    """x contains source pixels followed by the original MGE amplitudes.
-    halfdet is 0.5*logdet(H_full). nbound is the peak trial set size.
-    steps includes the signed predictor rounds on the anchor path.
-    retry records 0 direct, 3 face correction, 2 free solve, or 1 wide solve.
-    Never use x or halfdet for inference unless success is true.
-    """
+def pdas(sys, red, cap, max_steps, safeguard=False):
+    G, _, p, *_ = red
+    init = initial_state(sys, red)
+    implied = implied_free(sys)
 
-    x: jax.Array
-    halfdet: jax.Array
-    steps: jax.Array
-    pivots: jax.Array
-    kkt: jax.Array
-    gap: jax.Array
-    nbound: jax.Array
-    success: jax.Array
-    retry: jax.Array
-
-
-@jax.default_matmul_precision("highest")
-def assemble(design, reg, lam, data, noise, eps=1.0e-6, *, low=None):
-    n = reg.shape[0]
-    if (
-        design.ndim != 2
-        or reg.shape != (n, n)
-        or not 0 < n <= 8192
-        or data.shape != (design.shape[0],)
-        or noise.shape != data.shape
-    ):
-        raise ValueError(
-            "Expected [pixels, n + m], a square source prior and one image and noise vector"
+    def respect(nxt, prev):
+        mask = nxt.mask & ~implied
+        return nxt._replace(
+            mask=mask,
+            peak=jnp.maximum(prev.peak, mask.sum(dtype=jnp.int32)),
+            changed=jnp.any(mask != prev.mask),
         )
-    if any(t.dtype != f32 for t in (design, reg, data, noise)):
-        raise ValueError("The source kernel takes FP32 arrays.")
-    F = design[:, :n] / noise[:, None]
-    Q, R = bridge.basis(design[:, n:], noise, eps, low)
-    y = data / noise
-    A = F.T @ F + reg * lam
-    f = F.T @ y
-    B = F.T @ Q
-    g = Q.T @ y
-    return System(sym(A), B, R, f, g)
 
-
-tiny = bridge.tiny
-
-
-@jax.default_matmul_precision("highest")
-def reduced(sys, refine=0):
-    A, B, R, f, g = sys
-    G, diag = bridge.inverse(A, 2)
-    G = sym(G)
-    V = G @ B
-    p = G @ f
-    for _ in range(refine):
-        p = p + G @ gpu.residual(A, p, f, compensated=True)
-        V = V + G @ (B - A @ V)
-    S = jnp.eye(len(g), dtype=f32) - sym(B.T @ V)
-    r = g - B.T @ p
-    return G, V, p, S, r, diag
-
-
-class State(NamedTuple):
-    i: jax.Array
-    mask: jax.Array
-    s: jax.Array
-    a: jax.Array
-    t: jax.Array
-    eta: jax.Array
-    lam: jax.Array
-    pivots: jax.Array
-    peak: jax.Array
-    ok: jax.Array
-    changed: jax.Array
-
-
-def update(k, I, s, a, t, eta, l, pivots, it, peak, ok, G, cap):
-    d = lax.rsqrt(jnp.diag(G))
-    add = s * d < -1.0e-5
-    drop = l / d < -1.0e-5
-    new = jnp.where(I, ~drop, add)
-    nz = new.sum(dtype=jnp.int32)
-    ok = ok & (it >= 0) & (nz <= cap)
-    return State(
-        k,
-        new,
-        jnp.where(I, 0.0, s),
-        a,
-        t,
-        eta,
-        l,
-        pivots + it,
-        jnp.maximum(nz, peak),
-        ok,
-        jnp.any(new != I),
+    mask = init.mask & ~implied
+    init = init._replace(
+        mask=mask, peak=mask.sum(dtype=jnp.int32), changed=jnp.any(mask)
     )
 
+    def cond(state):
+        return (state.i < max_steps) & state.ok & state.changed
 
-def step(state, sys, red, cap):
+    def advance(state, system, factors):
+        return step(state, system, factors, cap)
+
+    if safeguard:
+        # Block pivoting can cycle, even in FP64. After the violation count
+        # stalls, change only the worst standardized infeasible coordinate.
+        def pivot(args):
+            state, best, left = args
+            nxt = respect(advance(state, sys, red), state)
+            bad = state.mask != nxt.mask
+            count = bad.sum(dtype=jnp.int32)
+            improved = count < best
+            d = lax.rsqrt(G.diagonal())
+            margin = jnp.where(state.mask, nxt.lam / d, nxt.s * d)
+            worst = jnp.argmin(jnp.where(bad, margin, jnp.inf))
+            single = (jnp.arange(len(p)) == worst) & bad
+            change = jnp.where(improved | (left > 0), bad, single)
+            updated = state.mask ^ change
+            nxt = nxt._replace(
+                mask=updated, peak=jnp.maximum(nxt.peak, updated.sum(dtype=jnp.int32))
+            )
+            return nxt, jnp.minimum(best, count), jnp.where(improved, 3, left - 1)
+
+        return lax.while_loop(
+            lambda a: cond(a[0]), pivot, (init, jnp.int32(len(p) + 1), jnp.int32(3))
+        )[0]
+    return lax.while_loop(cond, lambda z: respect(advance(z, sys, red), z), init)
+
+
+def correct_face(sys, red, out):
+    """One coupled residual correction without refactoring all n sources.
+
+    Use the free principal matrix if it is smaller; otherwise use G_II and
+    recover the restricted inverse via a Schur downdate. Only the RHS is a
+    residual. The foreground still has all of its original constraints.
+    """
+    A, B, R, f, g = sys
     G, V, p, S, r, _ = red
-    mat, z, ids = bridge.pack(G, state.mask, V, p, cap)
+    n, m = len(f), len(g)
+    s = out.x[:n]
+    a = out.x[n:]
+    t = R[0] @ a
+    fixed = (s <= 0) & ~implied_free(sys)
+    primal = fixed.sum() > n // 2
+    use = fixed ^ primal
+    rhs = jnp.where(fixed, 0.0, gpu.residual(A, s, f, compensated=True) - B @ t)
+    v = G @ rhs
+    h = t + (B.T @ s - g)
+    sign = jnp.where(primal, -1.0, 1.0)
+    C = jnp.where(primal, A, G)
+    W = jnp.where(primal, B, V)
+    b = jnp.where(primal, rhs, v)
+    width = min(n, 32 * ((n + 63) // 64))
+    mat, z, ids = bridge.pack(C, use, W, b, width)
     inv, _ = bridge.inverse(mat, 2)
     u = sym(inv) @ z
-    w = z.T @ u
-    m = len(r)
-    a, t, eta, it = tiny(sys.R, sym(S + w[:m, :m]), r + w[:m, m], state.a)
-    rhs = jnp.pad(t, (0, z.shape[1] - m)).at[m].set(-1.0)
-    l = jnp.zeros_like(p).at[ids].set(u @ rhs, mode="drop", indices_are_sorted=True)
-    s = p - V @ t + G @ l
-    return update(
-        state.i + 1,
-        state.mask,
-        s,
-        a,
-        t,
+    H = z.T @ u
+    K = sym(jnp.where(primal, jnp.eye(m, dtype=f32), S) + sign * H[:m, :m])
+    target = K @ t - h + sign * H[:m, m] - jnp.where(primal, 0.0, B.T @ v)
+    a1, t1, eta, it = tiny(R, K, target, a)
+    dt = t1 - t
+    mult = u @ jnp.pad(dt, (0, z.shape[1] - m)).at[m].set(-1.0)
+    q = jnp.zeros_like(f).at[ids].set(mult, mode="drop", indices_are_sorted=True)
+    s1 = jnp.where(fixed, 0.0, s + jnp.where(primal, -q, v - V @ dt + G @ q))
+    state = State(
+        out.steps + 1,
+        fixed,
+        s1,
+        a1,
+        t1,
         eta,
-        l,
-        state.pivots,
-        it,
-        state.peak,
-        state.ok,
-        G,
-        len(p),
+        q,
+        out.pivots + it,
+        out.nbound,
+        it >= 0,
+        jnp.bool_(False),
     )
+    checks = audit(sys, red, state, 3)
+    return jax.tree.map(lambda x, y: jnp.where(out.success, x, y), out, checks)
 
 
-def pdas(sys, red, cap, max_steps):
-    G, V, p, S, r, diag = red
-    a, t, eta, it = tiny(sys.R, S, r)
-    s = p - V @ t
-    init = update(
-        jnp.int32(0),
-        jnp.zeros_like(s, dtype=bool),
-        s,
-        a,
-        t,
-        eta,
-        jnp.zeros_like(p),
-        jnp.int32(0),
-        it,
-        jnp.int32(0),
-        jnp.bool_(True),
-        G,
-        len(p),
-    )
-    return lax.while_loop(
-        lambda z: (z.i < max_steps) & z.ok & z.changed,
-        lambda z: step(z, sys, red, cap), init,
-    )
-
-
-@jax.default_matmul_precision('highest')
-def solve(sys):
-    red = reduced(sys, refine=1)
-    return audit(sys, red, pdas(sys, red, len(sys.f), 20))
-
-
-def audit(sys, red, state, retry=0):
+def polish(sys, red, base):
+    """Re-solve the free source system. Re-evaluate all light constraints."""
     A, B, R, f, g = sys
-    G, V, p, S, r, diag = red
-    s = jnp.maximum(state.s, 0.0)
-    a, t, eta = state.a, state.t, state.eta
-    gs = B @ t - gpu.residual(A, s, f, compensated=True)
-    gz = t + (B.T @ s - g)
-    d = lax.rsqrt(A.diagonal())
-    U = R[0] * lax.rsqrt(jnp.sum(R[0] ** 2, axis=0))
-    e = jnp.linalg.norm(R[0], axis=0)
-    sres = jnp.minimum(s / d, gs * d)
-    ares = jnp.minimum(a * e, U.T @ gz)
-    scale = jnp.maximum(jnp.max(jnp.abs(f * d)), jnp.max(jnp.abs(U.T @ g)))
-    kkt = jnp.maximum(jnp.max(abs(sres)), jnp.max(abs(ares))) / jnp.maximum(
-        scale, 1.0e-20
-    )
-    # The tiny solve returns eta = R^-T * mu_l, with mu_l dual feasible
-    # and a^T mu_l = 0. Full-space gap includes BOTH residual blocks.
-    dual = jnp.where(s / d < gs * d, gs, 0.0)
-    r0 = gs - dual
-    err = gz - eta - V.T @ r0
-    invS, diagS = gpu.sweep(S)
-    gap = s @ dual + 0.5 * (r0 @ (G @ r0) + err @ (invS @ err))
-    ld = jnp.log(diag).sum() + jnp.log(R[0].diagonal()).sum() + jnp.log(diagS).sum()
-    y = jnp.concatenate([s, a])
-    success = (
-        state.ok
-        & jnp.isfinite(ld)
-        & jnp.all(jnp.isfinite(y))
-        & jnp.all(a >= 0.0)
-        & (kkt <= 2.0e-6)
-        & (gap <= 2.0e-4)
-        & (gap >= 0.0)
-    )
-    return Inversion(
-        y, ld, state.i, state.pivots, kkt, gap, state.peak, success, jnp.int32(retry)
-    )
+    n = len(f)
+    implied = implied_free(sys)
+
+    def body(carry):
+        it, free, out = carry
+        Af = jnp.where(free[:, None] & free[None, :], A, jnp.eye(n, dtype=f32))
+        Bf = jnp.where(free[:, None], B, 0.0)
+        ff = jnp.where(free, f, 0.0)
+        G, V, p, S, r, _ = reduced(System(Af, Bf, R, ff, g), 1)
+        a, t, eta, c = tiny(R, S, r, out.x[n:])
+        s = p - V @ t
+        s += G @ (gpu.residual(Af, s, ff, compensated=True) - Bf @ t)
+        # Refine both blocks together. The source-only correction above can
+        # perturb B_f.T@s at large lambda. Eliminate the free source increment
+        # from the residual equations and re-solve the original light cone.
+        v = G @ (gpu.residual(Af, s, ff, compensated=True) - Bf @ t)
+        gz = t + (Bf.T @ s - g)
+        a, t1, eta, c1 = tiny(R, S, S @ t - gz - Bf.T @ v, a)
+        s = s + v - V @ (t1 - t)
+        t = t1
+        dual = B @ t - gpu.residual(A, s, f, compensated=True)
+        next_free = implied | jnp.where(free, s > 0.0, dual < 0.0)
+        state = State(
+            out.steps + 1,
+            ~free,
+            jnp.where(free, s, 0.0),
+            a,
+            t,
+            eta,
+            dual,
+            out.pivots + c + c1,
+            out.nbound,
+            (c >= 0) & (c1 >= 0),
+            jnp.any(next_free != free),
+        )
+        nxt = audit(sys, red, state, 2)
+        return it + 1, next_free, nxt
+
+    carry = (jnp.int32(0), implied | (base.x[:n] > 0), base)
+    _, _, out = lax.while_loop(lambda v: (v[0] < 12) & ~v[-1].success, body, carry)
+    return out
 
 
+@jax.default_matmul_precision("highest")
+def recover(sys, red, out):
+    def large(_):
+        wide = pdas(sys, red, len(sys.f), 96, safeguard=True)
+        test = audit(sys, red, wide, 1)
+        return test._replace(success=test.success & ~wide.changed)
+
+    near = polish(sys, red, out)
+
+    def fallback(_):
+        wide = large(None)
+        return lax.cond(
+            wide.success, lambda _: wide, lambda _: polish(sys, red, wide), None
+        )
+
+    return lax.cond(near.success, lambda _: near, fallback, None)
+
+
+def route_one(sys, red, out):
+    return lax.cond(out.success, lambda _: out, lambda _: recover(sys, red, out), None)
+
+
+@jax.custom_batching.custom_vmap
+def route(sys, red, out):
+    def slow(_):
+        near = correct_face(sys, red, out)
+        return route_one(sys, red, near)
+
+    return lax.cond(out.success, lambda _: out, slow, None)
+
+
+@route.def_vmap
+def rule(size, flags, sys, red, out):
+    args = jax.tree.map(
+        lambda x, f: x if f else jnp.broadcast_to(x, (size,) + x.shape),
+        (sys, red, out),
+        tuple(flags),
+    )
+
+    def slow(values):
+        x, y, z = values
+        near = jax.vmap(correct_face)(x, y, z)
+
+        def last(t):
+            return lax.map(lambda u: route_one(*u), t)
+
+        return lax.cond(jnp.all(near.success), lambda t: t[2], last, (x, y, near))
+
+    final = lax.cond(jnp.all(args[2].success), lambda t: t[2], slow, args)
+    return final, jax.tree.map(lambda _: True, final)
+
+
+def solve_reduced(sys, red, cap, max_steps=20, retry=True):
+    state = pdas(sys, red, cap, max_steps, safeguard=True)
+    out = audit(sys, red, state)
+    out = out._replace(success=out.success & ~state.changed)
+    return route(sys, red, out) if retry else out
+
+
+@jax.default_matmul_precision("highest")
+def solve(sys, *, cap=None, max_steps=20, refine=1, retry=True):
+    if cap is None:
+        cap = len(sys.f)
+    if not 1 <= cap <= 8192 or max_steps < 0 or refine < 0:
+        raise ValueError("Invalid source work-space size or iteration count.")
+    return solve_reduced(sys, reduced(sys, refine), cap, max_steps, retry)
