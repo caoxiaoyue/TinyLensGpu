@@ -13,6 +13,7 @@ from jax import jit, Array
 from typing import Optional, Tuple, Union
 
 from ...PhysicalModel.LensImage.composite import PhysicalModel
+from ...PhysicalModel.LensImage.Parametric.Light.gaussian import GaussianEllipse
 from .config import SimulatorConfig
 from .results import SimulationResult
 from ...utils.linear_solver import LinearSolver, prepare_linear_system
@@ -68,7 +69,7 @@ class LensSimulator:
     sim_config : SimulatorConfig
         Configuration for grid, PSF, sub-sampling, and masks.
     solver_type : str, optional
-        Linear solver type for intensity parameters ('nnls' or 'normal'), by default 'nnls'.
+        Intensity solver: 'nnls' (automatic), 'fast_nnls', 'jaxnnls' or 'normal'.
 
     """
 
@@ -88,21 +89,24 @@ class LensSimulator:
         sim_config : SimulatorConfig
             Configuration for grid, PSF, sub-sampling, and masks.
         solver_type : str, optional
-            Linear solver type for intensity parameters ('nnls' for non-negative least squares,
-            'normal' for standard least squares), by default 'nnls'.
+            'nnls' automatically accelerates all-Gaussian light models on
+            supported CUDA devices. 'fast_nnls' requires CUDA, 'jaxnnls'
+            forces the legacy solver, and 'normal' is unconstrained.
         
         Raises
         ------
         ValueError
-            If solver_type is not 'nnls' or 'normal'.
+            If solver_type is not a supported intensity solver.
         """
         self.phys_model = phys_model
         self.sim_config = sim_config
         self.solver_type = solver_type
 
-        if self.solver_type not in ['nnls', 'normal']:
-            raise ValueError("solver_type must be either 'nnls' or 'normal'")
-
+        # Preserve the legacy fit for non-MGE and mixed light families.
+        if solver_type == 'nnls':
+            lights = [*phys_model.source_light, *phys_model.lens_light]
+            if not lights or not all(isinstance(light, GaussianEllipse) for light in lights):
+                solver_type = 'jaxnnls'
         self.linear_solver = LinearSolver(solver_type)
 
         self.xgrid_sub = jnp.array(self.sim_config.xgrid_sub_1d)

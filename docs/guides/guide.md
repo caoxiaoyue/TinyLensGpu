@@ -166,8 +166,32 @@ from its own directory so its relative data paths resolve correctly.
 
 - **Common tuning knobs**
   - `nsub`: 1 (fast) → 3+ (high accuracy)
-  - `solver_type`: `nnls` (physical, slightly slower), `normal` (fast, may produce negatives)
+  - Parametric `solver_type`: `nnls` (non-negative, automatic), `fast_nnls`
+    (require CUDA), `jaxnnls` (legacy interior point), `normal` (unconstrained)
   - `position_likelihood`: optional block enforcing consistency between observed image positions
+
+- **Parametric Gaussian amplitudes**
+
+  With `use_linear=True`, `solver_type="nnls"` selects Fast NNLS when all
+  source and foreground light profiles are `GaussianEllipse` and the design
+  and data are FP32 with 1–128 columns in total. This includes lens-only MGE.
+  Mixed light families keep the legacy solver. Select one NVIDIA GPU before
+  starting Python (e.g. `CUDA_VISIBLE_DEVICES=0`). The first solve uses the
+  same JAX FFI, CUDA 12 NVRTC and g++ setup as dense CUDA inversion. Auto
+  uses `jaxnnls` if unavailable, including on CPU or with FP64 designs.
+  Use `fast_nnls` to require acceleration rather than silently changing
+  algorithms. A numerical failure returns nonfinite amplitudes and is
+  rejected by the likelihood, not retried with another solver.
+
+  Fast NNLS uses FP32 partial dot products, FP64 accumulation and principal
+  pivots, and FP32 outputs. It preserves Gaussian flux units and the existing
+  augmented rows. For augmented design `A`, it adds `1.5e-7 * diag(A.T @ A)`
+  to the curvature. This differs from the legacy stabilization and can change
+  highly degenerate fits. Pin `solver_type="jaxnnls"` to replay an older fit.
+  `jax.jit(jax.vmap(jax.value_and_grad(model)))` supports first-order reverse
+  derivatives on the current free set; derivatives can change at a binding
+  transition. This path does not change PSF convolution, pixelized-source
+  NNLS or joint Block-Schur solves.
 
 - **Pixelized source defaults and migration**
 

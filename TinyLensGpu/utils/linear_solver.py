@@ -91,8 +91,10 @@ def solve_linear_system(A_mat: Array, D_vec: Array, solver_type: str = 'nnls') -
         Design matrix.
     D_vec : Array, shape [m]
         Data vector.
-    solver_type : {'nnls', 'normal'}
-        'nnls' enforces non-negativity; 'normal' uses standard least squares.
+    solver_type : {'nnls', 'fast_nnls', 'jaxnnls', 'normal'}
+        'nnls' automatically selects small-design CUDA NNLS when eligible.
+        'fast_nnls' requires it, 'jaxnnls' selects the legacy interior-point
+        solver and 'normal' uses unconstrained least squares.
 
     Returns
     -------
@@ -101,19 +103,35 @@ def solve_linear_system(A_mat: Array, D_vec: Array, solver_type: str = 'nnls') -
     residuals : float or None
         Residuals for NNLS, None for normal solver.
     """
-    if solver_type == 'nnls':
-        return fnnls_jax(A_mat, D_vec)
     if solver_type == 'normal':
         return solve_linear(A_mat, D_vec), None
-    raise ValueError("solver_type must be either 'nnls' or 'normal'")
+    if solver_type == 'jaxnnls':
+        return fnnls_jax(A_mat, D_vec)
+    if solver_type not in ('nnls', 'fast_nnls'):
+        raise ValueError(f'Expected solver_type in {_SOLVERS}, got {solver_type!r}')
+
+    from .fast_nnls import mge
+
+    A_mat, D_vec = jnp.asarray(A_mat), jnp.asarray(D_vec)
+    auto = solver_type == 'nnls'
+    reason = mge.unavailable(A_mat, D_vec)
+    if reason is not None:
+        if not auto:
+            raise ValueError(f'fast_nnls: {reason}')
+        return fnnls_jax(A_mat, D_vec)
+    x = mge.coefficients(A_mat, D_vec, auto)
+    return x, jnp.linalg.norm(A_mat @ x - D_vec)
+
+
+_SOLVERS = ('nnls', 'fast_nnls', 'jaxnnls', 'normal')
 
 
 class LinearSolver:
     """Lightweight solver that remembers solver_type between calls."""
 
     def __init__(self, solver_type: str = 'nnls') -> None:
-        if solver_type not in ['nnls', 'normal']:
-            raise ValueError("solver_type must be either 'nnls' or 'normal'")
+        if solver_type not in _SOLVERS:
+            raise ValueError(f'Expected solver_type in {_SOLVERS}, got {solver_type!r}')
         self.solver_type = solver_type
 
     def solve(self, A_mat: Array, D_vec: Array) -> Tuple[Array, Optional[float]]:

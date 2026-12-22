@@ -8,4 +8,4 @@ Run commands from the selected directory in the `tinylens_gpu` environment.
 | [slam_no_perturber](slam_no_perturber/README.md) | Fit a smooth Euclid VIS-like mock with SLaM. | `python euclid_slam_pipe.py` |
 | [slam_with_perturber](slam_with_perturber/README.md) | Fit a mock with an injected Pseudo-Jaffe subhalo and assess recovery. | `python euclid_slam_pipe.py` |
 
-For either SLaM example, run `python sim_euclid.py` first if you need to generate the mock. Each directory has its own `data/` and outputs. See the [perturber experiments](slam_with_perturber/experiments/README.md) for injection recovery and controls.
+For either SLaM example, run `python sim_euclid.py` first if you need to generate the mock. Each directory has its own `data/` and outputs. See the [matched comparison](slam_with_perturber/README.md#matched-comparison) for Mass-Control, Perturber-Search and mock recovery.

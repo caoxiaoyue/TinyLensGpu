@@ -47,7 +47,7 @@ class ImageProbModel(ck.Module):
     mask : array_like, optional
         Boolean mask array (True = masked out)
     solver_type : str, optional
-        Linear solver type: 'nnls' or 'normal' (default: 'nnls')
+        Linear solver: 'nnls' (automatic), 'fast_nnls', 'jaxnnls' or 'normal'.
     position_likelihood : dict, optional
         Position likelihood constraint configuration
 
@@ -102,7 +102,8 @@ class ImageProbModel(ck.Module):
         mask : Optional[Union[np.ndarray, Array]], optional
             Boolean mask where True indicates pixels to exclude from fitting, by default None.
         solver_type : str, optional
-            Linear solver type ('nnls' or 'normal'), by default 'nnls'.
+            Use 'nnls' for automatic MGE acceleration, 'fast_nnls' to require
+            CUDA, 'jaxnnls' for legacy NNLS, or 'normal' for a signed fit.
         position_likelihood : Optional[Dict], optional
             Configuration for position-based likelihood penalties (e.g. point source positions), by default None.
         """
@@ -148,7 +149,7 @@ class ImageProbModel(ck.Module):
             resolve_position_likelihood_attrs(self.position_like_config)
 
         # Precompute static flags for JIT-friendly branching
-        self._check_nnls = bool(self.use_linear and self.sim_obj.solver_type == "nnls")
+        self._check_nnls = bool(self.use_linear and self.sim_obj.solver_type != "normal")
 
     def get_dynamic_params(self):
         """
@@ -266,7 +267,7 @@ class ImageProbModel(ck.Module):
         Computes $\ln P(d|\theta) = -\frac{1}{2} \chi^2 + C$.
         If `use_linear=True`, this includes the implicit marginalization or maximization over linear parameters.
 
-        If `solver_type='nnls'`, a hard constraint is applied: if any linear parameter is negative,
+        For non-negative solvers, a hard constraint is applied: if any linear parameter is negative,
         the likelihood is set to $-\infty$.
 
         Returns

@@ -36,8 +36,8 @@ The PSF map and source truth map are shown in their own arcsec extents.
 `sim_euclid.py`. Run from this directory:
 
 ```bash
-python euclid_slam_pipe.py                      # dense, Cholesky
-python euclid_slam_pipe.py --backend operator   # operator, PCG + GMG
+python euclid_slam_pipe.py                      # dense, nnls
+python euclid_slam_pipe.py --backend operator   # operator, schur_apg
 ```
 
 `--backend` selects one backend from Pix-Src-1 through Refine-Mass. Init-Mass
@@ -47,14 +47,16 @@ can give different evidence and posterior estimates.
 
 | Backend | `--pixel-solver` (default first) | Default output directory |
 | --- | --- | --- |
-| `dense` (default) | `cholesky`, `nnls` | `output_slam_dense/` |
-| `operator` | `pcg`, `pnpg`, `schur_apg` | `output_slam_operator/` |
+| `dense` (default) | `nnls` | `output_slam_dense/` |
+| `operator` | `schur_apg`, `pnpg`, `pcg` | `output_slam_operator/` |
 
 `--pixel-preconditioner`, `--pixel-block-size`, `--evidence-logdet` and
 `--evidence-block-size` require `--backend operator`. If both runs use the
 same explicit `--out-dir`, `--skip-done` can reuse matching Init-Mass and
 Arc-Mask results, but switching backends recomputes and replaces the four
 pixelized checkpoints. Use separate directories to retain both runs.
+Init-Mass also checks the resolved NNLS solver, precision, relative ridge
+and solver version. Older checkpoints without these settings require a refit.
 
 The fit uses `image.fits`, `noise.fits` and `psf.fits` within an image-centered
 circle (`--r-out`, default 3.5 arcsec). Optional `contaminant_mask.fits` must
@@ -69,24 +71,27 @@ and `--skip-done` to resume completed checkpoints.
 
 The six stages are:
 
-1. **Init-Mass**: SIE + shear, shared-center 2-MGE lens light and MGE source
-   with NNLS. Exports the lens-light model and the lensed source-arc model.
-2. **Arc-Mask**: subtracts the Init-Mass lens light and builds an automated
-   arc mask from the residual. Solves initial image positions.
-3. **Pix-Src-1**: brightness-adaptive MixCDF pixelized source on the arc mask,
-   sampling SIE + shear (priors from the Init-Mass posterior) and a constant
-   `log_lambda_reg`. The adapt image is the Init-Mass lensed arc model.
-4. **Pix-Src-2**: fixed Pix-Src-1 SIE + shear; samples `log_lambda_reg` and
-   adaptive regularization `rho` with the Pix-Src-1 lensed source model as
-   adapt image.
-5. **Lens-Light**: fixed Pix-Src-1 mass and Pix-Src-2 source hyperparameters.
-   Fits double-Sersic lens light on the full circular data region jointly with
-   source pixels and lens-light amplitudes. Uses the Pix-Src-1 adapt image and
-   the Arc-Mask arc mask.
-6. **Refine-Mass**: rescales core noise from the Lens-Light residual and solves
-   image positions from Pix-Src-1. Samples EPL + shear on the full circle with
-   the Pix-Src-1 adapt image and fixed Pix-Src-2 source hyperparameters.
+1. **Init-Mass**: fits SIE + shear, an MGE source and two foreground MGE
+   groups with independent centers and ellipticities. Exports the lens light
+   and lensed source images from the same maximum-likelihood (ML) sample.
+2. **Arc-Mask**: uses the brightest pixel of the ML lens light as the lens
+   center, builds the arc mask from the lens-subtracted image and solves
+   initial image positions.
+3. **Pix-Src-1**: fixes both foreground groups to the Init-Mass ML geometry.
+   Samples SIE + shear with priors from Init-Mass and a constant
+   `log_lambda_reg`. The Init-Mass lensed source image guides the MixCDF grid.
+4. **Pix-Src-2**: keeps the same foreground geometry, fixes SIE + shear to
+   Pix-Src-1 medians and samples `log_lambda_reg` and `rho`. This and later
+   stages use the Pix-Src-1 lensed source model as the adapt image.
+5. **Lens-Light**: refits both MGE groups with the Pix-Src-1 mass and Pix-Src-2
+   source hyperparameters fixed. Exports the geometry and reconstructed images
+   from one ML sample so that swapping group labels cannot mix their parameters.
+6. **Refine-Mass**: rescales core noise from the Lens-Light ML residual and
+   solves image positions from Pix-Src-1. Samples EPL + shear with the Lens-Light
+   ML geometry and Pix-Src-2 source hyperparameters fixed.
 
-Pix-Src-1 and Pix-Src-2 fit directly on the arc mask after subtracting the
-Init-Mass lens light; the later stages use the full circular mask while keeping
-the arc mask as the source support.
+All pixelized stages fit the original image over the full circular fit mask.
+The arc mask guides the source grid, not the set of pixels scored. Each stage
+solves source pixels and foreground amplitudes jointly, even when the MGE
+geometry is fixed. `evidence_mode="source_only"` retains the full image
+residual but scores only the source regularization and source determinants.
