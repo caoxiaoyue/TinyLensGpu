@@ -1,4 +1,4 @@
-"""J0946 SLaM pipe regressions: position priors, data loading, comparison assembly, stage flow."""
+"""J0946 SLaM pipe regressions: bbox prior, data loading, comparison assembly, stage flow."""
 import importlib.util
 import json
 import sys
@@ -21,21 +21,36 @@ def pipe(examples_dir):
         sys.modules.pop(spec.name, None)
 
 
-def test_position_priors(pipe):
+def test_position_prior_bbox_only(pipe):
     mask = np.array([[0, 1, 1, 0], [1, 1, 1, 1], [0, 1, 0, 1]], bool)
     fit = np.zeros_like(mask)
     fit[0, 3] = True
     box = pipe.ArcBoundingBox(mask, fit, .1)
     assert box.x_bounds == pytest.approx((-.2, .1))
     assert box.y_bounds == pytest.approx((-.15, .15))
-    area = pipe.ArcPositionPrior(mask, fit, .1)
-    assert area.area == pytest.approx(.03)
-    y, x = np.mgrid[0:6, 0:4]
-    cube = np.column_stack(((y.ravel() + .5) / 6, np.full(y.size, .25), (x.ravel() + .5) / 4))
-    points = area.prior_wrapper(lambda a: 2 * a, ['center_y_subhalo', 'other', 'center_x_subhalo'])(cube)
-    counts, *_ = np.histogram2d(points[:, 0], points[:, 2], bins=mask.shape, range=[(-.15, .15), (-.2, .2)])
-    np.testing.assert_array_equal(counts, 8 * ~(mask | fit))
-    np.testing.assert_allclose(points[:, 1], .5)
+    assert box.metadata["kind"] == "uniform_arc_bbox_v1"
+    assert not hasattr(pipe, "ArcPositionPrior")
+
+
+@pytest.mark.parametrize("options", [
+    ["--pixel-solver", "cholesky"],
+    ["--free-n2"],
+    ["--position-prior", "arc-area"],
+])
+def test_removed_cli_options_rejected(pipe, monkeypatch, options):
+    monkeypatch.setattr(sys, "argv", ["slam_pipe.py", *options])
+    with pytest.raises(SystemExit) as exc:
+        pipe.parse_args()
+    assert exc.value.code == 2
+
+
+def test_j0946_defaults(pipe, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["slam_pipe.py"])
+    args = pipe.parse_args()
+    assert args.dpix == pytest.approx(0.05)
+    assert args.r_out == pytest.approx(2.5)
+    assert args.backend == "dense"
+    assert args.out_dir == pipe.ROOT / "output_slam_dense"
 
 
 @pytest.fixture
@@ -72,20 +87,24 @@ def inputs(pipe, images):
                 refined=dict(theta_E=.8, gamma=2.2, e1_mass=.1, e2_mass=0., center_x_mass=0.,
                              center_y_mass=0., gamma1=.03, gamma2=.04),
                 pix2=dict(log_lambda_reg=0., adaptive_reg_rho=1.),
-                lens=dict(center_x_lens=0., center_y_lens=0., R_sersic_1=1., R_sersic_2=.2,
-                          e1_lens_1=.1, e2_lens_1=0., e1_lens_2=.1, e2_lens_2=0.))
+                lens=dict(center_x_lens_1=0., center_y_lens_1=0., e1_lens_1=.1, e2_lens_1=0.,
+                          center_x_lens_2=0., center_y_lens_2=0., e1_lens_2=-.05, e2_lens_2=.05))
 
 
 @pytest.mark.parametrize("backend", ["dense", "operator"])
 def test_comparison_assembly(pipe, inputs, backend):
     from TinyLensGpu.Inference.build_prior import make_prior_transformation
-    cfg = pipe.PipeConfig(dpix=.1, nsrc=8, nsub_pix=1, backend=backend,
+    cfg = pipe.PipeConfig(dpix=.1, nsrc=8, nsub_pix=1, n_gaussians_lens=3, backend=backend,
                           pixel_block_size=4, evidence_block_size=4)
     control, none = pipe.build_comparison_likelihood(cfg, **inputs, with_subhalo=False)
     search, pos = pipe.build_comparison_likelihood(cfg, **inputs, with_subhalo=True)
-    expected_solver = "cholesky" if backend == "dense" else "pcg"
+    expected_solver = "nnls" if backend == "dense" else "schur_apg"
     assert control.solver_type == expected_solver
     assert search.solver_type == expected_solver
+    assert control.evidence_mode == "source_only"
+    assert search.evidence_mode == "source_only"
+    assert len(control.phys_model.lens_light) == 2 * cfg.n_gaussians_lens
+    assert len(search.phys_model.lens_light) == 2 * cfg.n_gaussians_lens
     assert none is None and pos is not None
     assert search.phys_model.lens_mass[-1].theta_E_host is search.phys_model.lens_mass[0].theta_E
     _, specs = make_prior_transformation(search)
@@ -162,11 +181,5 @@ def test_pipeline_stage_flow(pipe, images, tmp_path, monkeypatch):
     delta = pipe.fits.getdata(out_dir / "recovered_perturbation.fits")
     assert np.array_equal(np.isnan(delta), fit)
 
-    run("--position-prior", "arc-area")
-    assert calls[-1] == "perturber_search"
-    assert len(calls) == 8  # only the search re-sampled; everything else cached
-    report = json.loads((out_dir / "perturber_comparison.json").read_text())
-    assert report["perturber_search"]["joint_position_prior"]["kind"] == "uniform_arc_area_v1"
-
-    run("--position-prior", "arc-area")
-    assert len(calls) == 8  # repeat run reuses every checkpoint
+    run()
+    assert len(calls) == 7  # repeat run reuses every checkpoint

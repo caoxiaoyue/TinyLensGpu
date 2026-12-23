@@ -2,27 +2,33 @@
 
 Stages:
 
-  Init-Mass   : SIE + shear, shared-center 2-MGE lens light and MGE source
+  Init-Mass   : SIE + shear, decoupled 2-MGE lens light and MGE source
                 with linear NNLS amplitudes. Exports the lens-light model and
                 the lensed source-arc reconstruction used as adapt image.
   Arc-Mask    : Subtract the Init-Mass lens light and build a safeguarded arc
-                mask from the residual. Solves the initial image positions.
-  Pix-Src-1   : Brightness-adaptive MixCDF pixelized source on the arc mask,
-                sampling SIE + shear (priors transferred from Init-Mass) and a
-                constant regularization strength. Uses the Init-Mass arc
-                reconstruction as adapt image.
-  Pix-Src-2   : Fixed Pix-Src-1 SIE + shear. Samples log_lambda_reg and the
-                brightness-adaptive regularization strength rho, using the
-                lensed source model from Pix-Src-1 as adapt image.
+                mask from the residual. Uses the brightest pixel of the
+                Init-Mass lens-light model as the lens center and solves the
+                initial image positions.
+  Pix-Src-1   : Brightness-adaptive MixCDF pixelized source on the full
+                circular region (arc_mask for the source grid), sampling SIE +
+                shear (priors transferred from Init-Mass) and a constant
+                regularization strength. Fixes 2-MGE lens-light geometry to
+                the Init-Mass maximum-likelihood sample and solves amplitudes with
+                source pixels via NNLS (operator default: schur_apg).
+  Pix-Src-2   : Fixed Pix-Src-1 SIE + shear and fixed Init-Mass 2-MGE lens
+                light geometry on the full circular region. Samples
+                log_lambda_reg and adaptive rho, solving MGE amplitudes
+                jointly with source pixels. Uses the lensed source model from
+                Pix-Src-1 as adapt image.
   Lens-Light  : Fixed Pix-Src-1 mass and Pix-Src-2 source hyperparameters on
-                the full circular data region. Fits double-Sersic lens light
-                jointly with source pixels and lens-light linear amplitudes.
+                the full circular data region. Fits decoupled 2-MGE lens light
+                jointly with source pixels and MGE linear amplitudes.
                 Reuses the Pix-Src-1 lensed source model as adapt image.
   Refine-Mass : Core-noise rescaling from the Lens-Light residual and image
                 positions solved from Pix-Src-1. Samples EPL + shear on the
                 full circular region with the arc mask and the Pix-Src-1
-                adapt image; log_lambda_reg and rho are fixed to the Pix-Src-2
-                posterior medians.
+                adapt image; fixes log_lambda_reg and rho to Pix-Src-2 medians
+                and 2-MGE geometry to the Lens-Light maximum-likelihood sample.
   Mass-Control / Perturber-Search: matched refits from Refine-Mass,
                 without / with one Pseudo-Jaffe subhalo in the arc bounding box.
 """
@@ -81,7 +87,6 @@ from TinyLensGpu.PhysicalModel import (
     PixelizedSourceModel,
     PseudoJaffeSubhalo,
     SIE,
-    SersicEllipse,
     Shear,
 )
 from TinyLensGpu.PhysicalModel.LensImage.Parametric.Light import GaussianEllipse
@@ -100,6 +105,12 @@ from TinyLensGpu.example_support import (
     stage_from_payload,
 )
 from TinyLensGpu.example_support.adaptation import array_fingerprint, artifact_fingerprint
+from TinyLensGpu.example_support.mge import (
+    dense_mge_inputs,
+    init_mass_solver_settings,
+    pixelized_mge_precision,
+    pixelized_mge_stage,
+)
 from TinyLensGpu.utils import build_lensed_arc_mask, generate_radial_basis_knots
 from TinyLensGpu.utils.lensing import MixtureCDFConfig
 from TinyLensGpu.utils.misc import weighted_quantile
@@ -119,7 +130,10 @@ MIXCDF_CONFIG = MixtureCDFConfig(power=1.0, mixing_fraction=0.85, weighting="bri
 
 
 # The first solver is the default for each backend.
-PIXEL_SOLVERS = {"dense": ("cholesky", "nnls"), "operator": ("pcg", "pnpg", "schur_apg")}
+PIXEL_SOLVERS = {"dense": ("nnls",), "operator": ("schur_apg", "pnpg", "pcg")}
+LENS_CENTER_PRIOR_SETTINGS = (0.0, 0.1)
+LENS_CENTER_LIMITS = (-0.3, 0.3)
+SHEAR_PRIOR_BOUNDS = (-0.3, 0.3)
 
 
 @dataclass(frozen=True)
@@ -143,7 +157,6 @@ class PipeConfig:
     pos_thr_pix1: float = 0.25
     pos_thr_refine: float = 0.25
     epl_gamma_range: tuple[float, float] = (1.3, 2.8)
-    free_n2: bool = False
     n_live_init: int = 300
     n_eff_init: int = 1500
     n_live_pix1: int = 300
@@ -209,6 +222,7 @@ def build_pixelized_likelihood(
 ) -> PixelizedImageProbModel | PixelizedImageProbModelOperator:
     if cfg.backend == "dense":
         model = PixelizedImageProbModel
+        image_data, noise_map, psf_kernel = dense_mge_inputs(image_data, noise_map, psf_kernel)
     else:
         model = partial(
             PixelizedImageProbModelOperator,
@@ -222,14 +236,18 @@ def build_pixelized_likelihood(
         dpix=cfg.dpix, nsub=cfg.nsub_pix, phys_model=phys_model, mask=mask,
         arc_mask=arc_mask, adapt_image=adapt_image,
         position_likelihood=position_likelihood, solver_type=cfg.solver,
+        evidence_mode="source_only",
     )
 
 
 def _pixelized_objective(likelihood, n_live, n_eff, cfg, *, upstream=None):
+    upstream = {**(upstream or {}), "backend": cfg.backend}
+    if cfg.backend == "dense":
+        upstream["dense_mge_precision"] = "fp64" if jax.config.x64_enabled else "mixed"
     return pixelized_objective_provenance(
         likelihood,
         sampling=_sampling_config(n_live, n_eff, cfg, vectorized=True),
-        upstream={**(upstream or {}), "backend": cfg.backend},
+        upstream=upstream,
     )
 
 
@@ -275,7 +293,7 @@ def _run_sampler(
             after_sample=_capture_max_likelihood,
         )
     print(f"[{tag}] Sampling finished in {time.time() - t0:.2f} s")
-    return stage, (max_likelihood_values or stage.medians())
+    return stage, max_likelihood_values
 
 
 def _print_summary(tag: str, stage: StagePosterior) -> None:
@@ -551,70 +569,74 @@ def _fixed_sie_mass(medians: dict[str, float]):
     return sie, shear
 
 
-def _build_double_sersic_dynamic(center_xy, *, free_n2: bool = False):
-    cx0, cy0 = float(center_xy[0]), float(center_xy[1])
-    cx = ParamU(
-        "center_x_lens", cx0, prior_type="gaussian", prior_settings=[cx0, 0.1],
-        limits=[cx0 - 0.5, cx0 + 0.5],
+def _brightest_pixel_xy(image, dpix: float) -> tuple[float, float]:
+    """Return the image-plane center coordinate (x, y) of the brightest pixel."""
+    arr = np.asarray(image, dtype=np.float64)
+    xx, yy, _ = coordinate_grids(arr.shape, dpix)
+    iy, ix = np.unravel_index(int(np.argmax(arr)), arr.shape)
+    return float(xx[iy, ix]), float(yy[iy, ix])
+
+
+def _lens_mge_sigmas(cfg: PipeConfig):
+    sigma_min_lens = max(0.25 * cfg.dpix, 0.02)
+    return generate_radial_basis_knots(
+        dpix=cfg.dpix, n_sigmas=cfg.n_gaussians_lens,
+        log_rmin=np.log10(sigma_min_lens), log_rmax=np.log10(cfg.r_out), mode="mge",
     )
-    cy = ParamU(
-        "center_y_lens", cy0, prior_type="gaussian", prior_settings=[cy0, 0.1],
-        limits=[cy0 - 0.5, cy0 + 0.5],
-    )
-    cx.to_dynamic()
-    cy.to_dynamic()
-
-    r1 = ParamU("R_sersic_1", 1.2, prior_type="uniform", prior_settings=[0.1, 8.0], limits=[0.05, 10.0])
-    e1_1 = ParamU("e1_lens_1", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.8, 0.8])
-    e2_1 = ParamU("e2_lens_1", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.8, 0.8])
-    n1 = ParamU("n_sersic_1", 1.0)
-    ie1 = ParamU("Ie_lens_1", 1.0)
-    for p in (r1, e1_1, e2_1):
-        p.to_dynamic()
-    n1.to_static(1.0)
-    ie1.to_static(1.0)
-
-    r2 = ParamU("R_sersic_2", 0.5, prior_type="uniform", prior_settings=[0.05, 5.0], limits=[0.03, 8.0])
-    e1_2 = ParamU("e1_lens_2", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.8, 0.8])
-    e2_2 = ParamU("e2_lens_2", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.8, 0.8])
-    if free_n2:
-        n2 = ParamU("n_sersic_2", 4.0, prior_type="uniform", prior_settings=[0.5, 5.0], limits=[0.5, 5.0])
-        n2.to_dynamic()
-    else:
-        n2 = ParamU("n_sersic_2", 4.0)
-        n2.to_static(4.0)
-    ie2 = ParamU("Ie_lens_2", 1.0)
-    for p in (r2, e1_2, e2_2):
-        p.to_dynamic()
-    ie2.to_static(1.0)
-
-    s1 = SersicEllipse(R_sersic=r1, n_sersic=n1, e1=e1_1, e2=e2_1, center_x=cx, center_y=cy, Ie=ie1)
-    s2 = SersicEllipse(R_sersic=r2, n_sersic=n2, e1=e1_2, e2=e2_2, center_x=cx, center_y=cy, Ie=ie2)
-    return [s1, s2]
 
 
-def _build_double_sersic_fixed(params: dict[str, float]):
-    cx = ParamU("center_x_lens", float(params["center_x_lens"]))
-    cy = ParamU("center_y_lens", float(params["center_y_lens"]))
-    cx.to_static()
-    cy.to_static()
+def _build_double_mge_dynamic(cfg: PipeConfig):
+    sigma_list_lens = _lens_mge_sigmas(cfg)
+    lens_gaussians = []
+    for gid in (1, 2):
+        cx = ParamU(
+            f"center_x_lens_{gid}", 0.0,
+            prior_type="truncated_gaussian",
+            prior_settings=list(LENS_CENTER_PRIOR_SETTINGS),
+            limits=list(LENS_CENTER_LIMITS),
+        )
+        cy = ParamU(
+            f"center_y_lens_{gid}", 0.0,
+            prior_type="truncated_gaussian",
+            prior_settings=list(LENS_CENTER_PRIOR_SETTINGS),
+            limits=list(LENS_CENTER_LIMITS),
+        )
+        e1 = ParamU(f"e1_lens_{gid}", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.9, 0.9])
+        e2 = ParamU(f"e2_lens_{gid}", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.9, 0.9])
+        for p in (cx, cy, e1, e2):
+            p.to_dynamic()
+        for i, sigma in enumerate(sigma_list_lens):
+            g = GaussianEllipse(
+                sigma=ParamU(f"sigma_lens_{gid}_{i}", float(sigma)),
+                center_x=cx, center_y=cy, e1=e1, e2=e2,
+                flux=ParamU(f"flux_lens_{gid}_{i}", 1.0),
+            )
+            g.sigma.to_static(float(sigma))
+            g.flux.to_static(1.0)
+            lens_gaussians.append(g)
+    return lens_gaussians
 
-    r1 = ParamU("R_sersic_1", float(params["R_sersic_1"]))
-    n1 = ParamU("n_sersic_1", float(params.get("n_sersic_1", 1.0)))
-    e1_1 = ParamU("e1_lens_1", float(params["e1_lens_1"]))
-    e2_1 = ParamU("e2_lens_1", float(params["e2_lens_1"]))
-    ie1 = ParamU("Ie_lens_1", 1.0)
 
-    r2 = ParamU("R_sersic_2", float(params["R_sersic_2"]))
-    n2 = ParamU("n_sersic_2", float(params.get("n_sersic_2", 4.0)))
-    e1_2 = ParamU("e1_lens_2", float(params["e1_lens_2"]))
-    e2_2 = ParamU("e2_lens_2", float(params["e2_lens_2"]))
-    ie2 = ParamU("Ie_lens_2", 1.0)
-    for p in (r1, n1, e1_1, e2_1, ie1, r2, n2, e1_2, e2_2, ie2):
-        p.to_static()
-    s1 = SersicEllipse(R_sersic=r1, n_sersic=n1, e1=e1_1, e2=e2_1, center_x=cx, center_y=cy, Ie=ie1)
-    s2 = SersicEllipse(R_sersic=r2, n_sersic=n2, e1=e1_2, e2=e2_2, center_x=cx, center_y=cy, Ie=ie2)
-    return [s1, s2]
+def _build_double_mge_fixed(params: dict[str, float], cfg: PipeConfig):
+    sigma_list_lens = _lens_mge_sigmas(cfg)
+    lens_gaussians = []
+    for gid in (1, 2):
+        cx = ParamU(f"center_x_lens_{gid}", float(params[f"center_x_lens_{gid}"]))
+        cy = ParamU(f"center_y_lens_{gid}", float(params[f"center_y_lens_{gid}"]))
+        e1 = ParamU(f"e1_lens_{gid}", float(params[f"e1_lens_{gid}"]))
+        e2 = ParamU(f"e2_lens_{gid}", float(params[f"e2_lens_{gid}"]))
+        for p in (cx, cy, e1, e2):
+            p.to_static()
+        for i, sigma in enumerate(sigma_list_lens):
+            g = GaussianEllipse(
+                sigma=ParamU(f"sigma_lens_{gid}_{i}", float(sigma)),
+                center_x=cx, center_y=cy, e1=e1, e2=e2,
+                flux=ParamU(f"flux_lens_{gid}_{i}", 1.0),
+            )
+            g.sigma.to_static(float(sigma))
+            g.flux.to_static(1.0)
+            lens_gaussians.append(g)
+    return lens_gaussians
 
 
 def _solve_position_likelihood(mass_medians, source_xy, *, threshold_arcsec, min_log_like=-1.0e10, tag="pos-like"):
@@ -675,8 +697,8 @@ def build_init_mass_likelihood(image_data, noise_map, psf_kernel, mask, cfg: Pip
         center_y=ParamU("center_y_mass", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.15], limits=[-1.0, 1.0]),
     )
     shear = Shear(
-        gamma1=ParamU("gamma1", 0.0, prior_type="uniform", prior_settings=[-0.2, 0.2], limits=[-0.5, 0.5]),
-        gamma2=ParamU("gamma2", 0.0, prior_type="uniform", prior_settings=[-0.2, 0.2], limits=[-0.5, 0.5]),
+        gamma1=ParamU("gamma1", 0.0, prior_type="uniform", prior_settings=list(SHEAR_PRIOR_BOUNDS), limits=[-0.5, 0.5]),
+        gamma2=ParamU("gamma2", 0.0, prior_type="uniform", prior_settings=list(SHEAR_PRIOR_BOUNDS), limits=[-0.5, 0.5]),
     )
     for p in (sie.theta_E, sie.e1, sie.e2, sie.center_x, sie.center_y, shear.gamma1, shear.gamma2):
         p.to_dynamic()
@@ -704,33 +726,7 @@ def build_init_mass_likelihood(image_data, noise_map, psf_kernel, mask, cfg: Pip
         g.flux.to_static(1.0)
         source_gaussians.append(g)
 
-    cx_l = ParamU("center_x_lens", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.15], limits=[-1.0, 1.0])
-    cy_l = ParamU("center_y_lens", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.15], limits=[-1.0, 1.0])
-    cx_l.to_dynamic()
-    cy_l.to_dynamic()
-    e1_l1 = ParamU("e1_lens_1", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.9, 0.9])
-    e2_l1 = ParamU("e2_lens_1", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.9, 0.9])
-    e1_l2 = ParamU("e1_lens_2", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.9, 0.9])
-    e2_l2 = ParamU("e2_lens_2", 0.0, prior_type="gaussian", prior_settings=[0.0, 0.3], limits=[-0.9, 0.9])
-    for p in (e1_l1, e2_l1, e1_l2, e2_l2):
-        p.to_dynamic()
-
-    sigma_min_lens = max(0.25 * cfg.dpix, 0.02)
-    sigma_list_lens = generate_radial_basis_knots(
-        dpix=cfg.dpix, n_sigmas=cfg.n_gaussians_lens,
-        log_rmin=np.log10(sigma_min_lens), log_rmax=np.log10(cfg.r_out), mode="mge",
-    )
-    lens_gaussians = []
-    for gid, (e1_l, e2_l) in ((1, (e1_l1, e2_l1)), (2, (e1_l2, e2_l2))):
-        for i, sigma in enumerate(sigma_list_lens):
-            g = GaussianEllipse(
-                sigma=ParamU(f"sigma_lens_{gid}_{i}", float(sigma)),
-                center_x=cx_l, center_y=cy_l, e1=e1_l, e2=e2_l,
-                flux=ParamU(f"flux_lens_{gid}_{i}", 1.0),
-            )
-            g.sigma.to_static(float(sigma))
-            g.flux.to_static(1.0)
-            lens_gaussians.append(g)
+    lens_gaussians = _build_double_mge_dynamic(cfg)
 
     phys = PhysicalModel(
         lens_mass=[sie, shear], source_light=source_gaussians, lens_light=lens_gaussians,
@@ -744,7 +740,7 @@ def build_init_mass_likelihood(image_data, noise_map, psf_kernel, mask, cfg: Pip
 
 def run_init_mass(image_data, noise_map, psf_kernel, fit_mask, out_dir, cfg, *, skip_done=False):
     print("\n" + "=" * 66)
-    print(" Stage Init-Mass : SIE + shear + shared-center 2-MGE lens + MGE source")
+    print(" Stage Init-Mass : SIE + shear + decoupled 2-MGE lens + MGE source")
     print("=" * 66)
     storage = _storage(out_dir, cfg.source_interpolation)
     ckpt_path = out_dir / "stage_init_mass.pkl"
@@ -752,17 +748,21 @@ def run_init_mass(image_data, noise_map, psf_kernel, fit_mask, out_dir, cfg, *, 
         image=image_data, noise=noise_map, psf_kernel=psf_kernel, mask=fit_mask, r_out=cfg.r_out,
         dpix=cfg.dpix, nsub=cfg.nsub, n_gaussians_lens=cfg.n_gaussians_lens,
         n_gaussians_src=cfg.n_gaussians_src,
+        lens_light_model="2-mge-decoupled",
+        lens_center_prior=dict(type="truncated_gaussian", settings=LENS_CENTER_PRIOR_SETTINGS, limits=LENS_CENTER_LIMITS),
+        shear_prior=SHEAR_PRIOR_BOUNDS,
+        linear_solver=init_mass_solver_settings(cfg, fit_mask),
         n_live=cfg.n_live_init, n_eff=cfg.n_eff_init,
     ))
     if skip_done and ckpt_path.exists():
         payload = load_stage(storage, "init_mass")
         extra = payload["extra"]
-        if extra.get("objective") == objective:
+        if extra.get("objective") == objective and extra.get("max_likelihood_values"):
             print("[stage-init-mass] Loaded cached checkpoint.")
             return (
                 stage_from_payload(payload),
                 extra["medians"],
-                extra["max_likelihood_values"] if "max_likelihood_values" in extra else extra["map_values"],
+                extra["max_likelihood_values"],
                 np.asarray(extra["lens_light_model"], dtype=np.float64),
                 np.asarray(extra["source_light_model"], dtype=np.float64),
             )
@@ -822,8 +822,7 @@ def run_arc_mask(
     storage = _storage(out_dir, cfg.source_interpolation)
     theta_e = float(medians_init["theta_E"])
     r_out = cfg.r_out
-    cx_l = float(medians_init["center_x_lens"])
-    cy_l = float(medians_init["center_y_lens"])
+    cx_l, cy_l = _brightest_pixel_xy(lens_light_model, cfg.dpix)
     cx_s = float(medians_init["center_x_src"])
     cy_s = float(medians_init["center_y_src"])
     lens_sub = np.asarray(image_data, dtype=np.float64) - np.asarray(lens_light_model, dtype=np.float64)
@@ -835,6 +834,7 @@ def run_arc_mask(
     )
     objective = artifact_fingerprint(dict(
         residual=lens_sub, noise=noise_map, fit_mask=fit_mask, medians=medians_init,
+        lens_center=[cx_l, cy_l],
         psf_kernel=psf_for_mask, stage_init=stage_init_fingerprint,
         source_model=np.asarray(source_light_model, dtype=np.float64),
         dpix=cfg.dpix, r_out=r_out, position_threshold=cfg.pos_thr_pix1,
@@ -976,7 +976,7 @@ def _plot_pixelized_diagnostics(
     if has_lens:
         lens_img = np.asarray(diag.lens_light_image, dtype=np.float64)
         src_img = np.asarray(diag.source_image, dtype=np.float64)
-        title = "Lens light (2-Sersic)"
+        title = "Lens light (2-MGE)"
         draw_image_panel(axes[idx], lens_img, extent=ext_i, title=title, cmap="viridis", vmin=0.0, vmax=vmax)
         idx += 1
         draw_image_panel(
@@ -1036,12 +1036,13 @@ def _plot_pixelized_diagnostics(
 # ------------------------------------------------------------------ #
 # Stage Pix-Src-1
 # ------------------------------------------------------------------ #
+@pixelized_mge_stage
 def run_pix_src_1(
-    lens_sub, noise_map, psf_kernel, arc_mask, stage_init, medians_init,
+    image_data, noise_map, psf_kernel, fit_mask, arc_mask, stage_init, init_ml,
     adapt_image, stage_b_meta, out_dir, cfg, *, skip_done=False,
 ):
     print("\n" + "=" * 66)
-    print(" Stage Pix-Src-1 : SIE + shear + brightness-adaptive pixel source (constant reg)")
+    print(" Stage Pix-Src-1 : SIE + shear + fixed 2-MGE geometry + brightness-adaptive pixel source")
     print("=" * 66)
     storage = _storage(out_dir, cfg.source_interpolation)
     ckpt_path = out_dir / "stage_pix_src_1.pkl"
@@ -1072,15 +1073,18 @@ def run_pix_src_1(
         interpolation=resolve_source_interpolation(cfg.source_interpolation),
         adaptive_reg_rho=0.0,
     )
-    phys = PhysicalModel(lens_mass=[sie, shear], source_light=[pix_src], lens_light=[])
+    lens_mge = _build_double_mge_fixed(init_ml, cfg)
+    phys = PhysicalModel(lens_mass=[sie, shear], source_light=[pix_src], lens_light=lens_mge)
     likelihood = build_pixelized_likelihood(
-        cfg, image_data=lens_sub, noise_map=noise_map, psf_kernel=psf_kernel,
-        phys_model=phys, mask=arc_mask, arc_mask=arc_mask, adapt_image=adapt_image,
+        cfg, image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
+        phys_model=phys, mask=fit_mask, arc_mask=arc_mask, adapt_image=adapt_image,
         position_likelihood=stage_b_meta["position_likelihood_pix1"],
     )
     upstream = dict(
         adapt_image=array_fingerprint(adapt_image),
-        init_mass=artifact_fingerprint(medians_init),
+        init_mass_ml=artifact_fingerprint(init_ml),
+        lens_light_model="2-mge-decoupled",
+        n_gaussians_lens=cfg.n_gaussians_lens,
     )
     objective = _pixelized_objective(likelihood, cfg.n_live_pix1, cfg.n_eff_pix1, cfg, upstream=upstream)
     if skip_done and ckpt_path.exists():
@@ -1126,12 +1130,13 @@ def run_pix_src_1(
 # ------------------------------------------------------------------ #
 # Stage Pix-Src-2
 # ------------------------------------------------------------------ #
+@pixelized_mge_stage
 def run_pix_src_2(
-    lens_sub, noise_map, psf_kernel, arc_mask, medians_pix1, adapt_image_pix1,
+    image_data, noise_map, psf_kernel, fit_mask, arc_mask, init_ml, medians_pix1, adapt_image_pix1,
     out_dir, cfg, *, skip_done=False,
 ):
     print("\n" + "=" * 66)
-    print(" Stage Pix-Src-2 : fixed SIE + shear, sample log_lambda and adaptive rho")
+    print(" Stage Pix-Src-2 : fixed SIE + shear + 2-MGE geometry, sample log_lambda and adaptive rho")
     print("=" * 66)
     storage = _storage(out_dir, cfg.source_interpolation)
     ckpt_path = out_dir / "stage_pix_src_2.pkl"
@@ -1158,14 +1163,18 @@ def run_pix_src_2(
         regularization_geometry="metric_energy",
         interpolation=resolve_source_interpolation(cfg.source_interpolation),
     )
-    phys = PhysicalModel(lens_mass=[sie, shear], source_light=[pix_src], lens_light=[])
+    lens_mge = _build_double_mge_fixed(init_ml, cfg)
+    phys = PhysicalModel(lens_mass=[sie, shear], source_light=[pix_src], lens_light=lens_mge)
     likelihood = build_pixelized_likelihood(
-        cfg, image_data=lens_sub, noise_map=noise_map, psf_kernel=psf_kernel,
-        phys_model=phys, mask=arc_mask, arc_mask=arc_mask, adapt_image=adapt_image_pix1,
+        cfg, image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
+        phys_model=phys, mask=fit_mask, arc_mask=arc_mask, adapt_image=adapt_image_pix1,
     )
     upstream = dict(
         adapt_image=array_fingerprint(adapt_image_pix1),
+        init_mass_ml=artifact_fingerprint(init_ml),
         pix_src_1=artifact_fingerprint(medians_pix1),
+        lens_light_model="2-mge-decoupled",
+        n_gaussians_lens=cfg.n_gaussians_lens,
     )
     objective = _pixelized_objective(likelihood, cfg.n_live_pix2, cfg.n_eff_pix2, cfg, upstream=upstream)
     if skip_done and ckpt_path.exists():
@@ -1193,13 +1202,14 @@ def run_pix_src_2(
 # ------------------------------------------------------------------ #
 # Stage Lens-Light
 # ------------------------------------------------------------------ #
+@pixelized_mge_stage
 def run_lens_light(
     image_data, noise_map, psf_kernel, fit_mask, arc_mask,
-    medians_init, medians_pix1, medians_pix2, adapt_image_pix1,
+    medians_pix1, medians_pix2, adapt_image_pix1, lens_center,
     out_dir, cfg, *, skip_done=False,
 ):
     print("\n" + "=" * 66)
-    print(" Stage Lens-Light : fixed mass + source hyperparams, full-circle double Sersic")
+    print(" Stage Lens-Light : fixed mass + source hyperparams, full-circle decoupled 2-MGE")
     print("=" * 66)
     storage = _storage(out_dir, cfg.source_interpolation)
     ckpt_path = out_dir / "stage_lens_light.pkl"
@@ -1218,13 +1228,10 @@ def run_lens_light(
         regularization_geometry="metric_energy",
         interpolation=resolve_source_interpolation(cfg.source_interpolation),
     )
-    lens_sersics = _build_double_sersic_dynamic(
-        (float(medians_init["center_x_lens"]), float(medians_init["center_y_lens"])),
-        free_n2=cfg.free_n2,
-    )
+    lens_mge = _build_double_mge_dynamic(cfg)
     sie, shear = _fixed_sie_mass(medians_pix1)
     phys = PhysicalModel(
-        lens_mass=[sie, shear], source_light=[pix_src], lens_light=lens_sersics,
+        lens_mass=[sie, shear], source_light=[pix_src], lens_light=lens_mge,
     )
     likelihood = build_pixelized_likelihood(
         cfg, image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
@@ -1234,17 +1241,20 @@ def run_lens_light(
         adapt_image=array_fingerprint(adapt_image_pix1),
         pix_src_1=artifact_fingerprint(medians_pix1),
         pix_src_2=artifact_fingerprint(medians_pix2),
-        init_lens_center=[float(medians_init["center_x_lens"]), float(medians_init["center_y_lens"])],
+        lens_light_model="2-mge-decoupled",
+        lens_light_export="maximum_likelihood",
+        lens_center_prior=dict(type="truncated_gaussian", settings=LENS_CENTER_PRIOR_SETTINGS, limits=LENS_CENTER_LIMITS),
+        n_gaussians_lens=cfg.n_gaussians_lens,
     )
     objective = _pixelized_objective(likelihood, cfg.n_live_lens, cfg.n_eff_lens, cfg, upstream=upstream)
     if skip_done and ckpt_path.exists():
         payload = load_stage(storage, "lens_light")
         extra = payload["extra"]
-        if matches_pixelized_objective(extra.get("objective"), objective):
+        if extra.get("max_likelihood_values") and matches_pixelized_objective(extra.get("objective"), objective):
             print("[stage-lens-light] Loaded cached checkpoint.")
             return (
                 stage_from_payload(payload),
-                extra["medians"],
+                extra["max_likelihood_values"],
                 np.asarray(extra["model_lens_light"], dtype=np.float64),
                 np.asarray(extra["model_source"], dtype=np.float64),
                 np.asarray(extra["lens_amplitudes"], dtype=np.float64).tolist(),
@@ -1254,9 +1264,9 @@ def run_lens_light(
     _print_summary("stage-lens-light", stage)
     medians = stage.medians()
     result, diag = _plot_pixelized_diagnostics(
-        "stage-lens-light", likelihood, medians, stage.param_names, cfg.dpix,
+        "stage-lens-light", likelihood, max_likelihood_values, stage.param_names, cfg.dpix,
         out_dir / "stage_lens_light_model.png",
-        core_center=(float(medians["center_x_lens"]), float(medians["center_y_lens"])),
+        core_center=tuple(float(v) for v in lens_center),
     )
     model_lens = np.asarray(diag.lens_light_image, dtype=np.float64)
     model_source = np.asarray(diag.source_image, dtype=np.float64)
@@ -1274,16 +1284,17 @@ def run_lens_light(
             objective=objective,
         ),
     )
-    return stage, medians, model_lens, model_source, lens_amps
+    return stage, max_likelihood_values, model_lens, model_source, lens_amps
 
 
 # ------------------------------------------------------------------ #
 # Stage Refine-Mass
 # ------------------------------------------------------------------ #
+@pixelized_mge_stage
 def run_refine_mass(
     image_data, noise_map, psf_kernel, fit_mask, arc_mask,
     stage_pix1, medians_pix1, medians_pix2, source_peak_pix1,
-    medians_lens, model_lens_lens, model_source_lens, adapt_image_pix1,
+    lens_ml, model_lens_lens, model_source_lens, adapt_image_pix1,
     stage_b_meta, out_dir, cfg, *, skip_done=False,
 ):
     print("\n" + "=" * 66)
@@ -1293,7 +1304,7 @@ def run_refine_mass(
     ckpt_path = out_dir / "stage_refine_mass.pkl"
 
     center_lens = (
-        float(medians_lens["center_x_lens"]), float(medians_lens["center_y_lens"]),
+        float(stage_b_meta["lens_center"][0]), float(stage_b_meta["lens_center"][1]),
     )
     r_core = float(np.clip(0.35 * stage_b_meta["theta_E_init"], 0.15, 0.30))
     noise_map_f, core_info = build_core_rescaled_noise_map(
@@ -1343,7 +1354,7 @@ def run_refine_mass(
         gamma1=stage_pix1.gaussian("gamma1", model="Shear", attr="gamma1", limits=[-0.5, 0.5]),
         gamma2=stage_pix1.gaussian("gamma2", model="Shear", attr="gamma2", limits=[-0.5, 0.5]),
     )
-    lens_sersics = _build_double_sersic_fixed(medians_lens)
+    lens_mge = _build_double_mge_fixed(lens_ml, cfg)
 
     log_lam = ParamU("log_lambda_reg", float(medians_pix2["log_lambda_reg"]))
     rho = ParamU("adaptive_reg_rho", float(medians_pix2["adaptive_reg_rho"]))
@@ -1360,7 +1371,7 @@ def run_refine_mass(
         interpolation=resolve_source_interpolation(cfg.source_interpolation),
     )
     phys = PhysicalModel(
-        lens_mass=[epl, shear], source_light=[pix_src], lens_light=lens_sersics,
+        lens_mass=[epl, shear], source_light=[pix_src], lens_light=lens_mge,
     )
     likelihood = build_pixelized_likelihood(
         cfg, image_data=image_data, noise_map=noise_map_f, psf_kernel=psf_kernel,
@@ -1371,7 +1382,10 @@ def run_refine_mass(
         adapt_image=array_fingerprint(adapt_image_pix1),
         pix_src_1=artifact_fingerprint(medians_pix1),
         pix_src_2=artifact_fingerprint(medians_pix2),
-        lens_light=artifact_fingerprint(medians_lens),
+        lens_light_ml=artifact_fingerprint(lens_ml),
+        lens_light_model="2-mge-decoupled",
+        lens_center=list(center_lens),
+        n_gaussians_lens=cfg.n_gaussians_lens,
         noise_map=array_fingerprint(noise_map_f),
         position_likelihood=artifact_fingerprint(pos_like),
     )
@@ -1463,52 +1477,6 @@ class ArcBoundingBox:
                                edgecolor="orange", linestyle="--", label="Search box"))
 
 
-class ArcPositionPrior:
-    """Uniform area prior over the allowed arc-mask pixels (mask-only, no bbox fill)."""
-
-    def __init__(self, arc_mask, fit_mask, dpix):
-        allowed = ~(np.asarray(arc_mask, bool) | np.asarray(fit_mask, bool))
-        if not allowed.any():
-            raise ValueError("Empty perturber search area")
-        self.shape = allowed.shape
-        self.dpix = dpix
-        self.columns = np.nonzero(allowed)[1]
-        self.counts = allowed.sum(axis=1)
-        self.ends = np.cumsum(self.counts)
-        self.area = float(len(self.columns) * dpix**2)
-        hy, hx = np.asarray(self.shape) * dpix / 2
-        self.x_bounds = (-hx, hx)
-        self.y_bounds = (-hy, hy)
-        self.metadata = dict(kind="uniform_arc_area_v1", mask=array_fingerprint(allowed),
-                             area_arcsec2=self.area)
-
-    def coordinates(self, u, v):
-        ny, nx = self.shape
-        total = float(len(self.columns))
-        y = np.minimum(np.asarray(v, float) * total, np.nextafter(total, 0.0))
-        row = np.searchsorted(self.ends, y, side="right")
-        width = self.counts[row]
-        start = self.ends[row] - width
-        x = np.minimum(np.asarray(u, float) * width, np.nextafter(width.astype(float), 0.0))
-        index = x.astype(int)
-        col = self.columns[start + index]
-        return ((col + (x - index) - nx / 2) * self.dpix,
-                (row + (y - start) / width - ny / 2) * self.dpix)
-
-    def prior_wrapper(self, prior, names):
-        ix, iy = (names.index(name) for name in POSITION_NAMES)
-
-        def transform(u):
-            theta = np.array(prior(u), dtype=float, copy=True)
-            theta[..., ix], theta[..., iy] = self.coordinates(u[..., ix], u[..., iy])
-            return theta
-
-        return transform
-
-    def draw(self, ax):
-        """The existing cyan contour already outlines the full search support."""
-
-
 def _uniform(name, bounds):
     lo, hi = map(float, bounds)
     if not lo < hi:
@@ -1526,7 +1494,11 @@ def _dynamic_mass(profile: Callable[..., ck.Module], **params: ParamU) -> ck.Mod
 def build_comparison_likelihood(cfg, *, image_data, noise_map, psf_kernel, fit_mask,
                                 arc_mask, adapt_image, refined, pix2, lens, with_subhalo,
                                 position_factory: Callable[..., Any] = ArcBoundingBox):
-    """Both hypotheses use the same reference, never the Control posterior."""
+    """Both hypotheses use the same reference, never the Control posterior.
+
+    For standalone replay, keep construction and evaluation together inside
+    ``with pixelized_mge_precision(cfg, fit_mask)`` as in the pipeline stages.
+    """
     def shared(name, half_width, bounds):
         center = float(refined[name])
         return _uniform(name, (max(bounds[0], center - half_width), min(bounds[1], center + half_width)))
@@ -1564,7 +1536,7 @@ def build_comparison_likelihood(cfg, *, image_data, noise_map, psf_kernel, fit_m
         adaptive_reg_rho=rho, regularization_type=cfg.pixel_regularization_type,
         regularization_geometry="metric_energy", interpolation=resolve_source_interpolation(cfg.source_interpolation),
     )
-    foreground: list[ck.Module] = list(_build_double_sersic_fixed(lens))
+    foreground: list[ck.Module] = list(_build_double_mge_fixed(lens, cfg))
     phys = PhysicalModel(lens_mass=mass, source_light=[source], lens_light=foreground)
     likelihood = build_pixelized_likelihood(
         cfg, image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
@@ -1589,6 +1561,7 @@ def recovered_perturbation(likelihood, result, best, names):
     return render(best["b_sub"]) - render(0.0)
 
 
+@pixelized_mge_stage
 def run_comparison_stage(tag, cfg, out_dir, inputs, *, skip_done):
     if tag == "mass_control":
         n_live, n_eff = cfg.n_live_mass_control, cfg.n_eff_mass_control
@@ -1597,7 +1570,12 @@ def run_comparison_stage(tag, cfg, out_dir, inputs, *, skip_done):
     else:
         raise ValueError(f"Unknown comparison stage: {tag}")
     likelihood, positions = build_comparison_likelihood(cfg, **inputs, with_subhalo=tag == "perturber_search")
-    upstream: dict[str, Any] = {"adapt_image": array_fingerprint(inputs["adapt_image"])}
+    upstream: dict[str, Any] = {
+        "adapt_image": array_fingerprint(inputs["adapt_image"]),
+        "lens_light_model": "2-mge-decoupled",
+        "lens_light_ml": artifact_fingerprint(inputs["lens"]),
+        "n_gaussians_lens": cfg.n_gaussians_lens,
+    }
     if positions is not None:
         upstream["joint_position_prior"] = positions.metadata
         print(f"[{tag}] Position prior: {positions.metadata}")
@@ -1746,21 +1724,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--backend", choices=PIXEL_SOLVERS, default=PipeConfig.backend,
                    help="Backend for all pixelized stages (default: %(default)s)")
     p.add_argument("--out-dir", type=Path,
-                   help="Output directory (default: output beside this script)")
-    p.add_argument("--dpix", type=float, default=0.05, help="Pixel scale in arcsec (default: %(default)s)")
+                   help="Output directory (default: output_slam_<backend> beside this script)")
+    p.add_argument("--dpix", type=float, default=PipeConfig.dpix, help="Pixel scale in arcsec (default: %(default)s)")
     p.add_argument("--nsrc", type=int, default=PipeConfig.nsrc, help="Pixelized source grid side length n (n x n)")
     p.add_argument("--nsub", type=int, default=4, help="Subpixel oversampling factor")
     p.add_argument("--r-out", type=float, default=PipeConfig.r_out,
                    help="Image-centered fit radius in arcsec (default: %(default)s)")
-    p.add_argument("--pixel-solver", help="Dense: cholesky (default), nnls; operator: pcg (default), pnpg, schur_apg")
+    p.add_argument("--pixel-solver", help="Dense: nnls (fixed); operator: schur_apg (default), pnpg, pcg")
     op = p.add_argument_group("operator only")
     op.add_argument("--pixel-preconditioner", choices=("gmg", "block"), dest="pixel_preconditioner_type")
     op.add_argument("--pixel-block-size", type=int)
     op.add_argument("--evidence-logdet", choices=("block", "overlap"))
     op.add_argument("--evidence-block-size", type=int)
     p.add_argument("--source-interpolation", choices=("bilinear", "cubic_hermite"), default=None)
-    p.add_argument("--free-n2", action="store_true",
-                   help="Free the inner Sersic index n_2 in [0.5, 5.0] in Lens-Light")
     p.add_argument("--vectorized-chunk-size", type=int, default=4,
                    help="Vectorized chunk size for pixelized sampling (default: 4)")
     p.add_argument("--skip-done", action="store_true", help="Reuse completed stage checkpoints")
@@ -1769,8 +1745,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--comparison-gamma-prior", choices=("wide", "refined"),
                    default=PipeConfig.comparison_gamma_prior,
                    help="Gamma in both final fits: full EPL range or Refine-Mass median +/- 0.2")
-    p.add_argument("--position-prior", choices=("bbox", "arc-area"), default="bbox",
-                   help="Subhalo position prior: arc bounding box (default) or uniform over allowed arc-mask pixels")
     p.add_argument("--b-sub-max", type=float, default=PipeConfig.b_sub_max)
     p.add_argument("--mass-control-n-live", type=int, default=PipeConfig.n_live_mass_control)
     p.add_argument("--mass-control-n-eff", type=int, default=PipeConfig.n_eff_mass_control)
@@ -1789,14 +1763,12 @@ def parse_args() -> argparse.Namespace:
         elif args.backend != "operator":
             p.error(f"--{name.removesuffix('_type').replace('_', '-')} requires --backend operator")
     if args.out_dir is None:
-        args.out_dir = ROOT / "output"
+        args.out_dir = ROOT / f"output_slam_{args.backend}"
     return args
 
 
-def main(*, position_factory: Callable[..., Any] | None = None) -> None:
+def main(*, position_factory: Callable[..., Any] = ArcBoundingBox) -> None:
     args = parse_args()
-    if position_factory is None:
-        position_factory = ArcPositionPrior if args.position_prior == "arc-area" else ArcBoundingBox
     if args.pixel_block_size < 1 or args.evidence_block_size < 1:
         raise SystemExit("Block widths must be positive integers.")
     if not np.isfinite(args.dpix) or args.dpix <= 0.0:
@@ -1823,7 +1795,7 @@ def main(*, position_factory: Callable[..., Any] | None = None) -> None:
         evidence_logdet=args.evidence_logdet,
         evidence_block_size=args.evidence_block_size,
         vectorized_chunk_size=args.vectorized_chunk_size,
-        free_n2=args.free_n2, b_sub_max=args.b_sub_max,
+        b_sub_max=args.b_sub_max,
         comparison_gamma_prior=args.comparison_gamma_prior,
         n_live_mass_control=args.mass_control_n_live, n_eff_mass_control=args.mass_control_n_eff,
         n_live_perturber_search=args.perturber_search_n_live,
@@ -1840,7 +1812,7 @@ def main(*, position_factory: Callable[..., Any] | None = None) -> None:
     print(f"[pipeline] Fit radius r_out={cfg.r_out:.3f}\" ({int((~fit_mask).sum())} active pixels)")
 
     t_start = time.time()
-    stage_init, medians_init, _, lens_light_init, source_light_init = run_init_mass(
+    stage_init, medians_init, init_ml, lens_light_init, source_light_init = run_init_mass(
         image_data, noise_map, psf_kernel, fit_mask, out_dir, cfg,
         skip_done=args.skip_done,
     )
@@ -1855,27 +1827,25 @@ def main(*, position_factory: Callable[..., Any] | None = None) -> None:
         return
 
     arc_mask = np.asarray(fits.getdata(out_dir / "stage_arc_mask.fits", 0), dtype=bool)
-    lens_sub_init = (
-        np.asarray(image_data, dtype=np.float64) - np.asarray(lens_light_init, dtype=np.float64)
-    )
+    lens_center_init = tuple(float(v) for v in stage_b_meta["lens_center"])
 
     stage_pix1, medians_pix1, arc_model_pix1, source_peak_pix1 = run_pix_src_1(
-        lens_sub_init, noise_map, psf_kernel, arc_mask, stage_init, medians_init,
+        image_data, noise_map, psf_kernel, fit_mask, arc_mask, stage_init, init_ml,
         source_light_init, stage_b_meta, out_dir, cfg, skip_done=args.skip_done,
     )
     if args.stop_after == "pix-src-1":
         return
 
     _stage_pix2, medians_pix2 = run_pix_src_2(
-        lens_sub_init, noise_map, psf_kernel, arc_mask, medians_pix1,
+        image_data, noise_map, psf_kernel, fit_mask, arc_mask, init_ml, medians_pix1,
         arc_model_pix1, out_dir, cfg, skip_done=args.skip_done,
     )
     if args.stop_after == "pix-src-2":
         return
 
-    _stage_lens, medians_lens, model_lens_lens, model_source_lens, _lens_amps = run_lens_light(
+    _stage_lens, lens_ml, model_lens_lens, model_source_lens, _lens_amps = run_lens_light(
         image_data, noise_map, psf_kernel, fit_mask, arc_mask,
-        medians_init, medians_pix1, medians_pix2, arc_model_pix1,
+        medians_pix1, medians_pix2, arc_model_pix1, lens_center_init,
         out_dir, cfg, skip_done=args.skip_done,
     )
     if args.stop_after == "lens-light":
@@ -1884,14 +1854,14 @@ def main(*, position_factory: Callable[..., Any] | None = None) -> None:
     _stage_refine, summary_refine = run_refine_mass(
         image_data, noise_map, psf_kernel, fit_mask, arc_mask,
         stage_pix1, medians_pix1, medians_pix2, source_peak_pix1,
-        medians_lens, model_lens_lens, model_source_lens, arc_model_pix1,
+        lens_ml, model_lens_lens, model_source_lens, arc_model_pix1,
         stage_b_meta, out_dir, cfg, skip_done=args.skip_done,
     )
     if args.stop_after != "refine-mass":
         inputs = dict(image_data=image_data, psf_kernel=psf_kernel, fit_mask=fit_mask,
                       noise_map=np.asarray(fits.getdata(out_dir / "stage_refine_mass_noise_map.fits"), dtype=float),
                       arc_mask=arc_mask, adapt_image=arc_model_pix1, refined=summary_refine["medians"],
-                      pix2=medians_pix2, lens=medians_lens)
+                      pix2=medians_pix2, lens=lens_ml)
         control = run_comparison_stage("mass_control", cfg, out_dir, inputs, skip_done=args.skip_done)
         if args.stop_after == "perturber-search":
             search = run_comparison_stage("perturber_search", cfg, out_dir,
