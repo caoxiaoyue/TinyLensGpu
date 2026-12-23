@@ -3,6 +3,7 @@
 import gzip
 import importlib
 import importlib.util
+import json
 import pickle
 import sys
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import pytest
 
 from TinyLensGpu.Inference import StagePosterior
 from TinyLensGpu.Inference.build_prior import extract_prior_specs
+from TinyLensGpu.utils.fast_nnls.joint import JointInfo
 
 
 @pytest.fixture(scope="module")
@@ -161,6 +163,19 @@ def test_two_stage_seed_uses_only_fitted_lens_light_residual(modules, stage_a, d
     assert payload["extra"]["source_seed_origin"] == "stage_a_lens_light_residual_snr"
 
 
+@pytest.mark.parametrize("info, converged, iterations", [
+    (JointInfo(converged=np.bool_(True), kkt=0, gap=0, steps=np.int32(7), retry=0, correction=0), True, 7),
+    (SimpleNamespace(converged=False, n_iter=np.int32(12)), False, 12),
+    (None, None, None),
+])
+def test_solver_diagnostics_json(modules, info, converged, iterations):
+    utils, _ = modules
+    assert json.loads(json.dumps(utils._solver_diagnostics(info))) == {
+        "solver_converged": converged,
+        "solver_iterations": iterations,
+    }
+
+
 def test_mixcdf_uses_ideal_arc_only_for_grid_weights(modules, data, tmp_path, monkeypatch):
     from astropy.io import fits
 
@@ -199,7 +214,9 @@ def test_mixcdf_uses_ideal_arc_only_for_grid_weights(modules, data, tmp_path, mo
         script.main(tmp_path)
 
 
-def test_mixcdf_dense_uses_cholesky_and_ideal_arc_weights(modules, data, tmp_path, monkeypatch):
+@pytest.mark.parametrize("solver", [None, "cholesky", "nnls"])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_mixcdf_dense_solver_and_ideal_arc_weights(modules, data, tmp_path, monkeypatch, adaptive, solver):
     from astropy.io import fits
     from TinyLensGpu.ObservationModel import PixelizedImageProbModel
 
@@ -227,13 +244,20 @@ def test_mixcdf_dense_uses_cholesky_and_ideal_arc_weights(modules, data, tmp_pat
 
     def check_model(model, config, *args, **kwargs):
         assert isinstance(model, PixelizedImageProbModel)
-        assert model.solver_type == "cholesky"
+        assert model.solver_type == (solver or "cholesky")
         source = model.source_model
         assert source.n == 30
         assert source.source_grid_type == "mixture_cdf"
         assert source.regularization_geometry == "metric_energy"
         assert source.regularization_type == "first-order"
-        assert source.adaptive_reg_rho == 0
+        specs = {spec.name: spec for spec in extract_prior_specs(model)}
+        if adaptive:
+            rho = specs["adaptive_reg_rho"]
+            assert rho.prior_type == "uniform"
+            np.testing.assert_allclose(rho.settings, [0.0, 20.0])
+        else:
+            assert "adaptive_reg_rho" not in specs
+            assert source.adaptive_reg_rho == 0
         assert source.mixture_cdf_config.weighting == "brightness"
         arc_mask, _ = utils.annular_source_seed(arc, noise, mask)
         expected = source.mixture_cdf_config.seed_weights(arc, noise, arc_mask, utils.NSUB)
@@ -244,5 +268,10 @@ def test_mixcdf_dense_uses_cholesky_and_ideal_arc_weights(modules, data, tmp_pat
         raise SamplingReached
 
     monkeypatch.setattr(script, "run_sampling", check_model)
+    args = ["--data-dir", str(tmp_path)]
+    if adaptive:
+        args.append("--adaptive-reg")
+    if solver:
+        args.extend(["--solver", solver])
     with pytest.raises(SamplingReached):
-        script.main(tmp_path)
+        script.cli(args)

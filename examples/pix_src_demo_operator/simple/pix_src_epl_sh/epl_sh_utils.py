@@ -180,8 +180,9 @@ def build_joint(
     source_n=SOURCE_N,
     source_grid_type="uniform",
     backend="operator",
+    dense_solver="cholesky",
 ):
-    """Build a joint pixelized inversion (operator PCG or dense Cholesky), using Stage A or mock truth priors."""
+    """Build a joint pixelized inversion (operator PCG or dense Cholesky or NNLS), using Stage A or mock truth priors."""
     if (stage is None) == (truth is None):
         raise ValueError("Provide exactly one of stage or truth")
     epl, shear = _mass_from_stage(stage) if stage is not None else _mass_from_truth(truth)
@@ -213,7 +214,7 @@ def build_joint(
         model = PixelizedImageProbModel(
             image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
             dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, arc_mask=arc_mask, adapt_image=adapt_image,
-            position_likelihood=pos_config, solver_type="cholesky",
+            position_likelihood=pos_config, solver_type=dense_solver,
         )
     else:
         raise ValueError(f"Unsupported backend {backend!r}; expected 'operator' or 'dense'")

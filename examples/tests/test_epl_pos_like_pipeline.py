@@ -216,3 +216,50 @@ def test_two_stage_seed_uses_stage_a_residual_without_lens_light(
 
     assert payload["extra"]["position_origin"] == "stage_a_posterior_medians"
     assert payload["extra"]["source_seed_origin"] == "stage_a_lens_light_residual_snr"
+
+
+@pytest.mark.parametrize("solver", [None, "cholesky", "nnls"])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_mixcdf_dense_adaptive_reg(modules, image_data, tmp_path, monkeypatch, adaptive, solver):
+    from astropy.io import fits
+
+    utils, _ = modules
+    path = utils.ROOT / "fit_lens_src_pos_like_mixcdf_dense.py"
+    spec = importlib.util.spec_from_file_location("epl_sh_mixcdf_dense", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    arc = np.zeros_like(image_data[0])
+    arc[6:10, 6:10] = 5
+    fits.writeto(tmp_path / "arc_ideal.fits", arc)
+    (tmp_path / "truth.json").write_text(
+        '{"mass":{"theta_E":1,"e1":0,"e2":0,"center_x":0,"center_y":0},'
+        '"shear":{"gamma1":0,"gamma2":0}}'
+    )
+    monkeypatch.setattr(script, "read_data", lambda path: image_data)
+    monkeypatch.setattr(script, "truth_positions", lambda truth: [[-1, 0], [1, 0]])
+    monkeypatch.setattr(script, "new_output_dir", lambda name: tmp_path)
+
+    class SamplingReached(Exception):
+        pass
+
+    def check_model(model, *args, **kwargs):
+        assert model.solver_type == (solver or "cholesky")
+        assert model.source_model.source_grid_type == "mixture_cdf"
+        specs = {spec.name: spec for spec in extract_prior_specs(model)}
+        if adaptive:
+            rho = specs["adaptive_reg_rho"]
+            assert rho.prior_type == "uniform"
+            np.testing.assert_allclose(rho.settings, [0.0, 20.0])
+        else:
+            assert "adaptive_reg_rho" not in specs
+            assert model.source_model.adaptive_reg_rho == 0
+        raise SamplingReached
+
+    monkeypatch.setattr(script, "run_sampling", check_model)
+    args = ["--data-dir", str(tmp_path)]
+    if adaptive:
+        args.append("--adaptive-reg")
+    if solver:
+        args.extend(["--solver", solver])
+    with pytest.raises(SamplingReached):
+        script.cli(args)

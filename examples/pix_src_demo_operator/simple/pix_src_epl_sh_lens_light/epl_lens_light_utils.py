@@ -204,8 +204,9 @@ def build_joint(
     source_n=SOURCE_N,
     source_grid_type="uniform",
     backend="operator",
+    dense_solver="cholesky",
 ):
-    """Build a joint pixelized inversion (operator PCG or dense Cholesky), using Stage A or mock truth priors."""
+    """Build a joint pixelized inversion (operator PCG or dense Cholesky or NNLS), using Stage A or mock truth priors."""
     if (stage is None) == (truth is None):
         raise ValueError("Provide exactly one of stage or truth")
     epl, shear = _mass_from_stage(stage) if stage is not None else _mass_from_truth(truth)
@@ -237,7 +238,7 @@ def build_joint(
         model = PixelizedImageProbModel(
             image_data=image_data, noise_map=noise_map, psf_kernel=psf_kernel,
             dpix=DPIX, nsub=NSUB, phys_model=phys, mask=data_mask, arc_mask=arc_mask, adapt_image=adapt_image,
-            position_likelihood=pos_config, solver_type="cholesky",
+            position_likelihood=pos_config, solver_type=dense_solver,
         )
     else:
         raise ValueError(f"Unsupported backend {backend!r}; expected 'operator' or 'dense'")
@@ -325,6 +326,14 @@ def save_seed(path, arc_mask):
     fits.writeto(path, np.asarray(arc_mask, dtype=np.uint8), overwrite=False)
 
 
+def _solver_diagnostics(info):
+    if info is None:
+        return {"solver_converged": None, "solver_iterations": None}
+    # Block-Schur NNLS reports steps; the operator solver reports n_iter.
+    iterations = info.steps if hasattr(info, "steps") else info.n_iter
+    return {"solver_converged": bool(info.converged), "solver_iterations": int(iterations)}
+
+
 def plot_joint(model, source, stage, image_data, noise_map, mask, path):
     """Plot the median reconstruction and separate image-plane components."""
     med = stage.medians()
@@ -390,8 +399,7 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
         "chi2_per_data": chi2_per_data,
         "lens_light_intensity": np.asarray(result.lens_amplitudes).tolist(),
         "adaptive_reg_rho": float(diag.adaptive_reg_rho),
-        "solver_converged": None if result.solver_info is None else bool(result.solver_info.converged),
-        "solver_iterations": None if result.solver_info is None else int(result.solver_info.n_iter),
+        **_solver_diagnostics(result.solver_info),
         "source_interpolation": source_interpolation_metadata(source.interpolation),
         "position_max_separation": None if diag.position is None else diag.position.max_separation,
         "position_penalty": None if diag.position is None else diag.position.penalty,
