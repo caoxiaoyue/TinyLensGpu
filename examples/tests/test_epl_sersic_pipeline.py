@@ -275,3 +275,68 @@ def test_mixcdf_dense_solver_and_ideal_arc_weights(modules, data, tmp_path, monk
         args.extend(["--solver", solver])
     with pytest.raises(SamplingReached):
         script.cli(args)
+
+
+@pytest.mark.parametrize("noiseless", [False, True])
+def test_double_mge_keeps_the_single_stage_source_and_weights(
+    modules, data, tmp_path, monkeypatch, noiseless,
+):
+    from astropy.io import fits
+
+    utils, _ = modules
+    script = importlib.import_module("fit_lens_src_pos_like_mixcdf_dense_mge")
+    image, noise, psf, mask = data
+    arc = np.zeros_like(image)
+    arc[6:10, 6:10] = 5.0
+    foreground = np.full_like(image, 2.0)
+    fits.writeto(tmp_path / "arc_ideal.fits", arc)
+    if noiseless:
+        fits.writeto(tmp_path / "lens_light_ideal.fits", foreground)
+    truth = {
+        "mass": {"theta_E": 1.0, "e1": 0.1, "e2": 0.0, "center_x": 0.0, "center_y": 0.0},
+        "shear": {"gamma1": 0.05, "gamma2": 0.05},
+    }
+    (tmp_path / "truth.json").write_text(json.dumps(truth))
+    monkeypatch.setattr(script, "read_data", lambda path: data)
+    positions = [[-1, 0], [1, 0]]
+    monkeypatch.setattr(script, "truth_positions", lambda truth: positions)
+    arc_mask, _ = utils.annular_source_seed(arc, noise, mask)
+    expected_data = arc + foreground if noiseless else image
+
+    class SamplingReached(Exception):
+        pass
+
+    def check_model(model, config, **kwargs):
+        ref, source, _ = utils.build_joint(
+            expected_data, noise, psf, mask, arc_mask, positions, truth=truth,
+            source_n=30, source_grid_type="mixture_cdf", adapt_image=arc,
+            adaptive_reg_rho=utils.uniform_param("adaptive_reg_rho", 0.0, 20.0),
+            backend="dense", dense_solver="nnls",
+        )
+        assert model.solver_type == "nnls" and model.evidence_mode == "source_only"
+        assert model.source_model.n == source.n == 30
+        np.testing.assert_array_equal(model.data_1d, expected_data[~mask])
+        np.testing.assert_array_equal(model.noise_1d, noise[~mask])
+        np.testing.assert_allclose(model.sim_obj.grid_builder.weights, ref.sim_obj.grid_builder.weights)
+        specs = extract_prior_specs(model)
+        assert len(specs) == 18
+        assert specs[:10] == extract_prior_specs(ref)[:10]
+        lenses = model.phys_model.lens_light
+        assert len(lenses) == 40
+        for group in (lenses[:20], lenses[20:]):
+            np.testing.assert_allclose(
+                [float(g.sigma.value) for g in group], np.geomspace(0.02, 2.0, 20), rtol=1e-6,
+            )
+            assert all(not g.sigma.dynamic and not g.flux.dynamic for g in group)
+            assert all(float(g.flux.value) == 1.0 for g in group)
+            for attr in ("center_x", "center_y", "e1", "e2"):
+                assert all(getattr(g, attr) is getattr(group[0], attr) for g in group)
+                assert getattr(lenses[0], attr) is not getattr(lenses[20], attr)
+        raise SamplingReached
+
+    monkeypatch.setattr(script, "run_sampling", check_model)
+    args = ["--data-dir", str(tmp_path), "--output-dir", str(tmp_path / "result")]
+    if noiseless:
+        args.append("--noiseless")
+    with pytest.raises(SamplingReached):
+        script.cli(args)

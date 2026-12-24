@@ -1,4 +1,4 @@
-"""Shared model assembly and diagnostics for the EPL/Sersic examples."""
+"""Shared model assembly and diagnostics for EPL examples with foreground light."""
 
 import gzip
 import os
@@ -205,8 +205,9 @@ def build_joint(
     source_grid_type="uniform",
     backend="operator",
     dense_solver="cholesky",
+    lens_light=None,
 ):
-    """Build a joint pixelized inversion (operator PCG or dense Cholesky or NNLS), using Stage A or mock truth priors."""
+    """Fit a pixelized source jointly with a Sérsic or supplied unit-amplitude bases."""
     if (stage is None) == (truth is None):
         raise ValueError("Provide exactly one of stage or truth")
     epl, shear = _mass_from_stage(stage) if stage is not None else _mass_from_truth(truth)
@@ -220,7 +221,8 @@ def build_joint(
         adaptive_reg_rho=adaptive_reg_rho,
     )
     phys = PhysicalModel(
-        lens_mass=[epl, shear], source_light=[source], lens_light=[sersic_lens(stage)],
+        lens_mass=[epl, shear], source_light=[source],
+        lens_light=[sersic_lens(stage)] if lens_light is None else lens_light,
     )
     pos_config = {
         "positions": np.asarray(positions, dtype=float).tolist(),
@@ -334,10 +336,11 @@ def _solver_diagnostics(info):
     return {"solver_converged": bool(info.converged), "solver_iterations": int(iterations)}
 
 
-def plot_joint(model, source, stage, image_data, noise_map, mask, path):
-    """Plot the median reconstruction and separate image-plane components."""
-    med = stage.medians()
-    params = jnp.asarray([med[name] for name in stage.param_names])
+def plot_joint(model, source, stage, image_data, noise_map, mask, path, *,
+               parameters=None, lens_label="Sersic"):
+    """Plot a joint reconstruction, using marginal medians by default."""
+    values = stage.medians() if parameters is None else parameters
+    params = jnp.asarray([values[name] for name in stage.param_names])
     result, diag = model.evaluate_with_diagnostics(params, include_components=True)
     require_valid_reconstruction(result, diag, context="plotting joint reconstruction")
     save_source_record(Path(path).with_suffix(".source.pkl"), diag)
@@ -389,7 +392,7 @@ def plot_joint(model, source, stage, image_data, noise_map, mask, path):
             image_axes=[axes[0, 0], axes[0, 1], axes[1, 1]],
             source_ax=axes[1, 2], lens_mass=model.phys_model,
         )
-    fig.suptitle(f"EPL+Shear, Sersic lens light, pixelized source (gamma={med['gamma']:.3f})")
+    fig.suptitle(f"EPL+Shear, {lens_label} lens light, pixelized source (gamma={values['gamma']:.3f})")
     fig.tight_layout()
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)

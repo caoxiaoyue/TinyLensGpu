@@ -1,4 +1,32 @@
-# EPL + Shear with Sersic Lens Light
+# EPL + Shear with Sérsic or MGE lens light
+
+## Single-stage dense foreground comparison
+
+Use the same high-resolution Sérsic mock for both foreground models. Run
+`python sim_data.py` once if the `data/` directory is missing.
+
+```bash
+python fit_lens_src_pos_like_mixcdf_dense.py --solver nnls --adaptive-reg
+python fit_lens_src_pos_like_mixcdf_dense_mge.py --solver nnls --adaptive-reg
+python fit_lens_src_pos_like_mixcdf_dense_mge.py --solver nnls --adaptive-reg --noiseless
+```
+
+Both dense fits use a 30 × 30 MixCDF source, the ideal arc for the grid and
+adaptive regularization, truth-based positions and the same mass priors.
+The MGE fit uses two independent centres and ellipticities. Within a group,
+20 Gaussians share the geometry, with fixed widths from 0.02″ to 2″.
+NNLS jointly solves all 40 fluxes and 900 source intensities. The default
+`source_only` score uses the source curvature block for the determinant.
+
+The MGE script defaults to NNLS and adaptive regularization. Its
+`--noiseless` flag sums the ideal arc and lens light without changing
+the original noise weights, PSF or masks. Results go into a fresh run
+under `output_single_mixcdf_dense_mge/` or a new `--output-dir`.
+Use `posterior.csv` for the marginal medians and 68% intervals. As the two
+MGE groups can exchange labels, the reconstruction and its diagnostics
+use the sampled point with the highest likelihood.
+
+## Operator examples
 
 Run from this directory in the `tinylens_gpu` environment:
 
