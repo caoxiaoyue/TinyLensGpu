@@ -1,4 +1,4 @@
-"""Fixed-strength L-BFGS-B reconstruction of signed source and potential."""
+"""Fixed-strength L-BFGS reconstruction of signed source and potential."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from .potential_correction_result import (
 # cutoff for typical fits. Callers can request stricter endpoint qualification.
 DEFAULT_GN_STATIONARITY_TOL = 1e4
 
-# Keep the archived optimizer controls fixed across backends and strength calls.
+# Shared optimization budget, initial history length and stopping tolerances.
 _LBFGSB_OPTIONS = {
     "maxfun": 120000,
     "maxcor": 30,
@@ -154,11 +154,11 @@ def _dense_stationarity(vs, vp, gs, gp, covariance):
 class _DenseLBFGSBackend:
     name = "dense"
     determinant_method = "full_data_space"
-    configuration = {}
     decode = staticmethod(_decode_dense)
 
     def __init__(self, problem):
         self.problem = problem
+        self.configuration = {"dense_solver": "scipy", "optimizer": "scipy_lbfgsb"}
         self.reference = None
         self.value_and_grad = problem._white_kernel(self.decode)
 
@@ -219,6 +219,13 @@ class _DenseLBFGSBackend:
         )
         jax.block_until_ready(reference)
         self.reference = reference
+
+    def reference_diagonals(self):
+        self.prepare_reference()
+        return (
+            jnp.sum(self.reference.potential_jacobian**2, axis=0),
+            jnp.diag(self.reference.potential_roughness),
+        )
 
     def prepare_coordinates(self, strengths):
         reference = self.reference
@@ -290,11 +297,15 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
     intensities and zero potential. The optional whitening reference uses the
     same fitted grid, with its own source values and interpolation mode.
 
-    The three prior strengths are supplied to each fit. L-BFGS-B works in
+    The three prior strengths are supplied to each fit. L-BFGS works in
     coordinates whitened at the reference. The reported image, undamped GN
     stationarity statistic and local evidence use the final Hermite model.
-    Both backends use the renderer's Float32 or Float64 dtype for JAX
-    computations. SciPy maintains its L-BFGS-B state in Float64.
+    The default dense solver uses SciPy L-BFGS-B and a data-space factor.
+    Set ``dense_solver="jax"`` for full parameter-space Cholesky factors in
+    Float64. This uses device L-BFGS for Float64 images and SciPy L-BFGS-B
+    for Float32 images. ``"auto"`` selects this on GPUs when there
+    are at least as many data points as unknowns. Both solvers optimize
+    signed, unconstrained fields and start afresh at each strength triple.
     """
 
     def __init__(
@@ -310,6 +321,7 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
         source_scale=None,
         initialization_provenance=None,
         whitening_reference=None,
+        dense_solver="scipy",
         solve_rtol=None,
         solve_atol=0.0,
     ):
@@ -361,9 +373,26 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
             "gradient_policy": "current_autodiff_cubic_hermite",
             "reset_each_fit": True,
         }
-        self._objective_kernel = jax.jit(self._objective)
-        self._value_and_grad = jax.jit(jax.value_and_grad(self._objective))
-        self._dense_backend = _DenseLBFGSBackend(self)
+        self._initial_image = None
+        self._render_initial = jax.jit(self._forward)
+        self._initial_loss = jax.jit(self._image_objective)
+        self._evaluate_endpoint = jax.jit(
+            jax.value_and_grad(self._objective_with_fields, has_aux=True)
+        )
+        if dense_solver not in ("scipy", "jax", "auto"):
+            raise ValueError("dense_solver must be 'scipy', 'jax' or 'auto'")
+        if dense_solver == "auto":
+            use_device = (
+                jax.default_backend() == "gpu" and self.n_joint <= renderer.n_active
+            )
+            dense_solver = "jax" if use_device else "scipy"
+        self.dense_solver = dense_solver
+        if dense_solver == "jax":
+            from ._potential_lbfgs_dense import _JaxDenseBackend
+
+            self._dense_backend = _JaxDenseBackend(self)
+        else:
+            self._dense_backend = _DenseLBFGSBackend(self)
         self._operator_backends = {}
 
     def _zero_potential_start(self, source, name):
@@ -397,11 +426,31 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
         return source_penalty, potential_penalty
 
     def _objective(self, values, strengths):
-        residual = (self._forward(values) - self.data_active) / self.noise_active
+        return self._image_objective(values, strengths, self._forward(values))
+
+    def _image_objective(self, values, strengths, image):
+        return self._loss_and_penalty(values, strengths, image)[0]
+
+    def _loss_and_penalty(self, values, strengths, image):
+        residual = (image - self.data_active) / self.noise_active
         source_penalty, potential_penalty = self._penalties(
             *self._joint(values), strengths
         )
-        return 0.5 * (jnp.vdot(residual, residual) + source_penalty + potential_penalty)
+        objective = 0.5 * (
+            jnp.vdot(residual, residual) + source_penalty + potential_penalty
+        )
+        return objective, source_penalty + potential_penalty
+
+    def _objective_with_fields(self, values, strengths):
+        """Use one physical render for the endpoint gradient and exported maps."""
+        fields, brightness, _ = self.renderer._render_fields(
+            *self._joint(values), self.macro_mapping
+        )
+        # Use the fitted-pixel FFT for the objective. The full cutout for
+        # diagnostics has its own crop but shares the same ray evaluation.
+        active = self.renderer.psf_response.forward(brightness)
+        objective, penalty = self._loss_and_penalty(values, strengths, active)
+        return objective, (fields, penalty)
 
     def _white_kernel(self, decode):
         def objective(z, strengths, base, coordinates):
@@ -410,12 +459,17 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
         return jax.jit(jax.value_and_grad(objective))
 
     def _minimize(self, numerical, strengths, coordinates, max_iter, timings):
+        device_minimize = getattr(numerical, "device_minimize", None)
+        if device_minimize is not None:
+            return device_minimize(strengths, coordinates, max_iter)
         args = (strengths, self.initial_values, coordinates)
 
         def evaluate(z):
             started = perf_counter()
+            # JIT accepts the SciPy array directly. Cast on the host so the
+            # transfer does not need a separate device dispatch.
             value, gradient = numerical.value_and_grad(
-                jnp.asarray(z, dtype=self.dtype), *args
+                np.asarray(z, dtype=self.dtype), *args
             )
             result = float(value), np.asarray(gradient)
             timings.setdefault(
@@ -494,14 +548,20 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
         timings = {}
         values = self.initial_values
         native = endpoint = gradient_inf = white_gradient_inf = None
-        initial_objective = evidence = None
+        initial_objective = evidence = fields = penalty = None
         reason = None
         try:
             started = perf_counter()
             numerical.prepare_reference()
             timings["fixed_reference_seconds"] = perf_counter() - started
             started = perf_counter()
-            initial_objective = float(self._objective_kernel(values, weights))
+            # Every call starts at the same fields. Only the prior strengths
+            # change the initial loss, so keep the unweighted image.
+            if self._initial_image is None:
+                self._initial_image = self._render_initial(values)
+            initial_objective = float(
+                self._initial_loss(values, weights, self._initial_image)
+            )
             timings["initial_objective_seconds"] = perf_counter() - started
             if not np.isfinite(initial_objective):
                 raise FloatingPointError("nonfinite_initial_objective")
@@ -519,7 +579,9 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
             values = candidate
             timings["optimizer_seconds"] = perf_counter() - started
             started = perf_counter()
-            objective, gradient = self._value_and_grad(values, weights)
+            (objective, (fields, penalty)), gradient = self._evaluate_endpoint(
+                values, weights
+            )
             gradient_inf = float(jnp.max(jnp.abs(gradient)))
             if not (np.isfinite(gradient_inf) and bool(jnp.isfinite(objective))):
                 raise FloatingPointError("nonfinite_endpoint")
@@ -549,8 +611,9 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
             reason = str(exc) or "numerical_failure"
 
         started = perf_counter()
-        penalty = sum(self._penalties(*self._joint(values), weights))
-        products = self._field_products(values, strengths, penalty)
+        if penalty is None:
+            penalty = sum(self._penalties(*self._joint(values), weights))
+        products = self._field_products(values, strengths, penalty, fields=fields)
         if reason is None:
             finite_maps = all(
                 bool(
@@ -610,7 +673,10 @@ class LBFGSPotentialCorrection(_PotentialCorrectionObservation):
                 **endpoint_controls,
                 "max_iter": max_iter,
                 "optimizer_state_dtype": "float64",
-                "optimizer_options": {**_LBFGSB_OPTIONS, "maxiter": max_iter},
+                "optimizer_options": {
+                    **getattr(numerical, "optimizer_options", _LBFGSB_OPTIONS),
+                    "maxiter": max_iter,
+                },
                 "gn_stationarity_tol": tolerance,
                 "solve_atol": self.solve_atol,
                 "timings": timings,

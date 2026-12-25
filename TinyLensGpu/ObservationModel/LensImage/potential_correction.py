@@ -203,7 +203,7 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         brightness = jnp.sum(
             self.mapping.weights * source[self.mapping.indices], axis=1
         )
-        ax, ay = self.renderer.potential_grid.deflection(potential)
+        ax, ay = self.renderer.potential_deflection(potential)
         return brightness - self.gradient_x * ax - self.gradient_y * ay
 
     def forward(self, joint_values):
@@ -223,7 +223,7 @@ class SingleStepPotentialCorrection(_PotentialCorrectionProblem):
         """Apply the exact transpose M.T to selected native data pixels."""
         with jax.experimental.enable_x64(self.dtype == jnp.float64):
             subpixel = self.renderer.image_adjoint(image_active)
-            potential = self.renderer.potential_grid.deflection_adjoint(
+            potential = self.renderer.potential_deflection_adjoint(
                 -self.gradient_x * subpixel,
                 -self.gradient_y * subpixel,
             )

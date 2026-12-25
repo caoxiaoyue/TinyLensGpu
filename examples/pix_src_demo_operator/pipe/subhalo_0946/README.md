@@ -123,3 +123,42 @@ by the shared noise map.
 `--mock-recovery` is retained for mock datasets with `truth.json` and
 `perturbation_ideal.fits`; this J0946 data directory has neither, so leave it
 off.
+
+## Non-parametric potential correction
+
+After Refine-Mass, run the signed source and potential reconstruction from
+this directory. Choose a new output directory for each run.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python run_pt_iter.py --output output_pt_dense
+CUDA_VISIBLE_DEVICES=0 python run_pt_iter.py --fixed-strengths 3 1.5e6 900 --output output_pt_fixed
+CUDA_VISIBLE_DEVICES=0 python run_pt_iter.py --dense-solver scipy --fixed-strengths 3 1.5e6 900 --output output_pt_reference
+```
+
+The default keeps Float64, the arc mask, 4 × 4 subpixels from the supplied
+Refine-Mass fit and the 0.1 arcsec potential grid. It selects the JAX dense
+solver on a GPU when there are at least as many data pixels as joint unknowns.
+The original data-space method remains available with `--dense-solver scipy`.
+See the [solver guide](../../../../docs/guides/potential-correction.md#fixed-strength-l-bfgs)
+for precision, endpoint checks and local-minimum caveats.
+
+Each row in `evaluations.jsonl` records one uncached fit. Its `fit_seconds`
+includes whitening, optimization, endpoint evidence and result products.
+The first call can include JIT compilation. The DE summary in `completion.json`
+reports the median, mean and 90th percentile in `warm_fit_ms` after the first
+call, including failed fits. Only qualified results can win. A single
+`--fixed-strengths` invocation also pays for replay and initialization.
+
+To time repeated fits on one prepared observation, run from the repository's
+`benchmarks/` directory. The optional comparison uses the same frozen source,
+image and noise for both solvers. Each solver starts fresh at every call.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python lbfgs_j0946.py --compare-scipy --repeats 5 \
+  --strengths 3 1.5e6 900 --strengths 2 1e4 1e4 --output j0946_timing.json
+```
+
+Use `--replay-evaluations PATH` in place of `--strengths` and `--repeats`
+to refit the triples in a previous `evaluations.jsonl`, including failures.
+See the [J0946 validation record](../../../../docs/validation/lbfgs-j0946-dense.md)
+for the timing protocol, numerical checks and DE results.

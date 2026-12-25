@@ -25,8 +25,12 @@ def _scientific_control():
         PotentialCorrectionRenderer,
         SimulatorConfig,
     )
+    from TinyLensGpu.ForwardSimulation.LensImage._pixelized_psf import (
+        PixelizedPSFResponse,
+    )
     from TinyLensGpu.ObservationModel import IterativePotentialCorrection
     from TinyLensGpu.PhysicalModel import PhysicalModel, SIS, Shear
+    from TinyLensGpu.utils.lensing.potential import PotentialGrid
 
     def brightness(x, y):
         return jnp.exp(
@@ -43,6 +47,16 @@ def _scientific_control():
         px, py = jnp.meshgrid(jnp.arange(-2, 3) * 0.0375, jnp.arange(-2, 3) * 0.0375)
         psf = jnp.exp(-(px**2 + py**2) / (2 * 0.05**2))
         psf = psf / psf.sum()
+        config = SimulatorConfig(0.0375, 64, psf, 2, (radius < 0.45) | (radius > 1.1))
+        # The fixed partition includes unknowns across the PSF footprint.
+        # Preserve that node order while querying only emitting arc rays.
+        response = PixelizedPSFResponse(config.mask, psf, config.nsub)
+        ray_x, ray_y = response.ray_coordinates(config)
+        footprint = PotentialGrid.from_queries(ray_x, ray_y, spacing=0.075)
+        arc = config.arc_active_subpixels.ravel()[response.render_subpixels]
+        grid = PotentialGrid.from_queries(
+            ray_x[arc], ray_y[arc], spacing=0.075, node_indices=footprint.node_indices
+        )
         renderer = PotentialCorrectionRenderer(
             PhysicalModel(
                 lens_mass=[
@@ -52,15 +66,14 @@ def _scientific_control():
                 source_light=[],
                 lens_light=[],
             ),
-            SimulatorConfig(0.0375, 64, psf, 2, (radius < 0.45) | (radius > 1.1)),
+            config,
             49,
             (-0.4, 0.4, -0.4, 0.4),
-            potential_spacing=0.075,
+            potential_grid=grid,
             dtype="float64",
         )
         # The analytic mock bypasses source interpolation, so impose the
         # same pre-PSF emission region as the pixelized fit explicitly.
-        arc = renderer.sim_config.arc_active_subpixels.ravel()[renderer.psf_response.render_subpixels]
         image = renderer.image_forward(
             jnp.where(arc, brightness(*renderer.macro_mapping), 0.0), full_image=True
         )

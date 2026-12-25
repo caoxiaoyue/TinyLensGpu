@@ -23,9 +23,8 @@ def _fit_worker():
     import jax
     import jax.numpy as jnp
     import numpy as np
+    import scipy
 
-    from examples.potential_correction.shared.lbfgs_resources import measure_lbfgs_fit
-    from examples.potential_correction.shared.result_products import json_safe
     from TinyLensGpu.ForwardSimulation import (
         PotentialCorrectionRenderer,
         SimulatorConfig,
@@ -90,12 +89,21 @@ def _fit_worker():
             (problem.initial_values, problem.noise_logdet, renderer.psf_fft)
         )
         preparation_seconds = perf_counter() - started
-        result, resources = measure_lbfgs_fit(
-            problem, strengths, backend="operator", block_size=32
+        started = perf_counter()
+        result = problem.fit(strengths, backend="operator", block_size=32)
+        jax.block_until_ready(
+            (
+                result.source_values,
+                result.potential_values,
+                result.nonlinear_model_image,
+                result.log_evidence,
+            )
         )
+        fit_seconds = perf_counter() - started
 
+    device = next(iter(result.source_values.devices()))
     configuration = dict(result.configuration)
-    configuration.pop("timings")
+    timings = configuration.pop("timings")
     # The fixed generated partition can be recovered from its layout and sizes.
     configuration.pop("block_indices")
     record = {
@@ -115,12 +123,27 @@ def _fit_worker():
         "configuration": configuration,
         "strengths": asdict(strengths),
         "resources": {
-            **resources,
+            "device": device.device_kind,
+            "platform": device.platform,
+            "precision": result.dtype,
+            "jax": jax.__version__,
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "xla_preallocate": os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE"),
+            "cold_fit_seconds_including_compilation": fit_seconds,
+            "fit_stage_seconds": timings,
+            "peak_device_bytes_in_use": (device.memory_stats() or {}).get(
+                "peak_bytes_in_use"
+            ),
+            "peak_memory_method": (
+                "JAX device allocator peak_bytes_in_use from initialization "
+                "through the synchronized fit"
+            ),
             "synchronized_preparation_seconds": preparation_seconds,
         },
         "live_shapes": sorted({tuple(array.shape) for array in jax.live_arrays()}),
     }
-    print(json.dumps(json_safe(record), allow_nan=False))
+    print(json.dumps(record, default=lambda x: np.asarray(x).tolist(), allow_nan=False))
 
 
 def _audit_allocations(dump_directory, configuration, live_shapes):

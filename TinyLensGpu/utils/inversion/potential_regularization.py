@@ -81,7 +81,11 @@ class PotentialRegularization:
                     (self.windows.shape[0], self.grid.n_unknown), dtype=self.dtype
                 )
                 .at[jnp.arange(self.windows.shape[0])[:, None], self.windows]
-                .set(jnp.broadcast_to(self.coefficients, self.windows.shape))
+                .set(
+                    jnp.broadcast_to(self.coefficients, self.windows.shape),
+                    # Each row visits five distinct potential nodes.
+                    unique_indices=True,
+                )
             )
             return jnp.asarray(lambda_potential, dtype=self.dtype) * (
                 difference.T @ difference

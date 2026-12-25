@@ -96,8 +96,10 @@ class PotentialCorrectionRenderer:
     potential_spacing : float, optional
         Angular spacing, default twice the native image pixel spacing.
     potential_grid : PotentialGrid, optional
-        Explicit geometry matching all subpixels that can illuminate the fit
-        through the PSF, including those outside the fit mask.
+        Explicit geometry matching the active arc subpixels in render order
+        (``potential_query_x``, ``potential_query_y``). Subpixels outside
+        ``sim_config.arc_mask`` emit no source light and have zero gradient, so
+        they do not require potential nodes.
     dtype : {"float64", "float32"}
         Explicit numerical precision. Calls use a scoped precision context;
         process defaults outside the call are unchanged. Caller-created input
@@ -211,6 +213,25 @@ class PotentialCorrectionRenderer:
             x, y = self._psf_response.ray_coordinates(sim_config)
             self.query_x = jnp.asarray(x, dtype=self.dtype)
             self.query_y = jnp.asarray(y, dtype=self.dtype)
+            support_mask = np.asarray(self._render_support, dtype=bool)
+            self._all_render_supported = bool(support_mask.all())
+            self._support_indices = jnp.asarray(
+                np.flatnonzero(support_mask), dtype=jnp.int32
+            )
+            if self._support_indices.size == 0:
+                raise ValueError(
+                    "Active arc support must include at least one render subpixel"
+                )
+            self.potential_query_x = (
+                self.query_x
+                if self._all_render_supported
+                else self.query_x[self._support_indices]
+            )
+            self.potential_query_y = (
+                self.query_y
+                if self._all_render_supported
+                else self.query_y[self._support_indices]
+            )
             self.agg_segment_ids = self._psf_response.render_parents
             if potential_grid is None:
                 spacing = (
@@ -219,8 +240,8 @@ class PotentialCorrectionRenderer:
                     else potential_spacing
                 )
                 potential_grid = PotentialGrid.from_queries(
-                    self.query_x,
-                    self.query_y,
+                    self.potential_query_x,
+                    self.potential_query_y,
                     spacing=spacing,
                     dtype=self.dtype.name,
                 )
@@ -235,15 +256,18 @@ class PotentialCorrectionRenderer:
             if (
                 potential_grid.query_x.dtype != self.dtype
                 or not np.array_equal(
-                    np.asarray(potential_grid.query_x), np.asarray(self.query_x)
+                    np.asarray(potential_grid.query_x),
+                    np.asarray(self.potential_query_x),
                 )
                 or not np.array_equal(
-                    np.asarray(potential_grid.query_y), np.asarray(self.query_y)
+                    np.asarray(potential_grid.query_y),
+                    np.asarray(self.potential_query_y),
                 )
             ):
                 raise ValueError(
-                    "Explicit potential geometry must match the PSF render subpixel queries "
-                    "and dtype. Rebuild from the current renderer's query_x and query_y."
+                    "Explicit potential geometry must match the active arc subpixel "
+                    "queries and dtype. Rebuild from the current renderer's "
+                    "potential_query_x and potential_query_y."
                 )
             self.potential_grid = potential_grid
             self.macro_mapping = self.prepare_macro()
@@ -299,6 +323,32 @@ class PotentialCorrectionRenderer:
             self.source_interpolation, potential_values, macro_mapping=macro_mapping
         )
 
+    def potential_deflection(self, potential_values) -> tuple[Array, Array]:
+        """Interpolate core-node deflection onto render subpixels (zero outside arc)."""
+        with jax.experimental.enable_x64(self.dtype == jnp.float64):
+            ax, ay = self.potential_grid.deflection(potential_values)
+            if self._all_render_supported:
+                return ax, ay
+            support = jnp.zeros_like(self.query_x).at[self._support_indices]
+            return (
+                support.set(ax, indices_are_sorted=True, unique_indices=True),
+                support.set(ay, indices_are_sorted=True, unique_indices=True),
+            )
+
+    def potential_deflection_adjoint(self, values_x, values_y) -> Array:
+        """Exact transpose of :meth:`potential_deflection` from render subpixels."""
+        with jax.experimental.enable_x64(self.dtype == jnp.float64):
+            vx = jnp.asarray(values_x, dtype=self.dtype)
+            vy = jnp.asarray(values_y, dtype=self.dtype)
+            if vx.shape != self.query_x.shape or vy.shape != self.query_y.shape:
+                raise ValueError(
+                    "Deflection adjoint values must match render query shapes"
+                )
+            if not self._all_render_supported:
+                vx = vx[self._support_indices]
+                vy = vy[self._support_indices]
+            return self.potential_grid.deflection_adjoint(vx, vy)
+
     def _source_mapping_for(
         self, interpolation, potential_values=None, *, macro_mapping=None
     ):
@@ -307,7 +357,7 @@ class PotentialCorrectionRenderer:
         with jax.experimental.enable_x64(self.dtype == jnp.float64):
             bx, by = rays
             if potential_values is not None:
-                ax, ay = self.potential_grid.deflection(potential_values)
+                ax, ay = self.potential_deflection(potential_values)
                 bx, by = bx - ax, by - ay
             weights, indices, valid = self.source_grid.stencil(
                 bx, by, interpolation=interpolation
@@ -430,6 +480,27 @@ class PotentialCorrectionRenderer:
                 self._psf_adjoint(image_values), self.agg_segment_ids, self.nsub,
             )
 
+    def _render_fields(self, source, potential, macro_mapping):
+        """Array outputs shared by public rendering and compiled fit products."""
+        mapping = self.source_mapping(potential, macro_mapping=macro_mapping)
+        brightness = self._source_render_brightness(source, mapping)
+        image = self._psf_response.full_image(brightness)
+        derivatives = self.potential_grid.derivatives(potential)
+
+        def diagnostic(value):
+            return jnp.full_like(potential, jnp.nan).at[
+                self.potential_grid.core_indices
+            ].set(value, indices_are_sorted=True, unique_indices=True)
+
+        fields = (
+            image,
+            image.ravel()[self.flat_indices],
+            diagnostic(derivatives.deflection_x),
+            diagnostic(derivatives.deflection_y),
+            diagnostic(derivatives.convergence),
+        )
+        return fields, brightness, mapping
+
     def render(
         self, source_values, potential_values, *, macro_mapping=None
     ) -> PotentialRenderResult:
@@ -441,28 +512,23 @@ class PotentialCorrectionRenderer:
                 jnp.all(jnp.isfinite(source)) & jnp.all(jnp.isfinite(potential))
             ):
                 raise ValueError("Supplied source and potential values must be finite")
-            mapping = self.source_mapping(potential, macro_mapping=macro_mapping)
-            brightness = self._source_render_brightness(source, mapping)
-            image = self._psf_response.full_image(brightness)
-            derivatives = self.potential_grid.derivatives(potential)
-            diagnostic = (
-                lambda value: jnp.full_like(potential, jnp.nan)
-                .at[self.potential_grid.core_indices]
-                .set(value)
+            fields, _, mapping = self._render_fields(
+                source, potential, macro_mapping
             )
-            ax, ay = self.potential_grid.deflection(potential)
+            image, active, dx, dy, convergence = fields
+            ax, ay = self.potential_deflection(potential)
             return PotentialRenderResult(
                 image,
-                image.ravel()[self.flat_indices],
+                active,
                 source,
                 self.source_x_axis,
                 self.source_y_axis,
                 self.source_bbox,
                 potential,
                 self.potential_grid,
-                diagnostic(derivatives.deflection_x),
-                diagnostic(derivatives.deflection_y),
-                diagnostic(derivatives.convergence),
+                dx,
+                dy,
+                convergence,
                 self.potential_grid.derivative_valid,
                 ax,
                 ay,

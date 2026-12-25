@@ -267,7 +267,7 @@ class _PotentialCorrectionObservation:
             source, potential = self._joint(increment)
             mapping, gx, gy = linearization
             brightness = jnp.sum(mapping.weights * source[mapping.indices], axis=1)
-            ax, ay = self.renderer.potential_grid.deflection(potential)
+            ax, ay = self.renderer.potential_deflection(potential)
             return self.renderer.image_forward(brightness - gx * ax - gy * ay)
 
     def _jacobian_adjoint(self, image_active, linearization):
@@ -275,7 +275,7 @@ class _PotentialCorrectionObservation:
         with jax.experimental.enable_x64(self.dtype == jnp.float64):
             mapping, gx, gy = linearization
             subpixel = self.renderer.image_adjoint(image_active)
-            potential = self.renderer.potential_grid.deflection_adjoint(
+            potential = self.renderer.potential_deflection_adjoint(
                 -gx * subpixel, -gy * subpixel
             )
             return jnp.concatenate(
@@ -330,11 +330,15 @@ class _PotentialCorrectionObservation:
             "dtype": self.dtype.name,
         }
 
-    def _field_products(self, joint_values, strengths, penalty, *, linear_image=None):
+    def _field_products(
+        self, joint_values, strengths, penalty, *, linear_image=None, fields=None
+    ):
         """Render and assemble the raw products with the fit's physical penalty."""
         source, potential = self._joint(joint_values)
         finite = bool(jnp.all(jnp.isfinite(source)) & jnp.all(jnp.isfinite(potential)))
-        if finite:
+        if finite and fields is not None:
+            image, active, ax, ay, kappa = fields
+        elif finite:
             rendered = self.renderer.render(
                 source, potential, macro_mapping=self.macro_mapping
             )
@@ -370,7 +374,7 @@ class _PotentialCorrectionObservation:
                     dtype=self.dtype,
                 )
                 .at[self.renderer.flat_indices]
-                .set(values)
+                .set(values, indices_are_sorted=True, unique_indices=True)
                 .reshape(self.renderer.image_shape)
             )
 

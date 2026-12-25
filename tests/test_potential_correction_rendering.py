@@ -166,11 +166,18 @@ def test_masked_emitter_is_suppressed_without_wrapping_around_the_cutout():
                                    expected_adjoint, atol=2e-15)
         np.testing.assert_allclose(potential.source_adjoint(probe), expected_adjoint, atol=2e-15)
 
-        old_grid = PotentialGrid.from_queries(
+        arc_grid = PotentialGrid.from_queries(
             config.xgrid_sub_1d, config.ygrid_sub_1d, spacing=potential.potential_grid.spacing,
         )
-        with pytest.raises(ValueError, match="PSF render subpixel queries"):
-            PotentialCorrectionRenderer(physical, config, size, bbox, potential_grid=old_grid)
+        np.testing.assert_array_equal(potential.potential_grid.query_x, arc_grid.query_x)
+        np.testing.assert_array_equal(potential.potential_grid.query_y, arc_grid.query_y)
+        PotentialCorrectionRenderer(physical, config, size, bbox, potential_grid=arc_grid)
+
+        halo_grid = PotentialGrid.from_queries(
+            potential.query_x, potential.query_y, spacing=potential.potential_grid.spacing,
+        )
+        with pytest.raises(ValueError, match="active arc subpixel queries"):
+            PotentialCorrectionRenderer(physical, config, size, bbox, potential_grid=halo_grid)
 
 
 @pytest.mark.parametrize("field", ["source", "subpixel_image"])
@@ -364,7 +371,7 @@ def test_incomplete_or_mismatched_explicit_geometry_fails_without_mask_erosion()
         macro = PhysicalModel(
             lens_mass=[Shear(gamma1=0.0, gamma2=0.0)], source_light=[], lens_light=[]
         )
-        with pytest.raises(ValueError, match="PSF render subpixel queries"):
+        with pytest.raises(ValueError, match="active arc subpixel queries"):
             PotentialCorrectionRenderer(
                 macro, config, 3, (-1.0, 1.0, -1.0, 1.0), potential_grid=grid
             )
@@ -404,3 +411,47 @@ def test_macro_mapping_can_be_rebuilt_without_changing_fixed_geometry():
 def test_unrepresentable_potential_indices_fail_informatively():
     with pytest.raises(ValueError, match="index range"):
         PotentialGrid.from_queries(np.array([1e20]), np.array([0.0]), spacing=0.1)
+
+
+def test_arc_mask_potential_grid_excludes_psf_halo_and_preserves_adjoint():
+    from TinyLensGpu.ForwardSimulation import PotentialCorrectionRenderer, SimulatorConfig
+    from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
+
+    with jax.experimental.enable_x64():
+        size, dpix = 21, 0.1
+        coords = (np.arange(size) - (size - 1) / 2.0) * dpix
+        xx, yy = np.meshgrid(coords, coords, indexing="xy")
+        rr = np.hypot(xx, yy)
+        arc_mask = (rr < 0.55) | (rr > 0.85)
+        psf = jnp.ones((7, 7), dtype=jnp.float64) / 49.0
+        config = SimulatorConfig(dpix, size, psf, nsub=2, mask=arc_mask)
+        macro = PhysicalModel(
+            lens_mass=[Shear(gamma1=0.05, gamma2=-0.03)],
+            source_light=[],
+            lens_light=[],
+        )
+        renderer = PotentialCorrectionRenderer(
+            macro, config, 4, (-0.5, 0.5, -0.5, 0.5), potential_spacing=0.1
+        )
+        grid = renderer.potential_grid
+        assert renderer.query_x.size > renderer.potential_query_x.size
+        assert grid.query_x.size == np.count_nonzero(~arc_mask) * 4
+        core_r = np.hypot(
+            np.asarray(grid.x)[np.asarray(grid.derivative_valid)],
+            np.asarray(grid.y)[np.asarray(grid.derivative_valid)],
+        )
+        # Central hole must not be filled by the 7x7 PSF halo.
+        assert core_r.min() > 0.35
+
+        rng = np.random.default_rng(31)
+        p = jnp.asarray(rng.normal(size=grid.n_unknown))
+        vx = jnp.asarray(rng.normal(size=renderer.query_x.size))
+        vy = jnp.asarray(rng.normal(size=renderer.query_y.size))
+        ax, ay = renderer.potential_deflection(p)
+        # Deflection is zero outside active arc support.
+        assert np.all(np.asarray(ax)[~np.asarray(renderer._render_support)] == 0.0)
+        assert np.all(np.asarray(ay)[~np.asarray(renderer._render_support)] == 0.0)
+        adj = renderer.potential_deflection_adjoint(vx, vy)
+        lhs = jnp.vdot(vx, ax) + jnp.vdot(vy, ay)
+        rhs = jnp.vdot(p, adj)
+        np.testing.assert_allclose(lhs, rhs, rtol=1e-13, atol=1e-13)

@@ -14,7 +14,7 @@ subhalo detection significance, mass intervals or posterior-sampling results.
 | --- | --- | --- |
 | `SingleStepPotentialCorrection` | A source-gradient callable evaluated once at macro image-subpixel rays, then frozen; scientific mocks use analytic truth gradients | A linear source–potential prediction, plus a separate nonlinear re-render |
 | `IterativePotentialCorrection` | Truth brightness sampled at the fixed **source nodes**, with zero initial potential | A nonlinear image; mappings and gradients of the selected interpolant refresh after accepted updates |
-| `LBFGSPotentialCorrection` | Supplied signed intensities on the fixed source nodes, with zero initial potential | A cubic Hermite image optimized with L-BFGS-B at fixed strengths |
+| `LBFGSPotentialCorrection` | Supplied signed intensities on the fixed source nodes, with zero initial potential | A cubic Hermite image optimized with L-BFGS at fixed strengths |
 
 A documented small-step derivative of the truth can also supply the single-step
 gradient callable. All three fit the complete signed source and potential
@@ -147,13 +147,14 @@ adding its full solution. A rejected proposal cannot replace accepted fields.
 A small damping-dominated step does not establish convergence, and unresolved
 bilinear kinks can return an explicit stall.
 
-## Fixed-strength L-BFGS-B
+<a id="fixed-strength-l-bfgs-b"></a>
+
+## Fixed-strength L-BFGS
 
 Use the preceding example's observation, macro and initial source with a
-renderer configured for `cubic_hermite`. Both backends use the renderer's
-`float32` or `float64` dtype for JAX computations, including the objective,
-whitening and evidence. SciPy keeps its optimizer state in Float64. Supply all
-three physical strengths with each fit.
+renderer configured for `cubic_hermite`. Supply all three physical strengths
+with each fit. Reuse the fitter to share the fixed geometry, reference
+curvature and compiled kernels across strength triples.
 
 ```python
 from TinyLensGpu.ObservationModel import (
@@ -178,8 +179,44 @@ potential. Pass `whitening_reference=PotentialCorrectionWhiteningReference(value
 to use a distinct reference on the same grid with hard-box bilinear
 interpolation. Both the fit and endpoint evaluation use the Hermite image.
 
-The dense backend uses data-space whitening and the complete local GN
-determinant ratio. To use bounded principal blocks for whitening and
+Both dense methods use the full coupled, undamped local GN determinant ratio.
+Select the method in the `LBFGSPotentialCorrection` constructor.
+
+| `dense_solver` | Whitening and determinants | Optimizer |
+| --- | --- | --- |
+| `"scipy"` (library default) | Data-space reference in the renderer's dtype | SciPy L-BFGS-B, 30 history pairs |
+| `"jax"` | Full parameter-space Cholesky in Float64 | Device L-BFGS with a More–Thuente line search for Float64 images. Float32 images keep SciPy L-BFGS-B. |
+| `"auto"` (J0946 script default) | Selects `"jax"` on a GPU when data pixels outnumber or equal joint unknowns. Otherwise selects `"scipy"`. | Follows the selected method |
+
+All modes start with a 30-pair L-BFGS history and use Float64 optimizer state.
+The device solver expands the active history to at most 96 pairs once the
+fixed reference GN model predicts a decrease below `1e-8 * max(1, |objective|)`.
+This changes only the search direction. The reference metric, line search,
+stopping tolerances and independent endpoint checks stay fixed.
+
+The renderer sets the dtype of the objective, returned fields and evidence.
+The JAX dense method forms the prior, posterior and their log determinant
+difference in Float64 before conversion. This preserves small amplitude
+penalties beside large fourth-difference terms.
+
+The JAX method accumulates the local interpolation derivatives into native
+pixels, then applies the fitted PSF and noise metric. Sparse intermediate
+products retain all nonzero entries and all source–potential cross terms.
+Only fixed geometry, the starting image and strength-independent matrices
+are shared between strength triples.
+
+The optimizer evaluates fixed Float64 MixCDF marginals with a local
+seventh-degree expansion within 1/256 of a Gaussian width, using direct
+evaluation for unusually narrow or broad kernels. The final objective,
+gradient, maps and curvature use the original continuous marginals.
+Different search directions and line searches can reach different local
+minima. Check sensitive solutions against `dense_solver="scipy"` at the same
+strengths.
+
+For measured fit times and a same-input comparison across solver choices,
+see the [J0946 validation record](../validation/lbfgs-j0946-dense.md).
+
+To use bounded principal blocks for whitening and
 determinants, call `fitter.fit(strengths, backend="operator")`. The operator
 defaults to field-separated contiguous blocks of at most 64 coefficients and
 accepts the partition and PCG controls above.
@@ -196,7 +233,7 @@ coupled Gauss–Newton curvature at the endpoint. The operator uses PCG and
 checks its recomputed residual against the constructor's `solve_atol` and
 `solve_rtol`. Read the native status, evaluation counts and stationarity in
 `optimizer_info`. The operator certificate is in
-`optimizer_info.diagnostics["stationarity_solver"]`. L-BFGS-B sets
+`optimizer_info.diagnostics["stationarity_solver"]`. L-BFGS sets
 `solver_info=None`. The optimizer iteration limit defaults to `max_iter=3000`.
 
 ## Geometry, derivatives and the physical prior
@@ -207,18 +244,19 @@ preserved; the source box never expands automatically. Source gradients
 differentiate the same brightness interpolation within its selected cell.
 
 Core potential nodes **C** are the four coarse-grid interpolation corners
-needed by the subpixels in the PSF render region. This includes fitted pixels
-and their PSF halo. This computational footprint does not expand `arc_mask`:
-source brightness and its potential response are zero outside the arc before
-convolution. The default arc is the fit region.
+needed by the active `arc_mask` subpixels (`potential_query_x`,
+`potential_query_y`). Subpixels outside `arc_mask` in the PSF halo emit no
+source brightness and have zero potential response before convolution, so they
+do not add core potential nodes. The default arc is the fit region.
 Fitted unknowns live on
 **U**, the union of C and its axial one- and two-node neighbors. Nodes in U
 outside C are fitted support unknowns, including those outside the observed
 arc; they are not fixed-zero padding or additional observations. The observation
 mask is preserved, including holes, disconnected arcs and isolated pixels.
 Incomplete explicit geometry raises a validation error. When migrating an
-explicit grid, construct it from the new renderer's `query_x` and `query_y`
-using the desired spacing, origin, and any extra support nodes.
+explicit grid, construct it from the new renderer's `potential_query_x` and
+`potential_query_y` using the desired spacing, origin, and any extra support
+nodes.
 
 Potential spacing is independent of source resolution and defaults to twice
 the native image-pixel spacing. Centered physical derivatives use angular
@@ -258,12 +296,13 @@ establish that every support coefficient or broad potential mode is measured.
 | Single-step operator | `conditional_linear_gaussian` | `principal_block_cholesky` | False |
 | Iterative dense | `local_gauss_newton` | `full_cholesky` | False |
 | Iterative operator | `local_gauss_newton` | `principal_block_cholesky` | False |
-| L-BFGS-B dense | `local_gauss_newton` | `full_data_space` | False |
+| L-BFGS dense, SciPy data space | `local_gauss_newton` | `full_data_space` | False |
+| L-BFGS dense, JAX parameter space | `local_gauss_newton` | `full_cholesky` | False |
 | L-BFGS-B operator | `local_gauss_newton` | `principal_block_cholesky` | False |
 
 The single-step Gaussian formula uses its fitted **linear** residual. Its
 nonlinear re-render measures linearization error and does not replace that
-residual in evidence. GN/LM and L-BFGS-B evidence use the converged nonlinear
+residual in evidence. GN/LM and L-BFGS evidence use the converged nonlinear
 residual and a freshly evaluated, **undamped** Gauss–Newton curvature. Local
 linearization and block determinants are separate approximations. Agreement
 of fitted fields does not make absolute evidences or selected strengths
@@ -274,7 +313,7 @@ retains both an accepted partition and a rejected one with misleading recovery.
 valid deflection/convergence maps, selected data/noise, strengths, chi2,
 regularization penalty, objective, evidence terms/methods, dtype, status,
 configuration and initialization provenance. Single-step results contain
-`linear_*` and `nonlinear_*` image/residual products. GN/LM and L-BFGS-B
+`linear_*` and `nonlinear_*` image/residual products. GN/LM and L-BFGS
 `linear_*` products are **None** and the nonlinear image defines chi2/objective.
 Full residual maps are NaN at excluded observation pixels.
 
@@ -335,8 +374,18 @@ Boundary sides report fractional distance to an edge of the explicit natural-log
 range. A sampled boundary optimum is a reported limitation, not an interior
 optimum or a global-optimality certificate.
 
-Activate `tinylens_gpu`, use the repository root, set preallocation off, and
-choose fresh output directories to preserve existing evidence:
+### J0946 with a Refine-Mass fit
+
+The [J0946 example](../../examples/pix_src_demo_operator/pipe/subhalo_0946/README.md#non-parametric-potential-correction)
+replays the fixed macro and optimizes all three strengths with differential
+evolution. It also accepts a single triple with `--fixed-strengths`.
+
+### Archived mock examples
+
+The following commands and export helpers refer to the mock workflows in
+revision `c4045ff`. That revision includes the former
+`examples/potential_correction/` tree. Run from its repository root with
+fresh output directories to preserve earlier evidence.
 
 ```bash
 source ~/anaconda3/bin/activate && conda activate tinylens_gpu
@@ -361,7 +410,8 @@ Choose a new output directory for each L-BFGS-B mock run. The first two
 commands are small numerical demonstrations. Scientific runners also
 support `--mode tune`, but the retained 200×200 results are **fixed-strength**,
 not claims of converged scientific outer searches. Mock generation and
-single-step tuning commands are in the [example README](../../examples/potential_correction/README.md).
+single-step tuning commands are in that revision's
+`examples/potential_correction/README.md`.
 No PyAuto runtime or reference environment is needed.
 
 Scientific exports contain safe `reconstruction.npz`, `result.json`, complete

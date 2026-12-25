@@ -1,4 +1,4 @@
-"""Public fixed-strength L-BFGS-B fits against small explicit GN matrices."""
+"""Public fixed-strength L-BFGS fits against small explicit GN matrices."""
 
 import jax
 import numpy as np
@@ -6,6 +6,16 @@ import pytest
 
 from TinyLensGpu.ForwardSimulation import PotentialCorrectionRenderer, SimulatorConfig
 from TinyLensGpu.PhysicalModel import PhysicalModel, Shear
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_compiled_fits():
+    # Each problem closes over its own geometry. CPU LLVM executables for
+    # the preceding reconstruction suites can exhaust the process's memory
+    # mappings when both precisions and both dense methods compile here.
+    jax.clear_caches()
+    yield
+    jax.clear_caches()
 
 
 def _renderer(
@@ -85,7 +95,10 @@ def _joint(result):
     return np.r_[result.source_values, result.potential_values]
 
 
-def test_dense_fixed_strengths_qualify_against_complete_gn_reference(coupled_case):
+@pytest.mark.parametrize("dense_solver", ["scipy", "jax"])
+def test_dense_fixed_strengths_qualify_against_complete_gn_reference(
+    coupled_case, dense_solver
+):
     from TinyLensGpu.ObservationModel import (
         LBFGSPotentialCorrection,
         PotentialCorrectionStrengths,
@@ -101,6 +114,7 @@ def test_dense_fixed_strengths_qualify_against_complete_gn_reference(coupled_cas
         source_regularization="zero-order",
         regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
+        dense_solver=dense_solver,
     )
     result = fit.fit(strengths)
 
@@ -110,7 +124,9 @@ def test_dense_fixed_strengths_qualify_against_complete_gn_reference(coupled_cas
     assert result.algorithm == "lbfgs"
     assert result.dtype == "float64"
     assert result.evidence_method == "local_gauss_newton"
-    assert result.determinant_method == "full_data_space"
+    assert result.determinant_method == (
+        "full_data_space" if dense_solver == "scipy" else "full_cholesky"
+    )
     assert not result.evidence_is_exact
     assert result.strengths == strengths
     assert np.any(np.asarray(result.source_values) < 0)
@@ -180,7 +196,10 @@ def _first_white_step(base, inverse_root, forward, data_weighted, prior):
     )
 
 
-def test_dense_whitening_can_use_a_distinct_bilinear_reference(coupled_case):
+@pytest.mark.parametrize("dense_solver", ["scipy", "jax"])
+def test_dense_whitening_can_use_a_distinct_bilinear_reference(
+    coupled_case, dense_solver
+):
     from TinyLensGpu.ObservationModel import (
         LBFGSPotentialCorrection,
         PotentialCorrectionStrengths,
@@ -201,6 +220,7 @@ def test_dense_whitening_can_use_a_distinct_bilinear_reference(coupled_case):
         whitening_reference=PotentialCorrectionWhiteningReference(
             reference_source, "bilinear"
         ),
+        dense_solver=dense_solver,
     )
 
     zeros = np.zeros(renderer.potential_grid.n_unknown)
@@ -239,9 +259,12 @@ def test_dense_whitening_can_use_a_distinct_bilinear_reference(coupled_case):
     assert np.isfinite(result.optimizer_info.gn_stationarity)
 
 
-@pytest.mark.parametrize("backend", ["dense", "operator"])
+@pytest.mark.parametrize(
+    ("backend", "dense_solver"),
+    [("dense", "scipy"), ("dense", "jax"), ("operator", "scipy")],
+)
 def test_candidates_restart_and_use_the_supplied_amplitude_strength(
-    coupled_case, backend
+    coupled_case, backend, dense_solver
 ):
     from TinyLensGpu.ObservationModel import (
         LBFGSPotentialCorrection,
@@ -259,6 +282,7 @@ def test_candidates_restart_and_use_the_supplied_amplitude_strength(
         source_regularization="zero-order",
         regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
+        dense_solver=dense_solver,
     )
     results = [
         fit.fit(strengths, backend=backend) for strengths in (first, second, first)
@@ -314,7 +338,10 @@ def test_candidates_restart_and_use_the_supplied_amplitude_strength(
     assert np.linalg.norm(a.potential_values - b.potential_values) > 1e-3
 
 
-def test_dense_numerical_failure_keeps_fields_without_evidence(coupled_case):
+@pytest.mark.parametrize("dense_solver", ["scipy", "jax"])
+def test_dense_numerical_failure_keeps_fields_without_evidence(
+    coupled_case, dense_solver
+):
     from TinyLensGpu.ObservationModel import (
         LBFGSPotentialCorrection,
         PotentialCorrectionStrengths,
@@ -329,6 +356,7 @@ def test_dense_numerical_failure_keeps_fields_without_evidence(coupled_case):
         source_regularization="zero-order",
         regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
         source_scale=scale,
+        dense_solver=dense_solver,
     )
     stationary = fit.fit(
         PotentialCorrectionStrengths(0.13, 0.5, 120), gn_stationarity_tol=0
@@ -356,6 +384,10 @@ def test_dense_invalid_configuration_raises(coupled_case):
     )
 
     renderer, data, noise, initial_source, _ = coupled_case
+    with pytest.raises(ValueError, match="dense_solver"):
+        LBFGSPotentialCorrection(
+            renderer, data, noise, initial_source, dense_solver="unknown"
+        )
     with pytest.raises(ValueError, match="cubic_hermite"):
         LBFGSPotentialCorrection(_renderer("bilinear"), data, noise, initial_source)
     with pytest.raises(ValueError, match="initial_source"):
@@ -378,6 +410,43 @@ def test_dense_invalid_configuration_raises(coupled_case):
         fit.fit(PotentialCorrectionStrengths(1, 1, 1), max_iter=0)
 
 
+def test_float32_cholesky_keeps_small_amplitude_beside_large_roughness(coupled_case):
+    from TinyLensGpu.ObservationModel import (
+        LBFGSPotentialCorrection,
+        PotentialCorrectionStrengths,
+    )
+
+    renderer, data, noise, initial, scale = coupled_case
+    fit = LBFGSPotentialCorrection(
+        _renderer(dtype="float32"),
+        data,
+        noise,
+        initial,
+        dense_solver="jax",
+        source_regularization="zero-order",
+        regularization_geometry="pixel",
+        adaptive_reg_weighting_scheme="node",
+        source_scale=scale,
+    )
+    # In Float32 the diagonal addition of 0.75 can vanish completely.
+    strengths = PotentialCorrectionStrengths(1.0, 4e6, 0.75)
+    result = fit.fit(strengths, max_iter=1)
+    assert result.failure_reason == "native_optimizer_did_not_succeed"
+    assert result.log_evidence is None
+    assert result.configuration["factorization_dtype"] == "float64"
+    assert result.configuration["optimizer"] == "scipy_lbfgsb"
+    prior = _prior(renderer, scale, strengths)
+    jacobian = _jacobian(_weighted_render(renderer, noise), _joint(result).astype(float))
+    posterior = prior + jacobian.T @ jacobian
+    for actual, expected in (
+        (result.prior_logdet, prior),
+        (result.posterior_logdet, posterior),
+    ):
+        np.testing.assert_allclose(
+            actual, np.linalg.slogdet(expected)[1], rtol=0, atol=3e-4
+        )
+
+
 def _principal_logdet(matrix, blocks):
     return sum(np.linalg.slogdet(matrix[np.ix_(block, block)])[1] for block in blocks)
 
@@ -391,13 +460,14 @@ def _mixed_partition(n_source, n_joint, width):
 
 
 @pytest.mark.parametrize(
-    "backend",
+    ("backend", "dense_solver"),
     [
-        pytest.param("dense", marks=pytest.mark.slow),
-        "operator",
+        pytest.param("dense", "scipy", marks=pytest.mark.slow),
+        ("dense", "jax"),
+        ("operator", "scipy"),
     ],
 )
-def test_float32_fit_matches_same_backend_float64(coupled_case, backend):
+def test_float32_fit_matches_same_backend_float64(coupled_case, backend, dense_solver):
     from TinyLensGpu.ObservationModel import (
         LBFGSPotentialCorrection,
         PotentialCorrectionStrengths,
@@ -416,6 +486,7 @@ def test_float32_fit_matches_same_backend_float64(coupled_case, backend):
                 source_regularization="zero-order",
                 regularization_geometry="pixel", adaptive_reg_weighting_scheme="node",
                 source_scale=scale,
+                dense_solver=dense_solver,
             )
             result = problem.fit(strengths, backend=backend, block_size=5)
             assert jax.config.x64_enabled

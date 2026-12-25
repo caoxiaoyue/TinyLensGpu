@@ -231,7 +231,9 @@ class PixelizedPSFResponse:
     def full_image(self, brightness):
         """Convolve the modeled render region onto the full cutout for output."""
         image = jnp.zeros(self.image_shape[0] * self.image_shape[1], dtype=brightness.dtype)
-        image = image.at[self.render_indices].set(brightness)
+        image = image.at[self.render_indices].set(
+            brightness, indices_are_sorted=True, unique_indices=True,
+        )
         return fftconvolve(image.reshape(self.image_shape), self.kernel, mode="same")
 
 
